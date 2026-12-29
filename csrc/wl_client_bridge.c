@@ -821,9 +821,17 @@ int32_t oss_commit_frame(OssContext *ctx, uint32_t surface_id,
     return 0;
 }
 
-int32_t oss_dispatch(OssContext *ctx, int32_t timeout_ms) {
+int32_t oss_dispatch_fds(OssContext *ctx, int32_t timeout_ms, int32_t extra_fd1, int32_t extra_fd2) {
     if (!ctx) return -1;
     if (ctx->headless || !ctx->display) {
+        struct pollfd pfds[2];
+        nfds_t nfds = 0;
+        if (extra_fd1 >= 0) { pfds[nfds].fd = extra_fd1; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        if (extra_fd2 >= 0) { pfds[nfds].fd = extra_fd2; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+        if (nfds > 0) {
+            int pr = poll(pfds, nfds, timeout_ms);
+            return pr < 0 && errno != EINTR ? -1 : 0;
+        }
         if (timeout_ms > 0) {
             struct timespec ts;
             ts.tv_sec = timeout_ms / 1000;
@@ -836,17 +844,24 @@ int32_t oss_dispatch(OssContext *ctx, int32_t timeout_ms) {
     if (wl_display_prepare_read(ctx->display) != 0) {
         return wl_display_dispatch_pending(ctx->display);
     }
-    struct pollfd pfd;
-    pfd.fd = wl_display_get_fd(ctx->display);
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    int pr = poll(&pfd, 1, timeout_ms);
-    if (pr > 0 && (pfd.revents & POLLIN)) {
+    struct pollfd pfds[3];
+    nfds_t nfds = 1;
+    pfds[0].fd = wl_display_get_fd(ctx->display);
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    if (extra_fd1 >= 0) { pfds[nfds].fd = extra_fd1; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+    if (extra_fd2 >= 0) { pfds[nfds].fd = extra_fd2; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++; }
+    int pr = poll(pfds, nfds, timeout_ms);
+    if (pr > 0 && (pfds[0].revents & POLLIN)) {
         wl_display_read_events(ctx->display);
         return wl_display_dispatch_pending(ctx->display);
     }
     wl_display_cancel_read(ctx->display);
     return pr < 0 && errno != EINTR ? -1 : 0;
+}
+
+int32_t oss_dispatch(OssContext *ctx, int32_t timeout_ms) {
+    return oss_dispatch_fds(ctx, timeout_ms, -1, -1);
 }
 
 int32_t oss_poll_event(OssContext *ctx, OssEvent *out_evt) {

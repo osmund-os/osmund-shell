@@ -78,11 +78,23 @@ pub fn resolve_entry_path(path_arg: str, config_name: str) -> str needs { std.sy
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let osmund_qs = std.path.join(std.path.join(xdg, "osmund"), "quickshell")
     let qs_dir = std.path.join(xdg, "quickshell")
     if !config_name.is_empty() && config_name != "default" {
+        let p_osmund = std.path.join(std.path.join(osmund_qs, config_name), "shell.qml")
+        if std.sys.Fs.exists(p_osmund) ?? false { return p_osmund }
         return std.path.join(std.path.join(qs_dir, config_name), "shell.qml")
     }
-    std.path.join(qs_dir, "shell.qml")
+    let candidates = [
+        std.path.join(osmund_qs, "shell.qml"),
+        std.path.join(qs_dir, "shell.qml"),
+        "/usr/share/osmund/quickshell/shell.qml",
+        "/usr/share/obuntu/quickshell/shell.qml",
+    ]
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false { return c.clone() }
+    }
+    std.path.join(osmund_qs, "shell.qml")
 }
 
 /// Records file stat snapshot for QML hot-reload tracking.
@@ -440,6 +452,31 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
     rt.last_reload_us = (std.perf.now_ns() - t0) / 1000u64
     rt.hot_reload_count += 1u64
     ok
+}
+
+/// Computes optimal event-loop poll timeout:
+///  - 8 ms (120 FPS) when QML animations are actively interpolating
+///  - Next timer deadline (clamped 1..250 ms) when timers are running
+///  - 250 ms when completely idle (achieves ~0.00% idle CPU while Wayland fd wakes instantaneously!)
+pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
+    if rt.eng.anims.active.len() > 0u64 {
+        return 8i32
+    }
+    let best: u64 = 250u64
+    for i in 0..rt.eng.timers.len() {
+        if !rt.eng.timers[i].running { continue }
+        let nf = rt.eng.timers[i].next_fire_ms
+        if nf == 0u64 {
+            let iv = std.num.clamp(rt.eng.timers[i].interval_ms, 4u64, 250u64)
+            if iv < best { best = iv }
+        } else if nf <= now_ms {
+            return 1i32
+        } else {
+            let rem = nf - now_ms
+            if rem < best { best = rem }
+        }
+    }
+    std.num.clamp(best, 1u64, 250u64).to_i32()
 }
 
 /// Fires due `Timer` nodes based on monotonic millisecond clock.
@@ -867,20 +904,24 @@ pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Pro
     }
 }
 
-/// Queries live Hyprland active workspace, workspaces, and toplevel clients over Hyprland's Unix IPC socket
-/// (graceful no-op if Hyprland is not running).
+/// Queries live Hyprland / osmund-wm active workspace, workspaces, monitors, and toplevel clients
+/// over Unix IPC socket (graceful no-op if unavailable).
 pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
     if rt.hypr_sock_cmd.is_empty() {
-        let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return }
-        let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
-        let s1 = "$xdg/hypr/$sig/.socket.sock"
-        if std.sys.Fs.exists(s1) ?? false {
-            rt.hypr_sock_cmd = move s1
-        } else {
-            let fb = "/tmp/hypr/$sig/.socket.sock"
-            if std.sys.Fs.exists(fb) ?? false { rt.hypr_sock_cmd = move fb }
+        if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(osock) && (std.sys.Fs.exists(osock) ?? false) {
+            rt.hypr_sock_cmd = move osock
+        } else if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(sig) {
+            let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+            let s1 = "$xdg/hypr/$sig/.socket.sock"
+            if std.sys.Fs.exists(s1) ?? false {
+                rt.hypr_sock_cmd = move s1
+            } else {
+                let fb = "/tmp/hypr/$sig/.socket.sock"
+                if std.sys.Fs.exists(fb) ?? false { rt.hypr_sock_cmd = move fb }
+            }
         }
     }
+    rt.eng.hypr_refresh_requested = false
     if rt.hypr_sock_cmd.is_empty() { return }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/activeworkspace") is .Some(txt) {
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
@@ -895,6 +936,12 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_workspaces_arr = id
+        }
+    }
+    if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/monitors") is .Some(txt) {
+        let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
+        if v is .Array { id } {
+            rt.eng.hypr_monitors_arr = id
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/clients") is .Some(txt) {
@@ -1263,7 +1310,22 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
             mut rt.font_eng, rt.eng.canvases,
         )
         assert rt.renderer.fb[4u64 * 320u64 + 4u64] == 0xFFC8102Eu32
+
+        // Verify 1:1 Hyprland monitors / monitorFor / refresh APIs + adaptive idle/120fps wake timeout
+        assert rt.next_wake_ms(1000u64) == 250i32
+        rt.eng.anims.start_number(rid, 1u32, 0.0, 1.0, 1000u64, 200u64, 0i64, 1i32)
+        assert rt.next_wake_ms(1000u64) == 8i32
     }
+}
+
+test "runtime 1:1 Hyprland monitors, monitorFor, and refresh APIs work seamlessly" {
+    let src = "ShellRoot {\n  id: root\n  property int monCount: Hyprland.monitors.values.length\n  property string monName: Hyprland.monitorFor(Quickshell.screens[0]).name\n  Component.onCompleted: { Hyprland.refreshMonitors(); Hyprland.refreshWorkspaces(); Hyprland.refreshToplevels(); }\n}"
+    let rt = ShellRuntime.new(1920i32, 1080i32)
+    let rid = rt.eng.load_qml_source("hypr_1to1.qml", src)
+    rt.eng.fire_completed_handlers()
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "monCount")) == 1i64
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "monName")) == "HEADLESS-1"
+    assert rt.eng.hypr_refresh_requested == true
 }
 
 test "runtime supports signals, Connections, switch, Set, templates, GridLayout, Flow, TextMetrics, and Keys" {

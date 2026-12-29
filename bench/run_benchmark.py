@@ -82,6 +82,17 @@ ShellRoot {
 """
 
 
+def read_proc_cpu_ticks(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r") as f:
+            data = f.read()
+        rparen = data.rfind(")")
+        fields = data[rparen + 2:].split()
+        return int(fields[11]) + int(fields[12])
+    except Exception:
+        return 0
+
+
 def read_proc_mem(pid):
     out = {"rss_kb": 0, "pss_kb": 0, "priv_dirty_kb": 0, "threads": 0}
     try:
@@ -173,7 +184,8 @@ def bench_upstream_cold_start(qml_path, runs=7):
     }
 
 
-def bench_osmund_idle_mem(binary, qml_path, extra_env=None):
+def bench_osmund_idle_mem(binary, qml_path, extra_env=None, cpu_window_s=1.0):
+    clk_tck = os.sysconf("SC_CLK_TCK")
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
@@ -182,8 +194,14 @@ def bench_osmund_idle_mem(binary, qml_path, extra_env=None):
         env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        time.sleep(0.25)
+        time.sleep(0.3)
+        t0_ticks = read_proc_cpu_ticks(proc.pid)
+        t0 = time.perf_counter()
+        time.sleep(cpu_window_s)
+        t1_ticks = read_proc_cpu_ticks(proc.pid)
+        dt = time.perf_counter() - t0
         m = read_proc_mem(proc.pid)
+        cpu_pct = ((max(0, t1_ticks - t0_ticks) / float(clk_tck)) / dt) * 100.0 if dt > 0 else 0.0
     finally:
         proc.terminate()
         try:
@@ -192,6 +210,7 @@ def bench_osmund_idle_mem(binary, qml_path, extra_env=None):
             proc.kill()
             proc.wait()
     return {
+        "cpu_pct": round(cpu_pct, 3),
         "rss_mb": round(m["rss_kb"] / 1024.0, 2),
         "pss_mb": round(m["pss_kb"] / 1024.0, 2),
         "priv_dirty_mb": round(m["priv_dirty_kb"] / 1024.0, 2),

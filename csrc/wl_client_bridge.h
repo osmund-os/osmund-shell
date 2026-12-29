@@ -130,6 +130,7 @@ int32_t oss_commit_frame(OssContext *ctx,
 
 /* Event loop & polling */
 int32_t  oss_dispatch(OssContext *ctx, int32_t timeout_ms);
+int32_t  oss_dispatch_fds(OssContext *ctx, int32_t timeout_ms, int32_t extra_fd1, int32_t extra_fd2);
 int32_t  oss_poll_event(OssContext *ctx, OssEvent *out_evt);
 uint64_t oss_monotonic_ms(void);
 

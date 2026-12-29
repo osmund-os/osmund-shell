@@ -15,7 +15,7 @@ BIN_OPTZ := $(BUILD_DIR)/osmund-shell-optz
 PREFIX ?= /usr/local
 BINDIR := $(PREFIX)/bin
 
-.PHONY: all proto check lint check-unsafe test build build-optz bench install install-dropin clean
+.PHONY: all proto check lint check-unsafe test build build-optz bench ci-bench install install-dropin clean
 
 all: build
 
@@ -101,6 +101,9 @@ build-optz: proto check-unsafe
 
 bench: build build-optz
 	python3 bench/run_benchmark.py
+
+ci-bench: build build-optz
+	python3 bench/ci_bench.py --enforce-budgets
 
 install: build
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/osmund-shell

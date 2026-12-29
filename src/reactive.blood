@@ -411,6 +411,8 @@ pub struct Engine {
     pub active_focus_node: u32
     pub hypr_workspaces_arr: u32
     pub hypr_toplevels_arr: u32
+    pub hypr_monitors_arr: u32
+    pub hypr_refresh_requested: bool
     pub exit_requested: bool
     pub exit_code: u8
 
@@ -499,6 +501,8 @@ pub fn Engine.new() -> Engine {
         active_focus_node: INVALID_NODE
         hypr_workspaces_arr: osmund_shell.value.INVALID_REF
         hypr_toplevels_arr: osmund_shell.value.INVALID_REF
+        hypr_monitors_arr: osmund_shell.value.INVALID_REF
+        hypr_refresh_requested: false
         exit_requested: false
         exit_code: 0u8
         bindings: Vec.with_capacity(512u64)
@@ -2153,6 +2157,32 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             e.heap.obj_set(oid, "values", .Array { id: arr_id })
             return .Object { id: oid }
         }
+        if prop == "monitors" {
+            let oid = e.heap.alloc_object()
+            let arr_id = if e.hypr_monitors_arr != osmund_shell.value.INVALID_REF {
+                e.hypr_monitors_arr
+            } else {
+                let items: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(e.screens.len())
+                for si in 0..e.screens.len() {
+                    let sc = e.screens[si]
+                    let moid = e.heap.alloc_object()
+                    e.heap.obj_set(moid, "id", .Int { v: si.to_i64() })
+                    e.heap.obj_set(moid, "name", .Str { v: sc.name.clone() })
+                    e.heap.obj_set(moid, "width", .Int { v: sc.width.to_i64() })
+                    e.heap.obj_set(moid, "height", .Int { v: sc.height.to_i64() })
+                    e.heap.obj_set(moid, "x", .Int { v: sc.x.to_i64() })
+                    e.heap.obj_set(moid, "y", .Int { v: sc.y.to_i64() })
+                    e.heap.obj_set(moid, "focused", .Bool { v: sc.name == e.hypr_focused_monitor || si == 0u64 })
+                    let aw_oid = e.heap.alloc_object()
+                    e.heap.obj_set(aw_oid, "id", .Int { v: e.hypr_focused_ws })
+                    e.heap.obj_set(moid, "activeWorkspace", .Object { id: aw_oid })
+                    items.push(.Object { id: moid })
+                }
+                e.heap.alloc_array(move items)
+            }
+            e.heap.obj_set(oid, "values", .Array { id: arr_id })
+            return .Object { id: oid }
+        }
     }
     if gname == "DesktopEntries" {
         e.desktop_requested = true
@@ -2758,10 +2788,40 @@ priv fn Engine.eval_builtin_call(
             return .Int { v: (std.perf.now_ns() / 1000000u64).to_i64() }
         }
     }
-    if gname == "Hyprland" && method == "dispatch" && args.len() >= 1u64 {
-        let dcmd = osmund_shell.value.to_string(args[0u64])
-        e.hypr_dispatch_queue.push(dcmd.clone())
-        return .Undefined
+    if gname == "Hyprland" {
+        if method == "dispatch" && args.len() >= 1u64 {
+            let dcmd = osmund_shell.value.to_string(args[0u64])
+            e.hypr_dispatch_queue.push(dcmd.clone())
+            return .Undefined
+        }
+        if method == "refreshMonitors" || method == "refreshWorkspaces" || method == "refreshToplevels" {
+            e.hypr_refresh_requested = true
+            return .Undefined
+        }
+        if method == "monitorFor" && args.len() >= 1u64 {
+            let sname = match args[0u64] {
+                .Object { id } => osmund_shell.value.to_string(e.heap.obj_get(id, "name"))
+                .Str { v } => v.clone()
+                _ => e.hypr_focused_monitor.clone()
+            }
+            if e.hypr_monitors_arr != osmund_shell.value.INVALID_REF {
+                let mn = e.heap.arr_len(e.hypr_monitors_arr)
+                for mi in 0..mn {
+                    let mv = e.heap.arr_get(e.hypr_monitors_arr, mi)
+                    if mv is .Object { id } {
+                        let n = osmund_shell.value.to_string(e.heap.obj_get(id, "name"))
+                        if n == sname { return mv }
+                    }
+                }
+            }
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "name", .Str { v: sname })
+            e.heap.obj_set(oid, "focused", .Bool { v: true })
+            let aw_oid = e.heap.alloc_object()
+            e.heap.obj_set(aw_oid, "id", .Int { v: e.hypr_focused_ws })
+            e.heap.obj_set(oid, "activeWorkspace", .Object { id: aw_oid })
+            return .Object { id: oid }
+        }
     }
     .Undefined
 }

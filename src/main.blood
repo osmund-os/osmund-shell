@@ -17,6 +17,7 @@ priv struct CliOpts {
     max_frames: u64
     dump_ppm: str
     eval_once: bool
+    scene_snapshot: bool
     check_qml: bool
     bench_suite: bool
     stats_json: bool
@@ -38,6 +39,7 @@ priv fn default_opts() -> CliOpts {
         max_frames: 0u64
         dump_ppm: ""
         eval_once: false
+        scene_snapshot: false
         check_qml: false
         bench_suite: false
         stats_json: false
@@ -65,6 +67,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "--max-frames" && i + 1u64 < args.len() { i += 1u64; o.max_frames = std.num.parse_u64(args[i]) ?? 0u64 }
         else if a == "--dump-ppm" && i + 1u64 < args.len() { i += 1u64; o.dump_ppm = args[i].clone() }
         else if a == "--eval-once" { o.eval_once = true }
+        else if a == "--scene-snapshot" { o.scene_snapshot = true; o.eval_once = true }
         else if a == "--check-qml" { o.check_qml = true }
         else if a == "--bench-suite" { o.bench_suite = true }
         else if a == "--stats-json" { o.stats_json = true }
@@ -407,12 +410,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         let first_frame_us = (std.perf.now_ns() - t_start) / 1000u64
 
         if !opts.dump_ppm.is_empty() {
-            try { rt.renderer.dump_ppm(opts.dump_ppm)? } catch {
+            try {
+                if rt.surfaces.len() > 0u64 {
+                    rt.surfaces[0u64].renderer.dump_ppm(opts.dump_ppm)?
+                } else {
+                    rt.renderer.dump_ppm(opts.dump_ppm)?
+                }
+            } catch {
                 e => { std.sys.Stdio.eprintln("osmund-shell: dump-ppm failed: $e") }
             }
         }
 
         if opts.eval_once {
+            if opts.scene_snapshot {
+                let snap = rt.scene_snapshot_json()
+                try { std.sys.Stdio.write_out("$snap\n")? } catch { _ => {} }
+                return 0u8
+            }
             let rss = std.perf.rss_bytes() ?? 0u64
             let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
             let out = "{\"entry\":\"$entry\",\"first_frame_us\":$first_frame_us,\"parse_us\":${rt.parse_us},\"bind_us\":${rt.bind_us},\"layout_us\":${rt.layout_us},\"render_us\":${rt.render_us},\"nodes\":${rt.eng.nodes.len()},\"bindings\":${rt.eng.bindings.len()},\"ipc_targets\":${rt.eng.ipc_targets.len()},\"file_views\":${rt.eng.file_views.len()},\"rss_bytes\":$rss,\"peak_rss_bytes\":$peak_rss}\n"
@@ -459,6 +473,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         // Main event loop (adaptive 0.00% idle CPU / 120-FPS active animation pacing)
         let frames: u64 = 1u64
         let last_watch_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+        let last_ptr_x: i32 = 0i32
+        let last_ptr_y: i32 = 0i32
+        let last_cursor: u32 = 1u32
         while rt.running {
             if opts.max_frames > 0u64 && frames >= opts.max_frames {
                 break
@@ -478,17 +495,30 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             while osmund_shell.wl_ffi.WaylandClient.poll_event(ctx, mut ev) > 0i32 {
                 if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
                     rt.running = false
-                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
-                    rt.eng.dispatch_pointer_hover(ev.a, ev.b)
-                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_BUTTON && ev.u1 == 1u32 {
-                    let hit = osmund_shell.layout.hit_test(rt.eng.nodes, rt.layout.paint_list, ev.a, ev.b)
-                    if hit != osmund_shell.reactive.INVALID_NODE {
-                        let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                        rt.eng.invoke_handler(hit, "onClicked", empty_args)
-                        rt.eng.flush_bindings()
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_ENTER || ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
+                    let (ox, oy) = rt.surface_origin(ev.surface_id)
+                    last_ptr_x = ox + ev.a
+                    last_ptr_y = oy + ev.b
+                    let cur_shape = rt.eng.dispatch_pointer_motion(last_ptr_x, last_ptr_y)
+                    if cur_shape != last_cursor {
+                        last_cursor = cur_shape
+                        osmund_shell.wl_ffi.WaylandClient.set_cursor_shape(ctx, cur_shape)
                     }
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_LEAVE {
+                    rt.eng.dispatch_pointer_leave()
+                    if last_cursor != 1u32 {
+                        last_cursor = 1u32
+                        osmund_shell.wl_ffi.WaylandClient.set_cursor_shape(ctx, 1u32)
+                    }
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_BUTTON {
+                    let (ox, oy) = rt.surface_origin(ev.surface_id)
+                    if ev.a != 0i32 || ev.b != 0i32 {
+                        last_ptr_x = ox + ev.a
+                        last_ptr_y = oy + ev.b
+                    }
+                    rt.eng.dispatch_pointer_button(last_ptr_x, last_ptr_y, ev.u0, ev.u1 != 0u32)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_AXIS {
-                    rt.eng.dispatch_wheel(ev.a, ev.b, ev.b)
+                    rt.eng.dispatch_wheel(last_ptr_x, last_ptr_y, ev.b)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
                 }
@@ -511,6 +541,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             if now_ms >= last_watch_ms + 250u64 {
                 last_watch_ms = now_ms
                 let _ = rt.poll_file_views()
+                let _ = rt.poll_layout_config()
                 let _ = rt.poll_hot_reload()
                 rt.poll_processes()
                 rt.poll_live_services()

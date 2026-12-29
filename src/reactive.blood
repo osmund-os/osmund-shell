@@ -62,6 +62,9 @@ pub enum NodeKind {
     PolkitAgent
     PamContext
     SystemClock
+    HyprlandFocusGrab
+    Gradient
+    GradientStop
     FileView
     Process
     StdioCollector
@@ -118,6 +121,9 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "PolkitAgent" { return .PolkitAgent }
     if t == "PamContext" { return .PamContext }
     if t == "SystemClock" { return .SystemClock }
+    if t == "HyprlandFocusGrab" { return .HyprlandFocusGrab }
+    if t == "Gradient" || t == "LinearGradient" { return .Gradient }
+    if t == "GradientStop" { return .GradientStop }
     if t == "FileView" { return .FileView }
     if t == "Process" { return .Process }
     if t == "StdioCollector" { return .StdioCollector }
@@ -237,6 +243,23 @@ pub struct SceneNode {
     pub clip: bool
     pub font_px: i32
     pub font_bold: bool
+    pub font_family: str
+    pub h_align: i32
+    pub v_align: i32
+    pub echo_mode: i32
+    pub active_focus: bool
+    pub content_x: f64
+    pub content_y: f64
+    pub cell_w: i32
+    pub cell_h: i32
+    pub grad_top: u32
+    pub grad_bottom: u32
+    pub has_grad: bool
+    pub grad_horiz: bool
+    pub svg_path: str
+    pub stroke_color: u32
+    pub stroke_w: f64
+    pub blur_radius: i32
     pub text: str
     pub text_hash: u64
     pub has_changed_handlers: bool
@@ -271,6 +294,12 @@ pub struct SceneNode {
     pub comp_w: i32
     pub comp_h: i32
     pub computed_visible: bool
+    pub eff_opacity: f64
+    pub has_clip: bool
+    pub clip_x: i32
+    pub clip_y: i32
+    pub clip_w: i32
+    pub clip_h: i32
 
     // Dynamic properties, handlers, methods & local IDs
     pub props: Map<u32, osmund_shell.value.QmlVal>
@@ -304,7 +333,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         has_explicit_h: false
         implicit_w: 0.0
         implicit_h: 0.0
-        visible: true
+        visible: kind != .PopupWindow
         opacity: 1.0
         color: if kind == .Rectangle { 0xFFFFFFFFu32 } else { 0x00000000u32 }
         has_color: kind == .Rectangle
@@ -316,6 +345,23 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         clip: false
         font_px: 13i32
         font_bold: false
+        font_family: ""
+        h_align: 1i32
+        v_align: 32i32
+        echo_mode: 0i32
+        active_focus: false
+        content_x: 0.0
+        content_y: 0.0
+        cell_w: 96i32
+        cell_h: 96i32
+        grad_top: 0u32
+        grad_bottom: 0u32
+        has_grad: false
+        grad_horiz: false
+        svg_path: ""
+        stroke_color: 0u32
+        stroke_w: 1.0
+        blur_radius: 0i32
         text: ""
         text_hash: 14695981039346656037u64
         has_changed_handlers: false
@@ -344,6 +390,12 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         comp_w: 0i32
         comp_h: 0i32
         computed_visible: true
+        eff_opacity: 1.0
+        has_clip: false
+        clip_x: 0i32
+        clip_y: 0i32
+        clip_w: 0i32
+        clip_h: 0i32
         props: Map.new()
         bound_syms: Set.new()
         handlers: Map.new()
@@ -370,6 +422,65 @@ priv fn flow_ok(move v: osmund_shell.value.QmlVal) -> EvalFlow {
 
 priv struct ScopeFrame {
     pub vars: Map<str, osmund_shell.value.QmlVal>
+}
+
+pub struct PendingFileWrite {
+    pub path: str
+    pub content: str
+}
+
+pub struct ShellLayoutState {
+    pub preset: str
+    pub top_bar_visible: bool
+    pub top_bar_height: i32
+    pub dock_visible: bool
+    pub dock_edge: str
+    pub dock_height: i32
+    pub dock_width: i32
+    pub taskbar_mode: bool
+    pub start_menu_button: bool
+    pub right_tray: bool
+}
+
+pub fn ShellLayoutState.from_preset(preset: str) -> ShellLayoutState {
+    if preset == "windows-11" || preset == "win11" {
+        return ShellLayoutState {
+            preset: "windows-11"
+            top_bar_visible: false, top_bar_height: 0i32
+            dock_visible: true, dock_edge: "bottom", dock_height: 48i32, dock_width: 0i32
+            taskbar_mode: true, start_menu_button: true, right_tray: true
+        }
+    }
+    if preset == "omarchy" {
+        return ShellLayoutState {
+            preset: "omarchy"
+            top_bar_visible: true, top_bar_height: 28i32
+            dock_visible: false, dock_edge: "none", dock_height: 0i32, dock_width: 0i32
+            taskbar_mode: false, start_menu_button: false, right_tray: true
+        }
+    }
+    if preset == "ubuntu" {
+        return ShellLayoutState {
+            preset: "ubuntu"
+            top_bar_visible: true, top_bar_height: 28i32
+            dock_visible: true, dock_edge: "left", dock_height: 0i32, dock_width: 56i32
+            taskbar_mode: false, start_menu_button: false, right_tray: true
+        }
+    }
+    if preset == "macos" {
+        return ShellLayoutState {
+            preset: "macos"
+            top_bar_visible: true, top_bar_height: 26i32
+            dock_visible: true, dock_edge: "bottom", dock_height: 58i32, dock_width: 0i32
+            taskbar_mode: false, start_menu_button: false, right_tray: true
+        }
+    }
+    ShellLayoutState {
+        preset: "osmund"
+        top_bar_visible: true, top_bar_height: 24i32
+        dock_visible: true, dock_edge: "bottom", dock_height: 54i32, dock_width: 0i32
+        taskbar_mode: false, start_menu_button: false, right_tray: true
+    }
 }
 
 pub struct Engine {
@@ -408,7 +519,13 @@ pub struct Engine {
     pub audio_vol: f64
     pub audio_muted: bool
     pub bt_enabled: bool
+    pub power_profile: i64
+    pub shell_layout: ShellLayoutState
     pub active_focus_node: u32
+    pub pressed_mouse_area: u32
+    pub last_click_node: u32
+    pub last_click_ms: u64
+    pub pending_file_writes: Vec<PendingFileWrite>
     pub hypr_workspaces_arr: u32
     pub hypr_toplevels_arr: u32
     pub hypr_monitors_arr: u32
@@ -498,7 +615,13 @@ pub fn Engine.new() -> Engine {
         audio_vol: 0.75
         audio_muted: false
         bt_enabled: true
+        power_profile: 1i64
+        shell_layout: ShellLayoutState.from_preset("osmund")
         active_focus_node: INVALID_NODE
+        pressed_mouse_area: INVALID_NODE
+        last_click_node: INVALID_NODE
+        last_click_ms: 0u64
+        pending_file_writes: Vec.new()
         hypr_workspaces_arr: osmund_shell.value.INVALID_REF
         hypr_toplevels_arr: osmund_shell.value.INVALID_REF
         hypr_monitors_arr: osmund_shell.value.INVALID_REF
@@ -585,7 +708,7 @@ priv fn Engine.record_dep(mut e: Engine, node_id: u32, sym_id: u32) {
     }
 }
 
-priv fn Engine.mark_dependents_dirty(mut e: Engine, node_id: u32, sym_id: u32) {
+pub fn Engine.mark_dependents_dirty(mut e: Engine, node_id: u32, sym_id: u32) {
     let key = dep_key(node_id, sym_id)
     if e.dep_edges.get_view(key) is .Some(list) {
         for i in 0..list.len() {
@@ -684,6 +807,65 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
         if sym == cols_sym {
             let c = osmund_shell.value.to_i64(val).to_i32()
             if c > 0i32 { e.nodes[ni].grid_columns = c }
+        }
+    }
+    // Sync extended visual/scroll/typography hot fields (O(1) interned lookup, zero allocs)
+    let ff_sym = e.intern.lookup("font.family")
+    if ff_sym != 0u32 && sym == ff_sym { e.nodes[ni].font_family = osmund_shell.value.to_string(val) }
+    let ha_sym = e.intern.lookup("horizontalAlignment")
+    if ha_sym != 0u32 && sym == ha_sym { e.nodes[ni].h_align = osmund_shell.value.to_i64(val).to_i32() }
+    let va_sym = e.intern.lookup("verticalAlignment")
+    if va_sym != 0u32 && sym == va_sym { e.nodes[ni].v_align = osmund_shell.value.to_i64(val).to_i32() }
+    let em_sym = e.intern.lookup("echoMode")
+    if em_sym != 0u32 && sym == em_sym { e.nodes[ni].echo_mode = osmund_shell.value.to_i64(val).to_i32() }
+    let af_sym = e.intern.lookup("activeFocus")
+    if af_sym != 0u32 && sym == af_sym { e.nodes[ni].active_focus = osmund_shell.value.to_bool(val) }
+    let cx_sym = e.intern.lookup("contentX")
+    if cx_sym != 0u32 && sym == cx_sym { e.nodes[ni].content_x = osmund_shell.value.to_f64(val) }
+    let cy_sym = e.intern.lookup("contentY")
+    if cy_sym != 0u32 && sym == cy_sym { e.nodes[ni].content_y = osmund_shell.value.to_f64(val) }
+    let cw_sym = e.intern.lookup("cellWidth")
+    if cw_sym != 0u32 && sym == cw_sym { let v = osmund_shell.value.to_i64(val).to_i32(); if v > 0i32 { e.nodes[ni].cell_w = v } }
+    let ch_sym = e.intern.lookup("cellHeight")
+    if ch_sym != 0u32 && sym == ch_sym { let v = osmund_shell.value.to_i64(val).to_i32(); if v > 0i32 { e.nodes[ni].cell_h = v } }
+    let path_sym = e.intern.lookup("path")
+    if path_sym != 0u32 && sym == path_sym && e.nodes[ni].kind == .Shape {
+        e.nodes[ni].svg_path = osmund_shell.value.to_string(val)
+    }
+    let sc_sym = e.intern.lookup("strokeColor")
+    if sc_sym != 0u32 && sym == sc_sym && e.nodes[ni].kind == .Shape {
+        e.nodes[ni].stroke_color = osmund_shell.value.val_to_color(val)
+    }
+    let sw_sym = e.intern.lookup("strokeWidth")
+    if sw_sym != 0u32 && sym == sw_sym && e.nodes[ni].kind == .Shape {
+        e.nodes[ni].stroke_w = osmund_shell.value.to_f64(val)
+    }
+    let fc_sym = e.intern.lookup("fillColor")
+    if fc_sym != 0u32 && sym == fc_sym && e.nodes[ni].kind == .Shape {
+        e.nodes[ni].color = osmund_shell.value.val_to_color(val)
+        e.nodes[ni].has_color = true
+    }
+    let br_sym = e.intern.lookup("blurRadius")
+    let bb_sym = e.intern.lookup("backdropBlur")
+    if (br_sym != 0u32 && sym == br_sym) || (bb_sym != 0u32 && sym == bb_sym) {
+        e.nodes[ni].blur_radius = osmund_shell.value.to_i64(val).to_i32()
+    }
+    // Sync Gradient / GradientStop onto parent Rectangle
+    if e.nodes[ni].kind == .GradientStop && sym == osmund_shell.intern.SYM_COLOR {
+        let gpid = e.nodes[ni].parent
+        if gpid != INVALID_NODE && gpid.to_u64() < e.nodes.len() {
+            let rpid = e.nodes[gpid.to_u64()].parent
+            if rpid != INVALID_NODE && rpid.to_u64() < e.nodes.len() {
+                let c = osmund_shell.value.val_to_color(val)
+                let ri = rpid.to_u64()
+                if !e.nodes[ri].has_grad {
+                    e.nodes[ri].grad_top = c
+                    e.nodes[ri].grad_bottom = c
+                    e.nodes[ri].has_grad = true
+                } else {
+                    e.nodes[ri].grad_bottom = c
+                }
+            }
         }
     }
     if e.nodes[ni].kind == .TextMetrics && (sym == osmund_shell.intern.SYM_TEXT || sym == osmund_shell.intern.SYM_FONT_PIXEL_SIZE) {
@@ -823,12 +1005,14 @@ pub fn Engine.load_qml_source(mut e: Engine, virtual_path: str, src: str) -> u32
 pub fn Engine.load_entry_file(mut e: Engine, path: str) -> u32 needs { std.sys.Fs, std.sys.Env } {
     e.entry_path = path.clone()
     e.base_dir = dir_of(path)
-    // Pre-cache common environment variables used by OSmund QML
-    let env_keys: [str; 6] = ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "OBUNTU_SHELL_DEFER_MS", "OBUNTU_REDUCE_MOTION"]
-    for k in env_keys {
-        if !e.env_cache.contains(k) {
-            if std.sys.Env.var(k) is .Some(v) {
-                e.env_cache.insert(k.clone(), move v)
+    // Cache all process environment variables (preserving any test overrides already in env_cache)
+    let all_env = std.sys.Env.vars_bytes()
+    for ent in move all_env {
+        if (try ent.key.to_str()) is .Ok(k) {
+            if !e.env_cache.contains(k) {
+                if (try ent.value.to_str()) is .Ok(v) {
+                    e.env_cache.insert(move k, move v)
+                }
             }
         }
     }
@@ -1031,9 +1215,22 @@ priv fn Engine.instantiate_object(
             })
         } else if bobj != osmund_shell.ast.NO_NODE {
             if bname == "delegate" {
-                // Store template AST object ID for Repeater/Variants instantiation
+                // Store template AST object ID for Repeater/Variants/ListView/GridView instantiation
+                let tmpl_o = if e.docs[di].arena.objects[bobj.to_u64()].type_name == "Component"
+                    && e.docs[di].arena.objects[bobj.to_u64()].children.len() > 0u64 {
+                    e.docs[di].arena.objects[bobj.to_u64()].children[0u64]
+                } else { bobj }
                 let sym = e.intern.intern("__delegate_obj")
-                e.nodes[nid.to_u64()].props.insert(sym, .Int { v: bobj.to_i64() })
+                e.nodes[nid.to_u64()].props.insert(sym, .Int { v: tmpl_o.to_i64() })
+            } else if bname == "sourceComponent" && (kind == .Loader || kind == .LazyLoader) {
+                let tmpl_o = if e.docs[di].arena.objects[bobj.to_u64()].type_name == "Component"
+                    && e.docs[di].arena.objects[bobj.to_u64()].children.len() > 0u64 {
+                    e.docs[di].arena.objects[bobj.to_u64()].children[0u64]
+                } else { bobj }
+                let sym = e.intern.intern("__source_comp_obj")
+                e.nodes[nid.to_u64()].props.insert(sym, .Int { v: tmpl_o.to_i64() })
+                let dsym = e.intern.intern("__source_comp_doc")
+                e.nodes[nid.to_u64()].props.insert(dsym, .Int { v: doc_id.to_i64() })
             } else {
                 let sub_nid = e.instantiate_object(doc_id, bobj, nid, sroot, depth + 1u32)
                 if bname == "stdout" { stdout_node_id = sub_nid }
@@ -1044,6 +1241,15 @@ priv fn Engine.instantiate_object(
             let sym = e.intern.intern(bname)
             e.register_binding(nid, sym, bname, doc_id, bexpr, sroot)
         }
+    }
+
+    if kind == .PolkitAgent {
+        let reg_sym = e.intern.intern("isRegistered")
+        let act_sym = e.intern.intern("isActive")
+        let flow_sym = e.intern.intern("flow")
+        e.nodes[nid.to_u64()].props.insert(reg_sym, .Bool { v: true })
+        e.nodes[nid.to_u64()].props.insert(act_sym, .Bool { v: false })
+        e.nodes[nid.to_u64()].props.insert(flow_sym, .Null)
     }
 
     // 4. Instantiate child objects (skipping Repeater/Variants direct templates handled later)
@@ -1137,6 +1343,9 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         if base_kind == .Rectangle && !e.nodes[ni].has_color {
             e.nodes[ni].color = 0xFFFFFFFFu32
             e.nodes[ni].has_color = true
+        }
+        if base_kind == .PopupWindow && !e.nodes[ni].bound_syms.contains(osmund_shell.intern.SYM_VISIBLE) {
+            e.nodes[ni].visible = false
         }
     }
     if !base_qid.is_empty() {
@@ -1411,15 +1620,21 @@ priv fn Engine.sync_subsystem_metadata(mut e: Engine) {
     }
 }
 
-/// Expands `Variants` and `Repeater` delegates once their `model` has been evaluated.
+/// Expands or dynamically re-expands `Variants`, `Repeater`, `ListView`, and `GridView` delegates
+/// whenever their `model` (Int, Array, or ListModel) changes at runtime.
 pub fn Engine.expand_repeaters(mut e: Engine) {
     let total = e.nodes.len()
     let del_sym = e.intern.intern("__delegate_obj")
-    let exp_sym = e.intern.intern("__expanded")
+    let sig_sym = e.intern.intern("__model_sig")
+    let gen_sym = e.intern.intern("__gen_children")
+    let lm_sym = e.intern.intern("__lm_items")
+    let cnt_sym = e.intern.intern("count")
+    let any_changed = false
+
     for i in 0..total {
+        if !e.nodes[i].alive { continue }
         let kind = e.nodes[i].kind
-        if kind != .Variants && kind != .Repeater { continue }
-        if e.nodes[i].props.contains(exp_sym) { continue }
+        if kind != .Variants && kind != .Repeater && kind != .ListView && kind != .GridView { continue }
         let tmpl_v = e.nodes[i].props.get_view(del_sym)
         let .Some(tv) = tmpl_v else { continue }
         let tmpl_obj = osmund_shell.value.to_i64(tv).to_u32()
@@ -1432,18 +1647,67 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
         let items: Vec<osmund_shell.value.QmlVal> = Vec.new()
         match model_v {
             .Int { v } => {
-                let cnt = std.num.clamp(v, 0i64, 64i64)
+                let cnt = std.num.clamp(v, 0i64, 512i64)
                 for k in 0..cnt.to_u64() { items.push(.Int { v: k.to_i64() }) }
             }
             .Num { v } => {
-                let cnt = std.num.clamp(v.to_i64(), 0i64, 64i64)
+                let cnt = std.num.clamp(v.to_i64(), 0i64, 512i64)
                 for k in 0..cnt.to_u64() { items.push(.Int { v: k.to_i64() }) }
             }
             .Array { id } => {
-                let cnt = std.num.min(e.heap.arr_len(id), 64u64)
+                let cnt = std.num.min(e.heap.arr_len(id), 512u64)
                 for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
             }
+            .NodeRef { id: lm_nid } => {
+                if lm_nid.to_u64() < e.nodes.len() && e.nodes[lm_nid.to_u64()].kind == .ListModel {
+                    if e.get_prop_by_sym(lm_nid, lm_sym) is .Array { id } {
+                        let cnt = std.num.min(e.heap.arr_len(id), 512u64)
+                        for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
+                    }
+                }
+            }
             _ => {}
+        }
+
+        // Fingerprint current model (length + per-item FNV-1a) so steady frames skip in O(N) with 0 node churn
+        let h: u64 = 14695981039346656037u64 ^ items.len()
+        for k in 0..items.len() {
+            let s = osmund_shell.value.to_string(items[k])
+            let sb: [u8] = s
+            for b in sb { h = (h ^ b.to_u64()).wrapping_mul(1099598103u64) }
+            h = (h ^ (k + 17u64)).wrapping_mul(1099511628211u64)
+        }
+        let sig_i = h.to_i64()
+        if e.nodes[i].props.get_view(sig_sym) is .Some(prev_sv) {
+            if osmund_shell.value.to_i64(prev_sv) == sig_i {
+                continue
+            }
+        }
+
+        // Deactivate & detach previous generated children if re-expanding dynamically
+        if e.nodes[i].props.get_view(gen_sym) is .Some(old_gv) {
+            if old_gv is .Array { id: old_aid } {
+                let old_n = e.heap.arr_len(old_aid)
+                for oi in 0..old_n {
+                    if e.heap.arr_get(old_aid, oi) is .NodeRef { id: old_cid } {
+                        if old_cid.to_u64() < e.nodes.len() {
+                            e.nodes[old_cid.to_u64()].alive = false
+                            e.nodes[old_cid.to_u64()].visible = false
+                            e.nodes[old_cid.to_u64()].computed_visible = false
+                        }
+                    }
+                }
+                if parent_for_del.to_u64() < e.nodes.len() {
+                    let kept_c: Vec<u32> = Vec.with_capacity(e.nodes[parent_for_del.to_u64()].children.len())
+                    for ci in 0..e.nodes[parent_for_del.to_u64()].children.len() {
+                        let cid = e.nodes[parent_for_del.to_u64()].children[ci]
+                        if cid.to_u64() < e.nodes.len() && e.nodes[cid.to_u64()].alive {
+                            kept_c.push(cid)
+                        }
+                    }
+                    e.nodes[parent_for_del.to_u64()].children = move kept_c
+                }
+            }
         }
 
         let instances: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(items.len())
@@ -1457,9 +1721,74 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
         }
         let inst_arr = e.heap.alloc_array(move instances)
         e.set_prop(nid, "instances", .Array { id: inst_arr })
-        e.nodes[i].props.insert(exp_sym, .Bool { v: true })
+        e.set_prop_by_sym(nid, cnt_sym, .Int { v: items.len().to_i64() })
+        e.nodes[i].props.insert(gen_sym, .Array { id: inst_arr })
+        e.nodes[i].props.insert(sig_sym, .Int { v: sig_i })
+        any_changed = true
     }
-    e.flush_bindings()
+    if any_changed {
+        e.flush_bindings()
+        e.fire_completed_handlers()
+        e.layout_dirty = true
+        e.damage_dirty = true
+    }
+}
+
+/// Dynamically loads or unloads `Loader` `sourceComponent` items whenever `active` flips at runtime.
+pub fn Engine.sync_loaders(mut e: Engine) {
+    let total = e.nodes.len()
+    let sc_sym = e.intern.intern("__source_comp_obj")
+    let doc_sym = e.intern.intern("__source_comp_doc")
+    let act_sym = e.intern.intern("active")
+    let item_sym = osmund_shell.intern.SYM_ITEM
+    let any_changed = false
+
+    for i in 0..total {
+        if !e.nodes[i].alive || e.nodes[i].kind != .Loader { continue }
+        let .Some(sc_v) = e.nodes[i].props.get_view(sc_sym) else { continue }
+        let tmpl_obj = osmund_shell.value.to_i64(sc_v).to_u32()
+        let comp_doc = if e.nodes[i].props.get_view(doc_sym) is .Some(dv) { osmund_shell.value.to_i64(dv).to_u32() } else { e.nodes[i].doc_id }
+        let nid = e.nodes[i].id
+        let sroot = e.nodes[i].scope_root
+        let want_active = if e.nodes[i].props.contains(act_sym) {
+            osmund_shell.value.to_bool(e.get_prop_by_sym(nid, act_sym))
+        } else { true }
+        let cur_item = e.get_prop_by_sym(nid, item_sym)
+
+        if want_active {
+            if !(cur_item is .NodeRef { .. }) {
+                let child_nid = e.instantiate_object(comp_doc, tmpl_obj, nid, sroot, 1u32)
+                if child_nid != INVALID_NODE {
+                    e.set_prop_by_sym(nid, item_sym, .NodeRef { id: child_nid })
+                    let empty_l: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                    e.invoke_handler(nid, "onLoaded", empty_l)
+                    any_changed = true
+                }
+            }
+        } else {
+            if cur_item is .NodeRef { id: old_id } {
+                if old_id.to_u64() < e.nodes.len() {
+                    e.nodes[old_id.to_u64()].alive = false
+                    e.nodes[old_id.to_u64()].visible = false
+                    e.nodes[old_id.to_u64()].computed_visible = false
+                }
+                let kept_c: Vec<u32> = Vec.with_capacity(e.nodes[i].children.len())
+                for ci in 0..e.nodes[i].children.len() {
+                    let cid = e.nodes[i].children[ci]
+                    if cid != old_id { kept_c.push(cid) }
+                }
+                e.nodes[i].children = move kept_c
+                e.set_prop_by_sym(nid, item_sym, .Null)
+                any_changed = true
+            }
+        }
+    }
+    if any_changed {
+        e.flush_bindings()
+        e.fire_completed_handlers()
+        e.layout_dirty = true
+        e.damage_dirty = true
+    }
 }
 
 /// Routes a Wayland keyboard event (`keysym`, `mods`, `pressed`) to the active focus node
@@ -1476,7 +1805,6 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
             }
         }
     }
-    if target == INVALID_NODE || target.to_u64() >= e.nodes.len() { return }
     let qt_key: i64 = if keysym == 0xFF1Bu32 { 0x01000000i64 }      // Escape
         else if keysym == 0xFF0Du32 { 0x01000004i64 }               // Return
         else if keysym == 0xFF8Du32 { 0x01000005i64 }               // KP_Enter
@@ -1498,7 +1826,7 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
     kargs.push(.Object { id: ev_oid })
 
     // Live UTF-32 text editing into focused TextInput / TextEdit / TextField / TextArea
-    if e.nodes[target.to_u64()].kind == .TextInput {
+    if target != INVALID_NODE && target.to_u64() < e.nodes.len() && e.nodes[target.to_u64()].kind == .TextInput {
         let cur = e.nodes[target.to_u64()].text.clone()
         let edited = false
         if qt_key == 0x01000003i64 { // Backspace
@@ -1543,14 +1871,62 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         }
     }
 
-    if qt_key == 0x01000000i64 && e.nodes[target.to_u64()].handlers.contains("Keys.onEscapePressed") {
-        e.invoke_handler(target, "Keys.onEscapePressed", kargs)
-    } else if qt_key == 0x01000004i64 && e.nodes[target.to_u64()].handlers.contains("Keys.onReturnPressed") {
-        e.invoke_handler(target, "Keys.onReturnPressed", kargs)
-    } else if qt_key == 0x01000005i64 && e.nodes[target.to_u64()].handlers.contains("Keys.onEnterPressed") {
-        e.invoke_handler(target, "Keys.onEnterPressed", kargs)
-    } else if e.nodes[target.to_u64()].handlers.contains("Keys.onPressed") {
-        e.invoke_handler(target, "Keys.onPressed", kargs)
+    if qt_key == 0x01000000i64 {
+        // Escape clears any active HyprlandFocusGrab (`PopupDismiss` / `FormOverlay`)
+        let act_sym = e.intern.intern("active")
+        for gi in 0..e.nodes.len() {
+            if e.nodes[gi].kind == .HyprlandFocusGrab {
+                let gnid = e.nodes[gi].id
+                if osmund_shell.value.to_bool(e.get_prop_by_sym(gnid, act_sym)) {
+                    e.set_prop_by_sym(gnid, act_sym, .Bool { v: false })
+                    let empty_g: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                    e.invoke_handler(gnid, "onCleared", empty_g)
+                }
+            }
+        }
+    }
+
+    // Check active `Shortcut` nodes matching this key
+    let seq_sym = e.intern.intern("sequence")
+    let en_sym = e.intern.intern("enabled")
+    for si in 0..e.nodes.len() {
+        if e.nodes[si].kind != .Shortcut { continue }
+        let snid = e.nodes[si].id
+        let en_v = e.get_prop_by_sym(snid, en_sym)
+        if en_v is .Bool { v } && !v { continue }
+        let seq = osmund_shell.value.to_string(e.get_prop_by_sym(snid, seq_sym))
+        let matched = (seq == "Escape" && qt_key == 0x01000000i64)
+            || ((seq == "Return" || seq == "Enter") && (qt_key == 0x01000004i64 || qt_key == 0x01000005i64))
+            || (seq == "Tab" && qt_key == 0x01000001i64)
+            || (seq.len() == 1u64 && qt_key == seq.byte(0u64).to_i64())
+        if matched {
+            let empty_s: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.invoke_handler(snid, "onActivated", empty_s)
+        }
+    }
+
+    // Bubble `Keys.on*Pressed` from focused target up through ancestors
+    let cur_k = target
+    let steps_k: u32 = 0u32
+    while cur_k != INVALID_NODE && cur_k.to_u64() < e.nodes.len() && steps_k < 32u32 {
+        let ci = cur_k.to_u64()
+        let handled = false
+        if qt_key == 0x01000000i64 && e.nodes[ci].handlers.contains("Keys.onEscapePressed") {
+            e.invoke_handler(cur_k, "Keys.onEscapePressed", kargs)
+            handled = true
+        } else if qt_key == 0x01000004i64 && e.nodes[ci].handlers.contains("Keys.onReturnPressed") {
+            e.invoke_handler(cur_k, "Keys.onReturnPressed", kargs)
+            handled = true
+        } else if qt_key == 0x01000005i64 && e.nodes[ci].handlers.contains("Keys.onEnterPressed") {
+            e.invoke_handler(cur_k, "Keys.onEnterPressed", kargs)
+            handled = true
+        } else if e.nodes[ci].handlers.contains("Keys.onPressed") {
+            e.invoke_handler(cur_k, "Keys.onPressed", kargs)
+            handled = true
+        }
+        if handled { break }
+        cur_k = e.nodes[ci].parent
+        steps_k += 1u32
     }
     e.flush_bindings()
 }
@@ -1617,21 +1993,190 @@ pub fn Engine.tick_animations(mut e: Engine, now_ms: u64) -> u64 {
     cnt
 }
 
-/// Updates `MouseArea.containsMouse` across visible MouseAreas for pointer motion at `(px, py)`.
-pub fn Engine.dispatch_pointer_hover(mut e: Engine, px: i32, py: i32) {
+/// Updates `MouseArea.containsMouse`, `onEntered`/`onExited`/`onPositionChanged`, and `HoverHandler.hovered`
+/// for pointer motion at screen coords `(px, py)`. Returns desired Wayland `wp_cursor_shape` (`1`=default, `9`=pointer, `5`=text).
+pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
     let changed = false
+    let hover_sym = e.intern.intern("hovered")
+    let cursor_sym = e.intern.intern("cursorShape")
+    let desired_cursor: u32 = 1u32
     for i in 0..e.nodes.len() {
-        if e.nodes[i].kind != .MouseArea || !e.nodes[i].computed_visible { continue }
-        let nid = e.nodes[i].id
-        let inside = px >= e.nodes[i].abs_x && px < e.nodes[i].abs_x + e.nodes[i].comp_w
-            && py >= e.nodes[i].abs_y && py < e.nodes[i].abs_y + e.nodes[i].comp_h
-        let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE))
-        if inside != prev {
-            e.set_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE, .Bool { v: inside })
-            changed = true
+        let k = e.nodes[i].kind
+        if k == .MouseArea {
+            if !e.nodes[i].computed_visible { continue }
+            let nid = e.nodes[i].id
+            let inside = px >= e.nodes[i].abs_x && px < e.nodes[i].abs_x + e.nodes[i].comp_w
+                && py >= e.nodes[i].abs_y && py < e.nodes[i].abs_y + e.nodes[i].comp_h
+            let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE))
+            if inside {
+                let cs = osmund_shell.value.to_i64(e.get_prop_by_sym(nid, cursor_sym))
+                if cs == 13i64 { desired_cursor = 9u32 }       // Qt.PointingHandCursor -> pointer
+                else if cs == 4i64 { desired_cursor = 5u32 }   // Qt.IBeamCursor -> text
+                else if cs == 2i64 { desired_cursor = 7u32 }   // Qt.CrossCursor -> crosshair
+            }
+            if inside != prev {
+                e.set_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE, .Bool { v: inside })
+                let empty_a: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                if inside { e.invoke_handler(nid, "onEntered", empty_a) }
+                else { e.invoke_handler(nid, "onExited", empty_a) }
+                changed = true
+            }
+            if inside && e.nodes[i].handlers.contains("onPositionChanged") {
+                let m_oid = e.heap.alloc_object()
+                e.heap.obj_set(m_oid, "x", .Num { v: (px - e.nodes[i].abs_x).to_f64() })
+                e.heap.obj_set(m_oid, "y", .Num { v: (py - e.nodes[i].abs_y).to_f64() })
+                e.heap.obj_set(m_oid, "buttons", .Int { v: if e.pressed_mouse_area == nid { 1i64 } else { 0i64 } })
+                let margs: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+                margs.push(.Object { id: m_oid })
+                e.invoke_handler(nid, "onPositionChanged", margs)
+                changed = true
+            }
+        } else if k == .HoverHandler {
+            let pid = e.nodes[i].parent
+            if pid == INVALID_NODE || pid.to_u64() >= e.nodes.len() { continue }
+            let pi = pid.to_u64()
+            if !e.nodes[pi].computed_visible { continue }
+            let inside = px >= e.nodes[pi].abs_x && px < e.nodes[pi].abs_x + e.nodes[pi].comp_w
+                && py >= e.nodes[pi].abs_y && py < e.nodes[pi].abs_y + e.nodes[pi].comp_h
+            let nid = e.nodes[i].id
+            let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, hover_sym))
+            if inside != prev {
+                e.set_prop_by_sym(nid, hover_sym, .Bool { v: inside })
+                changed = true
+            }
         }
     }
     if changed { e.flush_bindings() }
+    desired_cursor
+}
+
+/// Clears all hover state when the pointer leaves our Wayland surface.
+pub fn Engine.dispatch_pointer_leave(mut e: Engine) {
+    let changed = false
+    let hover_sym = e.intern.intern("hovered")
+    for i in 0..e.nodes.len() {
+        let k = e.nodes[i].kind
+        let nid = e.nodes[i].id
+        if k == .MouseArea {
+            if osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE)) {
+                e.set_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE, .Bool { v: false })
+                let empty_a: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                e.invoke_handler(nid, "onExited", empty_a)
+                changed = true
+            }
+        } else if k == .HoverHandler {
+            if osmund_shell.value.to_bool(e.get_prop_by_sym(nid, hover_sym)) {
+                e.set_prop_by_sym(nid, hover_sym, .Bool { v: false })
+                changed = true
+            }
+        }
+    }
+    if changed { e.flush_bindings() }
+}
+
+/// Compatibility alias for `dispatch_pointer_motion`.
+pub fn Engine.dispatch_pointer_hover(mut e: Engine, px: i32, py: i32) {
+    let _ = e.dispatch_pointer_motion(px, py)
+}
+
+/// Full pointer button press/release routing to topmost `MouseArea` (respecting `acceptedButtons`),
+/// `TextInput` focus acquisition, and `HyprlandFocusGrab` outside-click dismissal.
+pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button: u32, pressed: bool) {
+    let qt_btn: i64 = if wl_button == 0x111u32 { 2i64 }       // BTN_RIGHT -> Qt.RightButton
+        else if wl_button == 0x112u32 { 4i64 }                // BTN_MIDDLE -> Qt.MiddleButton
+        else { 1i64 }                                         // BTN_LEFT -> Qt.LeftButton
+
+    // Focus any clicked TextInput / TextEdit
+    if pressed {
+        let ti = e.nodes.len()
+        while ti > 0u64 {
+            ti -= 1u64
+            if e.nodes[ti].kind == .TextInput && e.nodes[ti].computed_visible {
+                let inside = px >= e.nodes[ti].abs_x && px < e.nodes[ti].abs_x + e.nodes[ti].comp_w
+                    && py >= e.nodes[ti].abs_y && py < e.nodes[ti].abs_y + e.nodes[ti].comp_h
+                if inside {
+                    let tnid = e.nodes[ti].id
+                    e.active_focus_node = tnid
+                    e.set_prop(tnid, "activeFocus", .Bool { v: true })
+                    e.damage_dirty = true
+                    break
+                }
+            }
+        }
+    }
+
+    // Find topmost visible MouseArea accepting `qt_btn`
+    let acc_sym = e.intern.intern("acceptedButtons")
+    let pressed_sym = e.intern.intern("pressed")
+    let en_sym = e.intern.intern("enabled")
+    let hit_ma = INVALID_NODE
+    let i = e.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if e.nodes[i].kind != .MouseArea || !e.nodes[i].computed_visible { continue }
+        let nid = e.nodes[i].id
+        let en_v = e.get_prop_by_sym(nid, en_sym)
+        if en_v is .Bool { v } && !v { continue }
+        let inside = px >= e.nodes[i].abs_x && px < e.nodes[i].abs_x + e.nodes[i].comp_w
+            && py >= e.nodes[i].abs_y && py < e.nodes[i].abs_y + e.nodes[i].comp_h
+        if !inside { continue }
+        let acc_v = e.get_prop_by_sym(nid, acc_sym)
+        let acc_mask: i64 = match acc_v {
+            .Int { v } => v
+            .Num { v } => v.to_i64()
+            _ => 1i64 // Qt.LeftButton default
+        }
+        if (acc_mask & qt_btn) == 0i64 { continue }
+        hit_ma = nid
+        break
+    }
+
+    if pressed {
+        e.pressed_mouse_area = hit_ma
+        if hit_ma != INVALID_NODE {
+            let hi = hit_ma.to_u64()
+            e.set_prop_by_sym(hit_ma, pressed_sym, .Bool { v: true })
+            let m_oid = e.heap.alloc_object()
+            e.heap.obj_set(m_oid, "button", .Int { v: qt_btn })
+            e.heap.obj_set(m_oid, "buttons", .Int { v: qt_btn })
+            e.heap.obj_set(m_oid, "x", .Num { v: (px - e.nodes[hi].abs_x).to_f64() })
+            e.heap.obj_set(m_oid, "y", .Num { v: (py - e.nodes[hi].abs_y).to_f64() })
+            e.heap.obj_set(m_oid, "modifiers", .Int { v: 0i64 })
+            e.heap.obj_set(m_oid, "accepted", .Bool { v: true })
+            let margs: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+            margs.push(.Object { id: m_oid })
+            e.invoke_handler(hit_ma, "onPressed", margs)
+            e.flush_bindings()
+        }
+    } else {
+        let prev_ma = e.pressed_mouse_area
+        e.pressed_mouse_area = INVALID_NODE
+        if prev_ma != INVALID_NODE && prev_ma.to_u64() < e.nodes.len() {
+            let pi = prev_ma.to_u64()
+            e.set_prop_by_sym(prev_ma, pressed_sym, .Bool { v: false })
+            let m_oid = e.heap.alloc_object()
+            e.heap.obj_set(m_oid, "button", .Int { v: qt_btn })
+            e.heap.obj_set(m_oid, "buttons", .Int { v: 0i64 })
+            e.heap.obj_set(m_oid, "x", .Num { v: (px - e.nodes[pi].abs_x).to_f64() })
+            e.heap.obj_set(m_oid, "y", .Num { v: (py - e.nodes[pi].abs_y).to_f64() })
+            e.heap.obj_set(m_oid, "modifiers", .Int { v: 0i64 })
+            e.heap.obj_set(m_oid, "accepted", .Bool { v: true })
+            let margs: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+            margs.push(.Object { id: m_oid })
+            e.invoke_handler(prev_ma, "onReleased", margs)
+            if hit_ma == prev_ma {
+                e.invoke_handler(prev_ma, "onClicked", margs)
+                if e.last_click_node == prev_ma && e.now_ms >= e.last_click_ms && (e.now_ms - e.last_click_ms) <= 350u64 {
+                    e.invoke_handler(prev_ma, "onDoubleClicked", margs)
+                    e.last_click_node = INVALID_NODE
+                } else {
+                    e.last_click_node = prev_ma
+                    e.last_click_ms = e.now_ms
+                }
+            }
+            e.flush_bindings()
+        }
+    }
 }
 
 /// Calls an exported `IpcHandler` method by target name and function name.
@@ -1750,6 +2295,21 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
             }
             return .Undefined
         }
+        if method_name == "setText" && args.len() >= 1u64 {
+            let content = osmund_shell.value.to_string(args[0u64])
+            for fi in 0..e.file_views.len() {
+                if e.file_views[fi].node_id == node_id {
+                    e.file_views[fi].loaded_text = content.clone()
+                    if !e.file_views[fi].path.is_empty() {
+                        e.pending_file_writes.push(PendingFileWrite {
+                            path: e.file_views[fi].path.clone()
+                            content: content.clone()
+                        })
+                    }
+                }
+            }
+            return .Undefined
+        }
     }
     if e.nodes[ni].kind == .Timer {
         for ti in 0..e.timers.len() {
@@ -1785,6 +2345,16 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         }
         e.damage_dirty = true
         return .Undefined
+    }
+    if method_name == "itemAt" && args.len() >= 1u64 {
+        let idx = osmund_shell.value.to_i64(args[0u64])
+        let inst_sym = e.intern.intern("instances")
+        if idx >= 0i64 && e.nodes[ni].props.get_view(inst_sym) is .Some(iv) {
+            if iv is .Array { id } {
+                return e.heap.arr_get(id, idx.to_u64())
+            }
+        }
+        return .Null
     }
     // ListModel methods: append, clear, get, set, setProperty, remove
     if e.nodes[ni].kind == .ListModel {
@@ -1975,12 +2545,12 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
     if nb.len() > 0u64 {
         let b0 = nb[0u64]
         if b0 >= 65u8 && b0 <= 90u8 {
-            if name == "Quickshell" || name == "Hyprland" || name == "Qt" || name == "JSON"
+            if name == "Quickshell" || name == "OSmundLayout" || name == "Hyprland" || name == "Qt" || name == "JSON"
                 || name == "Math" || name == "Object" || name == "Array" || name == "String"
                 || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
                 || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
                 || name == "Easing" || name == "Font" || name == "Text" || name == "Accessible"
-                || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "PowerProfiles"
+                || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "PowerProfiles" || name == "PowerProfile"
                 || name == "Bluetooth" || name == "Networking" || name == "Mpris" || name == "SystemTray"
                 || name == "Notifications" || name == "Greetd" || name == "Polkit" || name == "Pam"
                 || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock" {
@@ -2127,6 +2697,36 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
 priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_shell.value.QmlVal {
     if gname == "Quickshell" {
         if prop == "screens" { return .Array { id: e.screen_arr_id } }
+        if prop == "layout" {
+            let lsym = e.intern.intern("__osmund_layout")
+            e.record_dep(0u32, lsym)
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "preset", .Str { v: e.shell_layout.preset.clone() })
+            e.heap.obj_set(oid, "topBarVisible", .Bool { v: e.shell_layout.top_bar_visible })
+            e.heap.obj_set(oid, "topBarHeight", .Int { v: e.shell_layout.top_bar_height.to_i64() })
+            e.heap.obj_set(oid, "dockVisible", .Bool { v: e.shell_layout.dock_visible })
+            e.heap.obj_set(oid, "dockEdge", .Str { v: e.shell_layout.dock_edge.clone() })
+            e.heap.obj_set(oid, "dockHeight", .Int { v: e.shell_layout.dock_height.to_i64() })
+            e.heap.obj_set(oid, "dockWidth", .Int { v: e.shell_layout.dock_width.to_i64() })
+            e.heap.obj_set(oid, "taskbarMode", .Bool { v: e.shell_layout.taskbar_mode })
+            e.heap.obj_set(oid, "startMenuButton", .Bool { v: e.shell_layout.start_menu_button })
+            e.heap.obj_set(oid, "rightTray", .Bool { v: e.shell_layout.right_tray })
+            return .Object { id: oid }
+        }
+    }
+    if gname == "OSmundLayout" {
+        let lsym = e.intern.intern("__osmund_layout")
+        e.record_dep(0u32, lsym)
+        if prop == "preset" { return .Str { v: e.shell_layout.preset.clone() } }
+        if prop == "topBarVisible" { return .Bool { v: e.shell_layout.top_bar_visible } }
+        if prop == "topBarHeight" { return .Int { v: e.shell_layout.top_bar_height.to_i64() } }
+        if prop == "dockVisible" { return .Bool { v: e.shell_layout.dock_visible } }
+        if prop == "dockEdge" { return .Str { v: e.shell_layout.dock_edge.clone() } }
+        if prop == "dockHeight" { return .Int { v: e.shell_layout.dock_height.to_i64() } }
+        if prop == "dockWidth" { return .Int { v: e.shell_layout.dock_width.to_i64() } }
+        if prop == "taskbarMode" { return .Bool { v: e.shell_layout.taskbar_mode } }
+        if prop == "startMenuButton" { return .Bool { v: e.shell_layout.start_menu_button } }
+        if prop == "rightTray" { return .Bool { v: e.shell_layout.right_tray } }
     }
     if gname == "Hyprland" {
         if prop == "focusedMonitor" {
@@ -2218,8 +2818,27 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             return .Object { id: s_oid }
         }
         if prop == "nodes" {
+            let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(2u64)
+            let sa = e.heap.alloc_object()
+            e.heap.obj_set(sa, "volume", .Num { v: e.pw_state.sink_vol })
+            e.heap.obj_set(sa, "muted", .Bool { v: e.pw_state.sink_muted })
+            let sn = e.heap.alloc_object()
+            e.heap.obj_set(sn, "isSink", .Bool { v: true })
+            e.heap.obj_set(sn, "isStream", .Bool { v: false })
+            e.heap.obj_set(sn, "audio", .Object { id: sa })
+            e.heap.obj_set(sn, "description", .Str { v: e.pw_state.sink_name.clone() })
+            arr.push(.Object { id: sn })
+            let ma = e.heap.alloc_object()
+            e.heap.obj_set(ma, "volume", .Num { v: e.pw_state.source_vol })
+            e.heap.obj_set(ma, "muted", .Bool { v: e.pw_state.source_muted })
+            let mn = e.heap.alloc_object()
+            e.heap.obj_set(mn, "isSink", .Bool { v: false })
+            e.heap.obj_set(mn, "isStream", .Bool { v: false })
+            e.heap.obj_set(mn, "audio", .Object { id: ma })
+            e.heap.obj_set(mn, "description", .Str { v: e.pw_state.source_name.clone() })
+            arr.push(.Object { id: mn })
             let oid = e.heap.alloc_object()
-            e.heap.obj_set(oid, "values", .Array { id: e.heap.alloc_array(Vec.new()) })
+            e.heap.obj_set(oid, "values", .Array { id: e.heap.alloc_array(move arr) })
             return .Object { id: oid }
         }
     }
@@ -2255,8 +2874,13 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         }
     }
     if gname == "PowerProfiles" {
-        if prop == "profile" { return .Int { v: 1i64 } } // Balanced
+        if prop == "profile" { return .Int { v: e.power_profile } }
         if prop == "hasPerformanceProfile" { return .Bool { v: true } }
+    }
+    if gname == "PowerProfile" {
+        if prop == "PowerSaver" { return .Int { v: 0i64 } }
+        if prop == "Balanced" { return .Int { v: 1i64 } }
+        if prop == "Performance" { return .Int { v: 2i64 } }
     }
     if gname == "Bluetooth" {
         e.services_requested = true
@@ -2438,15 +3062,54 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "Key_PageUp" { return .Int { v: 0x01000016i64 } }
         if prop == "Key_PageDown" { return .Int { v: 0x01000017i64 } }
         if prop == "Key_Menu" { return .Int { v: 0x01000055i64 } }
-        if prop == "Key_F10" { return .Int { v: 0x01000039i64 } }
+        if prop == "Key_Insert" { return .Int { v: 0x01000006i64 } }
+        if prop == "Key_Pause" { return .Int { v: 0x01000008i64 } }
+        if prop == "Key_Print" { return .Int { v: 0x01000009i64 } }
+        if prop == "Key_ScrollLock" { return .Int { v: 0x01000026i64 } }
+        if prop == "Key_Shift" { return .Int { v: 0x01000020i64 } }
+        if prop == "Key_Control" { return .Int { v: 0x01000021i64 } }
+        if prop == "Key_Meta" { return .Int { v: 0x01000022i64 } }
+        if prop == "Key_Alt" { return .Int { v: 0x01000023i64 } }
+        if prop == "Key_AltGr" { return .Int { v: 0x01001103i64 } }
+        if prop == "Key_Super_L" { return .Int { v: 0x01000053i64 } }
+        if prop == "Key_Super_R" { return .Int { v: 0x01000054i64 } }
+        if prop == "Key_Hyper_L" { return .Int { v: 0x01000056i64 } }
+        if prop == "Key_Hyper_R" { return .Int { v: 0x01000057i64 } }
+        if prop == "Key_VolumeDown" { return .Int { v: 0x01000070i64 } }
+        if prop == "Key_VolumeMute" { return .Int { v: 0x01000071i64 } }
+        if prop == "Key_VolumeUp" { return .Int { v: 0x01000072i64 } }
+        if prop == "Key_MediaPlay" { return .Int { v: 0x01000080i64 } }
+        if prop == "Key_MediaPrevious" { return .Int { v: 0x01000082i64 } }
+        if prop == "Key_MediaNext" { return .Int { v: 0x01000083i64 } }
+        if prop == "Key_MediaTogglePlayPause" { return .Int { v: 0x01000086i64 } }
+        if prop == "Key_MonBrightnessUp" { return .Int { v: 0x010000b2i64 } }
+        if prop == "Key_MonBrightnessDown" { return .Int { v: 0x010000b3i64 } }
+        if prop == "Key_Calculator" { return .Int { v: 0x0100009di64 } }
+        if prop.starts_with("Key_F") && prop.len() >= 6u64 {
+            let fn_s = prop[5u64..prop.len()].clone()
+            let fn_n: Option<i64> = try std.num.parse_i64(fn_s)
+            if fn_n is .Some(n) && n >= 1i64 && n <= 35i64 {
+                return .Int { v: 0x0100002fi64 + n }
+            }
+        }
         if prop == "Key_Space" { return .Int { v: 0x20i64 } }
+        if prop == "NoModifier" { return .Int { v: 0i64 } }
         if prop == "ShiftModifier" { return .Int { v: 0x02000000i64 } }
         if prop == "ControlModifier" { return .Int { v: 0x04000000i64 } }
         if prop == "AltModifier" { return .Int { v: 0x08000000i64 } }
         if prop == "MetaModifier" { return .Int { v: 0x10000000i64 } }
+        if prop == "KeypadModifier" { return .Int { v: 0x20000000i64 } }
         if prop == "AllButtons" { return .Int { v: 0x07ffffffi64 } }
-        if prop == "PointingHandCursor" { return .Int { v: 13i64 } }
         if prop == "ArrowCursor" { return .Int { v: 0i64 } }
+        if prop == "CrossCursor" { return .Int { v: 2i64 } }
+        if prop == "IBeamCursor" { return .Int { v: 4i64 } }
+        if prop == "BlankCursor" { return .Int { v: 10i64 } }
+        if prop == "PointingHandCursor" { return .Int { v: 13i64 } }
+        if prop == "ClosedHandCursor" { return .Int { v: 18i64 } }
+        if prop == "Horizontal" { return .Int { v: 1i64 } }
+        if prop == "Vertical" { return .Int { v: 2i64 } }
+        if prop == "ImhNone" { return .Int { v: 0i64 } }
+        if prop == "ImhDigitsOnly" { return .Int { v: 0x20000i64 } }
         if prop == "TabFocusReason" { return .Int { v: 1i64 } }
         if prop == "BacktabFocusReason" { return .Int { v: 2i64 } }
         if prop.starts_with("Key_") && prop.len() == 5u64 {
@@ -2637,10 +3300,23 @@ priv fn Engine.eval_builtin_call(
             let rel = osmund_shell.value.to_string(args[0u64])
             return .Str { v: std.path.join(e.base_dir, rel) }
         }
-        if method == "formatDateTime" && args.len() >= 2u64 {
+        if (method == "formatDateTime" || method == "formatDate" || method == "formatTime") && args.len() >= 1u64 {
             let ms = osmund_shell.value.to_i64(args[0u64])
-            let fmt = osmund_shell.value.to_string(args[1u64])
+            let fmt = if args.len() >= 2u64 { osmund_shell.value.to_string(args[1u64]) }
+                else if method == "formatDate" { "yyyy-MM-dd" }
+                else if method == "formatTime" { "HH:mm" }
+                else { "yyyy-MM-dd HH:mm" }
             return .Str { v: osmund_shell.value.qt_format_datetime(ms, fmt) }
+        }
+        if method == "atob" && args.len() >= 1u64 {
+            return .Str { v: osmund_shell.value.qt_atob(osmund_shell.value.to_string(args[0u64])) }
+        }
+        if method == "btoa" && args.len() >= 1u64 {
+            return .Str { v: osmund_shell.value.qt_btoa(osmund_shell.value.to_string(args[0u64])) }
+        }
+        if method == "binding" && args.len() >= 1u64 {
+            let empty_b: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            return e.call_func_val(args[0u64].clone(), empty_b)
         }
         if method == "point" && args.len() >= 2u64 {
             let oid = e.heap.alloc_object()
@@ -3836,6 +4512,12 @@ priv fn Engine.eval_expr(
                 if name == "encodeURIComponent" && eval_args.len() >= 1u64 {
                     return .Str { v: encode_uri_component(osmund_shell.value.to_string(eval_args[0u64])) }
                 }
+                if name == "escape" && eval_args.len() >= 1u64 {
+                    return .Str { v: osmund_shell.value.js_escape(osmund_shell.value.to_string(eval_args[0u64])) }
+                }
+                if name == "unescape" && eval_args.len() >= 1u64 {
+                    return .Str { v: decode_uri_component(osmund_shell.value.to_string(eval_args[0u64])) }
+                }
                 if name == "qsTr" && eval_args.len() >= 1u64 {
                     return .Str { v: osmund_shell.value.to_string(eval_args[0u64]) }
                 }
@@ -3920,6 +4602,18 @@ priv fn Engine.eval_assign_target(
             match base {
                 .NodeRef { id } => e.set_prop(id, prop, move val)
                 .Object { id } => e.heap.obj_set(id, prop, move val)
+                .Str { v } => {
+                    if v == "__GLOBAL__PowerProfiles" && prop == "profile" {
+                        let pv = osmund_shell.value.to_i64(val)
+                        e.power_profile = pv
+                        let mode = if pv == 0i64 { "power-saver" } else if pv == 2i64 { "performance" } else { "balanced" }
+                        let cmd: Vec<str> = Vec.with_capacity(3u64)
+                        cmd.push("powerprofilesctl")
+                        cmd.push("set")
+                        cmd.push(mode)
+                        e.detached_cmds.push(move cmd)
+                    }
+                }
                 _ => {}
             }
         }

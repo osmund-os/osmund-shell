@@ -789,6 +789,21 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
     else if sym == osmund_shell.intern.SYM_WLR_LAYER { n.wlr_layer = osmund_shell.value.to_i64(val).to_u32() }
     else if sym == osmund_shell.intern.SYM_WLR_KB_FOCUS { n.wlr_kb_focus = osmund_shell.value.to_i64(val).to_u32() }
     else if sym == osmund_shell.intern.SYM_WLR_NAMESPACE { n.wlr_namespace = osmund_shell.value.to_string(val) }
+    else if sym == osmund_shell.intern.SYM_FONT_FAMILY { n.font_family = osmund_shell.value.to_string(val) }
+    else if sym == osmund_shell.intern.SYM_COLUMNS { let c = osmund_shell.value.to_i64(val).to_i32(); if c > 0i32 { n.grid_columns = c } }
+    else if sym == osmund_shell.intern.SYM_H_ALIGN { n.h_align = osmund_shell.value.to_i64(val).to_i32() }
+    else if sym == osmund_shell.intern.SYM_V_ALIGN { n.v_align = osmund_shell.value.to_i64(val).to_i32() }
+    else if sym == osmund_shell.intern.SYM_ECHO_MODE { n.echo_mode = osmund_shell.value.to_i64(val).to_i32() }
+    else if sym == osmund_shell.intern.SYM_ACTIVE_FOCUS { n.active_focus = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_CONTENT_X { n.content_x = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_CONTENT_Y { n.content_y = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_CELL_WIDTH { let v = osmund_shell.value.to_i64(val).to_i32(); if v > 0i32 { n.cell_w = v } }
+    else if sym == osmund_shell.intern.SYM_CELL_HEIGHT { let v = osmund_shell.value.to_i64(val).to_i32(); if v > 0i32 { n.cell_h = v } }
+    else if sym == osmund_shell.intern.SYM_PATH && n.kind == .Shape { n.svg_path = osmund_shell.value.to_string(val) }
+    else if sym == osmund_shell.intern.SYM_STROKE_COLOR && n.kind == .Shape { n.stroke_color = osmund_shell.value.val_to_color(val) }
+    else if sym == osmund_shell.intern.SYM_STROKE_WIDTH && n.kind == .Shape { n.stroke_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_FILL_COLOR && n.kind == .Shape { n.color = osmund_shell.value.val_to_color(val); n.has_color = true }
+    else if sym == osmund_shell.intern.SYM_BLUR_RADIUS || sym == osmund_shell.intern.SYM_BACKDROP_BLUR { n.blur_radius = osmund_shell.value.to_i64(val).to_i32() }
 }
 
 pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: osmund_shell.value.QmlVal) {
@@ -801,56 +816,10 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
             return
         }
     }
-    sync_hot_field(mut e.nodes[ni], sym, val)
-    if e.nodes[ni].kind == .GridLayout {
-        let cols_sym = e.intern.lookup("columns")
-        if sym == cols_sym {
-            let c = osmund_shell.value.to_i64(val).to_i32()
-            if c > 0i32 { e.nodes[ni].grid_columns = c }
-        }
+    if sym <= osmund_shell.intern.SYM_MAX_HOT {
+        sync_hot_field(mut e.nodes[ni], sym, val)
     }
-    // Sync extended visual/scroll/typography hot fields (O(1) interned lookup, zero allocs)
-    let ff_sym = e.intern.lookup("font.family")
-    if ff_sym != 0u32 && sym == ff_sym { e.nodes[ni].font_family = osmund_shell.value.to_string(val) }
-    let ha_sym = e.intern.lookup("horizontalAlignment")
-    if ha_sym != 0u32 && sym == ha_sym { e.nodes[ni].h_align = osmund_shell.value.to_i64(val).to_i32() }
-    let va_sym = e.intern.lookup("verticalAlignment")
-    if va_sym != 0u32 && sym == va_sym { e.nodes[ni].v_align = osmund_shell.value.to_i64(val).to_i32() }
-    let em_sym = e.intern.lookup("echoMode")
-    if em_sym != 0u32 && sym == em_sym { e.nodes[ni].echo_mode = osmund_shell.value.to_i64(val).to_i32() }
-    let af_sym = e.intern.lookup("activeFocus")
-    if af_sym != 0u32 && sym == af_sym { e.nodes[ni].active_focus = osmund_shell.value.to_bool(val) }
-    let cx_sym = e.intern.lookup("contentX")
-    if cx_sym != 0u32 && sym == cx_sym { e.nodes[ni].content_x = osmund_shell.value.to_f64(val) }
-    let cy_sym = e.intern.lookup("contentY")
-    if cy_sym != 0u32 && sym == cy_sym { e.nodes[ni].content_y = osmund_shell.value.to_f64(val) }
-    let cw_sym = e.intern.lookup("cellWidth")
-    if cw_sym != 0u32 && sym == cw_sym { let v = osmund_shell.value.to_i64(val).to_i32(); if v > 0i32 { e.nodes[ni].cell_w = v } }
-    let ch_sym = e.intern.lookup("cellHeight")
-    if ch_sym != 0u32 && sym == ch_sym { let v = osmund_shell.value.to_i64(val).to_i32(); if v > 0i32 { e.nodes[ni].cell_h = v } }
-    let path_sym = e.intern.lookup("path")
-    if path_sym != 0u32 && sym == path_sym && e.nodes[ni].kind == .Shape {
-        e.nodes[ni].svg_path = osmund_shell.value.to_string(val)
-    }
-    let sc_sym = e.intern.lookup("strokeColor")
-    if sc_sym != 0u32 && sym == sc_sym && e.nodes[ni].kind == .Shape {
-        e.nodes[ni].stroke_color = osmund_shell.value.val_to_color(val)
-    }
-    let sw_sym = e.intern.lookup("strokeWidth")
-    if sw_sym != 0u32 && sym == sw_sym && e.nodes[ni].kind == .Shape {
-        e.nodes[ni].stroke_w = osmund_shell.value.to_f64(val)
-    }
-    let fc_sym = e.intern.lookup("fillColor")
-    if fc_sym != 0u32 && sym == fc_sym && e.nodes[ni].kind == .Shape {
-        e.nodes[ni].color = osmund_shell.value.val_to_color(val)
-        e.nodes[ni].has_color = true
-    }
-    let br_sym = e.intern.lookup("blurRadius")
-    let bb_sym = e.intern.lookup("backdropBlur")
-    if (br_sym != 0u32 && sym == br_sym) || (bb_sym != 0u32 && sym == bb_sym) {
-        e.nodes[ni].blur_radius = osmund_shell.value.to_i64(val).to_i32()
-    }
-    // Sync Gradient / GradientStop onto parent Rectangle
+    // Sync GradientStop color onto parent Rectangle (only when node is GradientStop)
     if e.nodes[ni].kind == .GradientStop && sym == osmund_shell.intern.SYM_COLOR {
         let gpid = e.nodes[ni].parent
         if gpid != INVALID_NODE && gpid.to_u64() < e.nodes.len() {

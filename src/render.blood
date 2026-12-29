@@ -796,7 +796,13 @@ pub fn Renderer.render_frame_rich_offset(
                     for _ci in 0..n.text.len() { mb.push_str("*") }
                     mb.to_str() ?? n.text.clone()
                 } else { n.text.clone() }
-                let (tw, th, _asc, _desc) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, disp_txt)
+                let need_measure = (n.h_align & 6i32) != 0i32 || (n.v_align & 192i32) != 0i32 || (n.kind == .TextInput && n.active_focus)
+                let tw: i32 = 0i32
+                let th: i32 = 0i32
+                if need_measure {
+                    let (mw, mh, _asc, _desc) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, disp_txt)
+                    tw = mw; th = mh
+                }
                 let tx = if (n.h_align & 4i32) != 0i32 && n.comp_w > tw {
                     lx + (n.comp_w - tw) / 2i32
                 } else if (n.h_align & 2i32) != 0i32 && n.comp_w > tw {

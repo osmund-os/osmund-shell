@@ -189,7 +189,7 @@ OssContext *oss_create(uint32_t headless, int32_t default_w, int32_t default_h) 
         memset(&wc, 0, sizeof(wc));
         wc.lpfnWndProc = oss_wndproc;
         wc.hInstance = GetModuleHandleW(NULL);
-        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
         wc.lpszClassName = L"OSmundShellWindow";
         ctx->wnd_class = RegisterClassW(&wc);
         EnumDisplayMonitors(NULL, NULL, enum_mon_cb, (LPARAM)ctx);
@@ -395,7 +395,7 @@ uint32_t oss_create_lock_surface(OssContext *ctx, uint32_t output_id, int32_t wi
 }
 void oss_set_cursor_shape(OssContext *ctx, uint32_t wp_shape) {
     (void)ctx;
-    LPCWSTR cid = (wp_shape == 9) ? IDC_HAND : (wp_shape == 5 ? IDC_IBEAM : IDC_ARROW);
+    LPCWSTR cid = (wp_shape == 9) ? (LPCWSTR)IDC_HAND : (wp_shape == 5 ? (LPCWSTR)IDC_IBEAM : (LPCWSTR)IDC_ARROW);
     SetCursor(LoadCursorW(NULL, cid));
 }
 uint32_t oss_toplevel_count(const OssContext *ctx) { (void)ctx; return 0; }

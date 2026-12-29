@@ -244,8 +244,9 @@ static const struct wl_output_listener g_out_listener = {
 /* Pointer listener */
 static void ptr_enter(void *data, struct wl_pointer *p, uint32_t serial,
                       struct wl_surface *surface, wl_fixed_t sx, wl_fixed_t sy) {
-    (void)p; (void)serial;
+    (void)p;
     OssContext *ctx = (OssContext *)data;
+    ctx->pointer_enter_serial = serial;
     OssSurface *s = find_surface_by_wl(ctx, surface);
     if (!s) return;
     ctx->pointer_surface_id = s->id;
@@ -588,6 +589,11 @@ void oss_destroy(OssContext *ctx) {
     for (int i = 0; i < OSS_MAX_OUTPUTS; i++) {
         if (ctx->outputs[i].wl_out) wl_output_destroy(ctx->outputs[i].wl_out);
     }
+    if (ctx->cursor_shape_dev) wp_cursor_shape_device_v1_destroy(ctx->cursor_shape_dev);
+    if (ctx->cursor_shape_mgr) wp_cursor_shape_manager_v1_destroy(ctx->cursor_shape_mgr);
+    if (ctx->session_lock) ext_session_lock_v1_destroy(ctx->session_lock);
+    if (ctx->lock_mgr) ext_session_lock_manager_v1_destroy(ctx->lock_mgr);
+    if (ctx->toplevel_list) ext_foreign_toplevel_list_v1_destroy(ctx->toplevel_list);
     if (ctx->pointer) wl_pointer_destroy(ctx->pointer);
     if (ctx->keyboard) wl_keyboard_destroy(ctx->keyboard);
     if (ctx->seat) wl_seat_destroy(ctx->seat);
@@ -643,6 +649,9 @@ uint32_t oss_create_layer_surface(OssContext *ctx, uint32_t output_id, uint32_t 
                                   int32_t m_top, int32_t m_right, int32_t m_bottom, int32_t m_left,
                                   uint32_t kb_interactivity, const uint8_t *ns, size_t ns_len) {
     if (!ctx) return 0;
+    if (!ctx->headless && ctx->compositor && !ctx->layer_shell && ctx->xdg_wm_base) {
+        return oss_create_toplevel_surface(ctx, width, height, ns, ns_len, (const uint8_t *)"osmund-shell", 12u);
+    }
     OssSurface *s = NULL;
     for (int i = 0; i < OSS_MAX_SURFACES; i++) {
         if (!ctx->surfaces[i].in_use) { s = &ctx->surfaces[i]; break; }

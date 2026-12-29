@@ -38,6 +38,7 @@ See [BENCHMARK.md](BENCHMARK.md) for the full methodology, hardware details, all
 - **Full Quickshell & QML Parity (Zero Stubs):**
   - **Windowing & Wayland Protocols:** `ShellRoot`, `PanelWindow` (`zwlr_layer_shell_v1` + automatic `xdg_wm_base` fallback + `WlrLayershell` + window-local click-through `Region` input masks), fit-anchored `PopupWindow` (defaults hidden, destroys surface + frees FB on close), `FloatingWindow` (`xdg_toplevel`), independent per-window framebuffers & damage tracking, `WlSessionLock` (`ext-session-lock-v1`), `cursor-shape-v1`, `ext-foreign-toplevel-list-v1`, `HyprlandFocusGrab`, `Shortcut`, full `MouseArea` (`acceptedButtons`, `Left/Right/MiddleButton`, `onEntered/Exited/Pressed/Released/Clicked/DoubleClicked`, `cursorShape`), `HoverHandler`, `WheelHandler`, and full XKB UTF-32 keyboard input (`TextInput`/`TextEdit`, password masking + caret).
   - **Typography, Graphics, Liquid Glass & Animations:** Real FreeType2 + Fontconfig anti-aliased UTF-8 & Nerd Font glyph cache (`TextMetrics`, alignment/family/bold), Apple-grade lazy Dual-Kawase `BackdropBlur` (13-tap downsample / 9-tap upsample, shadows/borders painted after blur), `Gradient` / `LinearGradient` / `GradientStop`, `clip: true` scissor clipping & inherited `opacity`, `libpng` + pure-Bloodlang SVG icon rasterizer, live `Canvas` (`CanvasRenderingContext2D`), `QtQuick.Shapes` (`Shape`/`ShapePath`/`PathSvg`), and `NumberAnimation` / `ColorAnimation` / `Behavior` with 16 `Easing` curves at 120 FPS active pacing.
+  - **Built-In Zero-Vision AI MCP & Semantic Controls (`osmund-shell mcp`):** Native JSON-RPC 2.0 MCP stdio server (`2024-11-05`) and direct AI IPC verbs (`AI_TREE`, `AI_FIND`, `AI_CLICK`, `AI_HOVER`, `AI_TYPE`, `AI_KEY`, `AI_SCROLL`, `AI_SET_PROP`, `AI_SET_LAYOUT`) exposing the live `osmund.semantic.v1` accessibility tree (surfaces, roles, `Accessible.name`/labels, rects, states, actions, IPC targets, and layout presets) so AI agents see and control every widget in `<1 ms` with **0 vision tokens** and zero screenshots.
   - **Dynamic Models, Declarative Layouts & Headless Testing:** Live reactive model re-expansion for `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, and `Loader` (`sourceComponent`/`active`/`onLoaded`/`PolkitAgent`), native `~/.config/osmund/current/layout.json` hot-reload (`osmund`, `windows-11`, `omarchy`, `ubuntu`, `macos` via `OSmundLayout` / `Quickshell.layout`), and deterministic headless `--scene-snapshot` layout/hitbox/surface inspection for zero-compositor CI testing.
   - **1:1 Hyprland & Pure-Bloodlang `osmund-wm` Interop:** Auto-discovers `$OSMUND_WM_IPC_SOCK` / `$OSMUND_WM_EVENT_SOCK` (Bloodlang `osmund-wm-blood`) and `$HYPRLAND_INSTANCE_SIGNATURE` (`.socket.sock` + `.socket2.sock`), polling compositor events in the same kernel `poll()` as Wayland + IPC for `<1 ms` workspace, monitor, and active-window reactivity (`Hyprland.dispatch`, `monitors`, `monitorFor(screen)`, `focusedMonitor`, `focusedWorkspace`, `workspaces`, `toplevels`, `activeToplevel`, `refreshMonitors/Workspaces/Toplevels`).
   - **Native Linux Desktop Services:** Live backends for `DesktopEntries`, `Quickshell.iconPath`, `UPower` (multi-device `/sys/class/power_supply`), `Pipewire` (`wpctl`), `Bluetooth` (`bluetoothctl`), `Networking` (`nmcli`), `Mpris` (`playerctl`), `SystemTray`, `Notifications`, `Polkit`, `Pam`, `Greetd` (`$GREETD_SOCK`), `Process` (`StdioCollector`/`SplitParser`), `FileView` (`watchChanges`), `Quickshell.Io.Socket`, and per-config Unix-socket `IpcHandler`.
@@ -64,6 +65,7 @@ See [BENCHMARK.md](BENCHMARK.md) for the full methodology, hardware details, all
 | `src/hyprland.blood` | Live `.socket.sock` dispatch & `.socket2.sock` reactive event stream for Bloodlang `osmund-wm` and Hyprland |
 | `src/services.blood` & `src/services_live.blood` | Live Linux desktop service backends (`DesktopEntries`, `UPower`, `Pipewire`, `Bluetooth`, `Networking`, `Mpris`, `SystemTray`, `Notifications`, `Polkit`, `Pam`, `Greetd`, `Socket`) |
 | `src/runtime.blood` | Multi-file hydration, `FileView` watcher, QML hot-reload, adaptive idle/120 FPS wake scheduler, `Process` runner, per-config Unix IPC |
+| `src/ai_mcp.blood` | Zero-vision `osmund.semantic.v1` accessibility tree, direct AI semantic control verbs, and built-in JSON-RPC 2.0 MCP stdio server (`osmund-shell mcp`) |
 | `src/wl_ffi.blood` & `csrc/{wl,win}_client_bridge.c` | Safe `extern service WaylandClient` bridge for Wayland (`zwlr_layer_shell_v1`, `xdg_wm_base`, `ext-session-lock-v1`, `cursor-shape-v1`, `ext-foreign-toplevel-list-v1`, multi-FD `poll()`) and Windows Win32/DWM |
 | `src/main.blood` | Drop-in Quickshell CLI (`-p`, `-c`, `-n`, `ipc show/call/prop`, `list`, `kill`, `--headless`, `--check-qml`, `--eval-once`, `--bench-suite`, `--dump-ppm`) |
 
@@ -74,7 +76,7 @@ See [BENCHMARK.md](BENCHMARK.md) for the full methodology, hardware details, all
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every pull request:
 
 1. **Zero-`unsafe` gate** (`make check-unsafe`) — guarantees `0` `unsafe` blocks or `std.Unsafe` imports across `src/*.blood`.
-2. **Typecheck, unit/integration/parity tests, and dual release builds** (`make check && make test && make build && make build-optz` — 34 tests).
+2. **Typecheck, unit/integration/parity tests, and dual release builds** (`make check && make test && make build && make build-optz` — 35 tests + headless `--scene-snapshot` + live stdio `osmund-shell mcp` E2E verification).
 3. **Automated PR Benchmark Comparison & Sticky Comment** — builds both the PR head and `origin/main`, runs `bench/ci_bench.py --compare --enforce-budgets` (measuring Idle CPU %, Idle RAM, Active CPU %, Active RAM, IPC latency, Cold Startup, Reactive/Layout/SIMD microbenchmarks, Hot-Reload, Binary size, `ldd` libs, OS threads), uploads JSON + Markdown artifacts, writes to the GitHub Actions Step Summary, and posts/updates a sticky benchmark diff table directly on the PR.
 4. **Native Windows Win32/DWM & GDI Verification** (`windows-latest`) — compiles `csrc/win_client_bridge.c`, `csrc/gfx_bridge_win.c`, and `csrc/win_bridge_smoke.c` under `cl /W3 /WX /O2` and runs the native Win32 bridge smoke test.
 
@@ -123,4 +125,13 @@ osmund-shell ipc show
 osmund-shell ipc call shell ready
 osmund-shell ipc call ui describe
 osmund-shell ipc prop probe status
+
+# Zero-vision AI semantic inspection & control (0 screenshots / 0 vision tokens)
+osmund-shell ai tree
+osmund-shell ai click "Power saver"
+osmund-shell ai type "App search" "terminal" 1
+osmund-shell ai layout windows-11
+
+# Launch built-in JSON-RPC 2.0 MCP stdio server (9 tools: shell_observe/find/click/hover/type/key/scroll/ipc_call/set_layout)
+osmund-shell mcp
 ```

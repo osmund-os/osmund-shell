@@ -2546,6 +2546,19 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
         if pid != INVALID_NODE { return .NodeRef { id: pid } }
         return .Null
     }
+    // 2b. Delegate context (`modelData` / `index`) walks up ancestors to the enclosing Repeater/ListView/GridView/Variants delegate
+    if (name == "modelData" || name == "index") && node_id != INVALID_NODE {
+        let sym = if name == "modelData" { osmund_shell.intern.SYM_MODEL_DATA } else { osmund_shell.intern.SYM_INDEX }
+        let cur = node_id
+        let hops: u32 = 0u32
+        while cur != INVALID_NODE && cur.to_u64() < e.nodes.len() && hops < 12u32 {
+            if e.nodes[cur.to_u64()].props.contains(sym) {
+                return e.get_prop_by_sym(cur, sym)
+            }
+            cur = e.nodes[cur.to_u64()].parent
+            hops += 1u32
+        }
+    }
     // 3. Component ID lookup in scope_root
     if scope_root != INVALID_NODE && scope_root.to_u64() < e.nodes.len() {
         if e.nodes[scope_root.to_u64()].id_map.get_view(name) is .Some(tid) {

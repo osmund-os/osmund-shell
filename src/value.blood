@@ -1,0 +1,507 @@
+/// OSmund Shell — Compact Tagged QML/JS Value Representation, Color Engine, JSON & Date Helpers
+namespace osmund_shell.value
+
+pub const INVALID_REF: u32 = 0xFFFFFFFFu32
+
+pub enum QmlVal {
+    Undefined
+    Null
+    Bool { v: bool }
+    Int { v: i64 }
+    Num { v: f64 }
+    Str { v: str }
+    Color { argb: u32 }
+    Array { id: u32 }
+    Object { id: u32 }
+    NodeRef { id: u32 }
+    Date { ms: i64 }
+    RegExp { pattern: str, flags: str }
+    Func {
+        doc_id: u32
+        body_expr: u32
+        body_stmt: u32
+        params: Vec<str>
+        owner_node: u32
+    }
+}
+
+pub struct ValueHeap {
+    pub arrays: Vec<Vec<QmlVal>>
+    pub objects: Vec<Map<str, QmlVal>>
+}
+
+pub fn ValueHeap.new() -> ValueHeap {
+    ValueHeap {
+        arrays: Vec.with_capacity(128u64)
+        objects: Vec.with_capacity(128u64)
+    }
+}
+
+pub fn ValueHeap.alloc_array(mut h: ValueHeap, move items: Vec<QmlVal>) -> u32 {
+    let id = h.arrays.len().to_u32()
+    h.arrays.push(move items)
+    id
+}
+
+pub fn ValueHeap.alloc_object(mut h: ValueHeap) -> u32 {
+    let id = h.objects.len().to_u32()
+    h.objects.push(Map.new())
+    id
+}
+
+pub fn ValueHeap.obj_set(mut h: ValueHeap, obj_id: u32, key: str, move val: QmlVal) {
+    let i = obj_id.to_u64()
+    if i < h.objects.len() {
+        h.objects[i].insert(key.clone(), move val)
+    }
+}
+
+pub fn ValueHeap.obj_get(h: ValueHeap, obj_id: u32, key: str) -> QmlVal {
+    let i = obj_id.to_u64()
+    if i < h.objects.len() {
+        if h.objects[i].get_view(key) is .Some(v) {
+            return v.to_owned()
+        }
+    }
+    QmlVal.Undefined
+}
+
+pub fn ValueHeap.obj_has(h: ValueHeap, obj_id: u32, key: str) -> bool {
+    let i = obj_id.to_u64()
+    if i < h.objects.len() {
+        return h.objects[i].contains(key)
+    }
+    false
+}
+
+pub fn ValueHeap.arr_len(h: ValueHeap, arr_id: u32) -> u64 {
+    let i = arr_id.to_u64()
+    if i < h.arrays.len() { h.arrays[i].len() } else { 0u64 }
+}
+
+pub fn ValueHeap.arr_get(h: ValueHeap, arr_id: u32, idx: u64) -> QmlVal {
+    let i = arr_id.to_u64()
+    if i < h.arrays.len() && idx < h.arrays[i].len() {
+        return h.arrays[i][idx].clone()
+    }
+    QmlVal.Undefined
+}
+
+pub fn ValueHeap.arr_push(mut h: ValueHeap, arr_id: u32, move v: QmlVal) {
+    let i = arr_id.to_u64()
+    if i < h.arrays.len() {
+        h.arrays[i].push(move v)
+    }
+}
+
+// =========================================================================
+// Conversions & Truthiness
+// =========================================================================
+
+pub fn to_bool(v: QmlVal) -> bool {
+    match v {
+        .Undefined | .Null => false
+        .Bool { v } => v
+        .Int { v } => v != 0i64
+        .Num { v } => v != 0.0 && v == v
+        .Str { v } => v.len() > 0u64
+        .Color { argb } => argb != 0u32
+        _ => true
+    }
+}
+
+pub fn to_f64(v: QmlVal) -> f64 {
+    match v {
+        .Undefined => 0.0
+        .Null => 0.0
+        .Bool { v } => if v { 1.0 } else { 0.0 }
+        .Int { v } => v.to_f64()
+        .Num { v } => v
+        .Str { v } => {
+            let t = v.trim()
+            if t.is_empty() { 0.0 } else { std.num.parse_f64(t) ?? 0.0 }
+        }
+        .Date { ms } => ms.to_f64()
+        _ => 0.0
+    }
+}
+
+pub fn to_i64(v: QmlVal) -> i64 {
+    match v {
+        .Int { v } => v
+        .Num { v } => v.to_i64()
+        .Bool { v } => if v { 1i64 } else { 0i64 }
+        .Str { v } => {
+            let t = v.trim()
+            std.num.parse_i64(t) ?? (std.num.parse_f64(t) ?? 0.0).to_i64()
+        }
+        .Date { ms } => ms
+        _ => 0i64
+    }
+}
+
+pub fn to_string(v: QmlVal) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Null => "null"
+        .Bool { v } => if v { "true" } else { "false" }
+        .Int { v } => "$v"
+        .Num { v } => {
+            let iv = v.to_i64()
+            if iv.to_f64() == v { "$iv" } else { "$v" }
+        }
+        .Str { v } => v.clone()
+        .Color { argb } => color_to_hex(argb)
+        .Array { .. } => "[Array]"
+        .Object { .. } => "[object Object]"
+        .NodeRef { id } => "[QMLNode#$id]"
+        .Date { ms } => "$ms"
+        .RegExp { pattern, flags } => "/$pattern/$flags"
+        .Func { .. } => "[Function]"
+    }
+}
+
+pub fn typeof_str(v: QmlVal) -> str {
+    match v {
+        .Undefined => "undefined"
+        .Null => "object"
+        .Bool { .. } => "boolean"
+        .Int { .. } | .Num { .. } => "number"
+        .Str { .. } | .Color { .. } => "string"
+        .Func { .. } => "function"
+        _ => "object"
+    }
+}
+
+pub fn strict_eq(a: QmlVal, b: QmlVal) -> bool {
+    match (a, b) {
+        (.Undefined, .Undefined) => true
+        (.Null, .Null) => true
+        (.Bool { v: x }, .Bool { v: y }) => x == y
+        (.Int { v: x }, .Int { v: y }) => x == y
+        (.Num { v: x }, .Num { v: y }) => x == y
+        (.Int { v: x }, .Num { v: y }) => x.to_f64() == y
+        (.Num { v: x }, .Int { v: y }) => x == y.to_f64()
+        (.Str { v: x }, .Str { v: y }) => x == y
+        (.Color { argb: x }, .Color { argb: y }) => x == y
+        (.Color { argb: x }, .Str { v: y }) => parse_color(y) == .Some(x)
+        (.Str { v: x }, .Color { argb: y }) => parse_color(x) == .Some(y)
+        (.Array { id: x }, .Array { id: y }) => x == y
+        (.Object { id: x }, .Object { id: y }) => x == y
+        (.NodeRef { id: x }, .NodeRef { id: y }) => x == y
+        (.Date { ms: x }, .Date { ms: y }) => x == y
+        _ => false
+    }
+}
+
+pub fn loose_eq(a: QmlVal, b: QmlVal) -> bool {
+    if strict_eq(a, b) { return true }
+    match (a, b) {
+        (.Null, .Undefined) | (.Undefined, .Null) => true
+        (.Int { .. }, .Str { .. }) | (.Str { .. }, .Int { .. })
+        | (.Num { .. }, .Str { .. }) | (.Str { .. }, .Num { .. })
+        | (.Bool { .. }, _) | (_, .Bool { .. }) => to_f64(a) == to_f64(b)
+        _ => false
+    }
+}
+
+// =========================================================================
+// CSS / Qt Color Engine (ARGB8888: 0xAARRGGBB)
+// =========================================================================
+
+priv fn hex_nib(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i32() }
+    else { -1i32 }
+}
+
+priv fn hex_byte(a: u8, b: u8) -> Option<u32> {
+    let hi = hex_nib(a)
+    let lo = hex_nib(b)
+    if hi < 0i32 || lo < 0i32 { return .None }
+    .Some(((hi << 4i32) | lo).to_u32())
+}
+
+pub fn parse_color(s: str) -> Option<u32> {
+    let t = s.trim()
+    if t == "transparent" { return .Some(0x00000000u32) }
+    if t == "black" { return .Some(0xFF000000u32) }
+    if t == "white" { return .Some(0xFFFFFFFFu32) }
+    if t == "red" { return .Some(0xFFFF0000u32) }
+    if t == "green" { return .Some(0xFF008000u32) }
+    if t == "blue" { return .Some(0xFF0000FFu32) }
+    if t == "yellow" { return .Some(0xFFFFFF00u32) }
+    if t == "cyan" { return .Some(0xFF00FFFFu32) }
+    if t == "gray" || t == "grey" { return .Some(0xFF808080u32) }
+    if t == "orange" { return .Some(0xFFFFA500u32) }
+    if t == "magenta" { return .Some(0xFFFF00FFu32) }
+
+    let bytes: [u8] = t
+    if bytes.len() == 0u64 || bytes[0u64] != 35u8 { return .None } // '#'
+    if bytes.len() == 4u64 {
+        let r = hex_nib(bytes[1u64])
+        let g = hex_nib(bytes[2u64])
+        let b = hex_nib(bytes[3u64])
+        if r < 0i32 || g < 0i32 || b < 0i32 { return .None }
+        let ru = (r * 17i32).to_u32()
+        let gu = (g * 17i32).to_u32()
+        let bu = (b * 17i32).to_u32()
+        return .Some(0xFF000000u32 | (ru << 16u32) | (gu << 8u32) | bu)
+    }
+    if bytes.len() == 7u64 {
+        let .Some(r) = hex_byte(bytes[1u64], bytes[2u64]) else { return .None }
+        let .Some(g) = hex_byte(bytes[3u64], bytes[4u64]) else { return .None }
+        let .Some(b) = hex_byte(bytes[5u64], bytes[6u64]) else { return .None }
+        return .Some(0xFF000000u32 | (r << 16u32) | (g << 8u32) | b)
+    }
+    if bytes.len() == 9u64 {
+        // Qt QML uses #AARRGGBB
+        let .Some(a) = hex_byte(bytes[1u64], bytes[2u64]) else { return .None }
+        let .Some(r) = hex_byte(bytes[3u64], bytes[4u64]) else { return .None }
+        let .Some(g) = hex_byte(bytes[5u64], bytes[6u64]) else { return .None }
+        let .Some(b) = hex_byte(bytes[7u64], bytes[8u64]) else { return .None }
+        return .Some((a << 24u32) | (r << 16u32) | (g << 8u32) | b)
+    }
+    .None
+}
+
+pub fn val_to_color(v: QmlVal) -> u32 {
+    match v {
+        .Color { argb } => argb
+        .Str { v } => parse_color(v) ?? 0x00000000u32
+        _ => 0x00000000u32
+    }
+}
+
+priv fn hex_char(n: u32) -> u8 {
+    let d = n & 0xFu32
+    if d < 10u32 { (48u32 + d).to_u8() } else { (87u32 + d).to_u8() }
+}
+
+pub fn color_to_hex(argb: u32) -> str {
+    let a = (argb >> 24u32) & 0xFFu32
+    let r = (argb >> 16u32) & 0xFFu32
+    let g = (argb >> 8u32) & 0xFFu32
+    let b = argb & 0xFFu32
+    let buf = std.bytes.Bytes.with_capacity(9u64)
+    buf.push_byte(35u8)
+    if a != 255u32 {
+        buf.push_byte(hex_char(a >> 4u32))
+        buf.push_byte(hex_char(a))
+    }
+    buf.push_byte(hex_char(r >> 4u32))
+    buf.push_byte(hex_char(r))
+    buf.push_byte(hex_char(g >> 4u32))
+    buf.push_byte(hex_char(g))
+    buf.push_byte(hex_char(b >> 4u32))
+    buf.push_byte(hex_char(b))
+    buf.to_str() ?? "#000000"
+}
+
+pub fn qt_rgba(r: f64, g: f64, b: f64, a: f64) -> u32 {
+    let ru = std.num.clamp((r * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u32()
+    let gu = std.num.clamp((g * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u32()
+    let bu = std.num.clamp((b * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u32()
+    let au = std.num.clamp((a * 255.0 + 0.5).to_i64(), 0i64, 255i64).to_u32()
+    (au << 24u32) | (ru << 16u32) | (gu << 8u32) | bu
+}
+
+pub fn qt_lighter(argb: u32, factor: f64) -> u32 {
+    let a = (argb >> 24u32) & 0xFFu32
+    let r = std.num.clamp((((argb >> 16u32) & 0xFFu32).to_f64() * factor).to_i64(), 0i64, 255i64).to_u32()
+    let g = std.num.clamp((((argb >> 8u32) & 0xFFu32).to_f64() * factor).to_i64(), 0i64, 255i64).to_u32()
+    let b = std.num.clamp(((argb & 0xFFu32).to_f64() * factor).to_i64(), 0i64, 255i64).to_u32()
+    (a << 24u32) | (r << 16u32) | (g << 8u32) | b
+}
+
+pub fn qt_darker(argb: u32, factor: f64) -> u32 {
+    let inv = if factor > 0.001 { 1.0 / factor } else { 0.5 }
+    qt_lighter(argb, inv)
+}
+
+// =========================================================================
+// JSON <-> QmlVal Bridge
+// =========================================================================
+
+pub fn json_to_val(mut h: ValueHeap, jv: std.json.Value) -> QmlVal {
+    if jv.is_null() { return .Null }
+    if jv.as_bool() is .Some(b) { return .Bool { v: b } }
+    if jv.as_i64() is .Some(i) { return .Int { v: i } }
+    if jv.is_number() {
+        let s = jv.encode()
+        let f = std.num.parse_f64(s) ?? 0.0
+        return .Num { v: f }
+    }
+    if jv.as_str() is .Some(s) { return .Str { v: s } }
+    match jv {
+        .List { items } => {
+            let out: Vec<QmlVal> = Vec.with_capacity(items.len())
+            for i in 0..items.len() {
+                out.push(json_to_val(mut h, items[i]))
+            }
+            .Array { id: h.alloc_array(move out) }
+        }
+        .Object { keys, values } => {
+            let oid = h.alloc_object()
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0..n {
+                let v = json_to_val(mut h, values[i])
+                h.obj_set(oid, keys[i], move v)
+            }
+            .Object { id: oid }
+        }
+        _ => .Null
+    }
+}
+
+pub fn parse_json_val(mut h: ValueHeap, text: str) -> QmlVal {
+    try {
+        let jv = std.json.Value.parse(text)?
+        return json_to_val(mut h, jv)
+    } catch {
+        _ => { return .Null }
+    }
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(34u8)
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else { out.push_byte(b) }
+    }
+    out.push_byte(34u8)
+}
+
+priv fn stringify_into(h: ValueHeap, v: QmlVal, depth: u32, mut out: std.bytes.Bytes) {
+    if depth > 32u32 { out.push_str("null"); return }
+    match v {
+        .Undefined | .Null | .Func { .. } => out.push_str("null")
+        .Bool { v } => out.push_str(if v { "true" } else { "false" })
+        .Int { v } => out.push_i64(v)
+        .Num { v } => {
+            let iv = v.to_i64()
+            if iv.to_f64() == v { out.push_i64(iv) } else { out.push_str("$v") }
+        }
+        .Str { v } => push_json_escaped(mut out, v)
+        .Color { argb } => push_json_escaped(mut out, color_to_hex(argb))
+        .Date { ms } => out.push_i64(ms)
+        .RegExp { .. } => out.push_str("{}")
+        .NodeRef { id } => {
+            out.push_str("{\"nodeId\":")
+            out.push_u64(id.to_u64())
+            out.push_byte(125u8)
+        }
+        .Array { id } => {
+            out.push_byte(91u8)
+            let idx = id.to_u64()
+            if idx < h.arrays.len() {
+                let n = h.arrays[idx].len()
+                for i in 0..n {
+                    if i > 0u64 { out.push_byte(44u8) }
+                    stringify_into(h, h.arrays[idx][i], depth + 1u32, mut out)
+                }
+            }
+            out.push_byte(93u8)
+        }
+        .Object { id } => {
+            out.push_byte(123u8)
+            let idx = id.to_u64()
+            if idx < h.objects.len() {
+                let keys = h.objects[idx].keys_view()
+                for i in 0..keys.len() {
+                    if i > 0u64 { out.push_byte(44u8) }
+                    let k = keys[i]
+                    push_json_escaped(mut out, k)
+                    out.push_byte(58u8)
+                    if h.objects[idx].get_view(k) is .Some(val) {
+                        stringify_into(h, val, depth + 1u32, mut out)
+                    } else {
+                        out.push_str("null")
+                    }
+                }
+            }
+            out.push_byte(125u8)
+        }
+    }
+}
+
+pub fn val_to_json(h: ValueHeap, v: QmlVal) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    stringify_into(h, v, 0u32, mut out)
+    out.to_str() ?? "null"
+}
+
+// =========================================================================
+// Date & Qt.formatDateTime Helper
+// =========================================================================
+
+priv fn pad2(n: i64) -> str {
+    if n < 10i64 && n >= 0i64 { "0$n" } else { "$n" }
+}
+
+pub fn qt_format_datetime(ms: i64, fmt: str) -> str {
+    let secs = ms / 1000i64
+    let days = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    let sec_of_day = secs - days * 86400i64
+    let hour = sec_of_day / 3600i64
+    let min = (sec_of_day % 3600i64) / 60i64
+    let sec = sec_of_day % 60i64
+    let clamped_days = std.num.clamp(days, -1000000i64, 1000000i64)
+    let dt = std.time.civil_from_days(clamped_days)
+    let wd = std.time.weekday(dt)
+    let ddd = match wd {
+        .Mon => "Mon"
+        .Tue => "Tue"
+        .Wed => "Wed"
+        .Thu => "Thu"
+        .Fri => "Fri"
+        .Sat => "Sat"
+        .Sun => "Sun"
+    }
+    let m_u = dt.month.to_u64()
+    let mmm = if m_u == 1u64 { "Jan" } else if m_u == 2u64 { "Feb" } else if m_u == 3u64 { "Mar" }
+        else if m_u == 4u64 { "Apr" } else if m_u == 5u64 { "May" } else if m_u == 6u64 { "Jun" }
+        else if m_u == 7u64 { "Jul" } else if m_u == 8u64 { "Aug" } else if m_u == 9u64 { "Sep" }
+        else if m_u == 10u64 { "Oct" } else if m_u == 11u64 { "Nov" } else { "Dec" }
+    let h12 = if hour % 12i64 == 0i64 { 12i64 } else { hour % 12i64 }
+    let ap = if hour >= 12i64 { "PM" } else { "AM" }
+
+    let res = fmt.replace("yyyy", "${dt.year}")
+    res = res.replace("ddd", ddd)
+    res = res.replace("MMM", mmm)
+    res = res.replace("MM", pad2(m_u.to_i64()))
+    res = res.replace("dd", pad2(dt.day.to_i64()))
+    res = res.replace("HH", pad2(hour))
+    res = res.replace("hh", pad2(h12))
+    res = res.replace("mm", pad2(min))
+    res = res.replace("ss", pad2(sec))
+    res = res.replace("AP", ap)
+    res = res.replace("h:", "$h12:")
+    res
+}
+
+test "color parser, JSON bridge, and Qt.formatDateTime work cleanly" {
+    assert parse_color("#040b1c") == .Some(0xFF040B1Cu32)
+    assert parse_color("#c8102e") == .Some(0xFFC8102Eu32)
+    assert parse_color("transparent") == .Some(0x00000000u32)
+    assert color_to_hex(0xFFC8102Eu32) == "#c8102e"
+
+    let h = ValueHeap.new()
+    let v = parse_json_val(mut h, "{\"active\":true,\"step\":3,\"status\":\"active\"}")
+    if v is .Object { id } {
+        assert to_bool(h.obj_get(id, "active"))
+        assert to_i64(h.obj_get(id, "step")) == 3i64
+        assert to_string(h.obj_get(id, "status")) == "active"
+    } else {
+        assert false
+    }
+
+    let formatted = qt_format_datetime(0i64, "ddd dd MMM  HH:mm")
+    assert formatted == "Thu 01 Jan  00:00"
+}

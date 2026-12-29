@@ -1,0 +1,1415 @@
+/// OSmund Shell — Full Recursive-Descent QML + Pratt ECMAScript Parser
+///
+/// Parses real Qt6 / Quickshell `.qml` files (including `pragma Singleton`, `//@ pragma`,
+/// `component Foo: Bar {}`, `Behavior on prop {}`, grouped properties `anchors { ... }`,
+/// typed QML functions `function foo(x: int): void {}`, signal handlers, arrow functions,
+/// regexes, templates, destructuring) and `.pragma library` `.js` helper modules.
+namespace osmund_shell.parser
+
+priv struct Parser {
+    src: str
+    toks: Vec<osmund_shell.lexer.Token>
+    pos: u64
+    arena: osmund_shell.ast.AstArena
+    errors: Vec<str>
+}
+
+priv fn Parser.new(src: str) -> Parser {
+    let toks = osmund_shell.lexer.lex(src)
+    Parser {
+        src: src.clone()
+        toks: move toks
+        pos: 0u64
+        arena: osmund_shell.ast.AstArena.new()
+        errors: Vec.new()
+    }
+}
+
+priv fn Parser.cur(p: Parser) -> osmund_shell.lexer.Token {
+    if p.pos < p.toks.len() { p.toks[p.pos] } else { p.toks[p.toks.len() - 1u64] }
+}
+
+priv fn Parser.peek_at(p: Parser, off: u64) -> osmund_shell.lexer.Token {
+    let idx = p.pos + off
+    if idx < p.toks.len() { p.toks[idx] } else { p.toks[p.toks.len() - 1u64] }
+}
+
+priv fn Parser.kind(p: Parser) -> osmund_shell.lexer.TokKind {
+    p.cur().kind
+}
+
+priv fn Parser.text(p: Parser) -> view str from { p } {
+    osmund_shell.lexer.token_text(p.src, p.cur())
+}
+
+priv fn Parser.text_of(p: Parser, t: osmund_shell.lexer.Token) -> view str from { p } {
+    osmund_shell.lexer.token_text(p.src, t)
+}
+
+priv fn Parser.at(p: Parser, k: osmund_shell.lexer.TokKind) -> bool {
+    p.kind() == k
+}
+
+priv fn Parser.at_kw(p: Parser, kw: str) -> bool {
+    p.kind() == .Ident && p.text() == kw
+}
+
+priv fn Parser.advance(mut p: Parser) -> osmund_shell.lexer.Token {
+    let t = p.cur()
+    if p.pos + 1u64 < p.toks.len() {
+        p.pos += 1u64
+    }
+    t
+}
+
+priv fn Parser.eat(mut p: Parser, k: osmund_shell.lexer.TokKind) -> bool {
+    if p.kind() == k {
+        let _ = p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.eat_kw(mut p: Parser, kw: str) -> bool {
+    if p.at_kw(kw) {
+        let _ = p.advance()
+        return true
+    }
+    false
+}
+
+priv fn Parser.note_err(mut p: Parser, msg: str) {
+    if p.errors.len() < 16u64 {
+        let ln = p.cur().line
+        let tx = p.text().to_owned()
+        p.errors.push("line $ln near '$tx': $msg")
+    }
+}
+
+priv fn unquote_string(raw: str) -> str {
+    let bytes: [u8] = raw
+    let n = bytes.len()
+    if n < 2u64 { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 1u64
+    let end = n - 1u64
+    while i < end {
+        let b = bytes[i]
+        if b == 92u8 && i + 1u64 < end {
+            let nxt = bytes[i + 1u64]
+            if nxt == 110u8 { out.push_byte(10u8); i += 2u64 }       // \n
+            else if nxt == 114u8 { out.push_byte(13u8); i += 2u64 }  // \r
+            else if nxt == 116u8 { out.push_byte(9u8); i += 2u64 }   // \t
+            else if nxt == 92u8 { out.push_byte(92u8); i += 2u64 }   // \\
+            else if nxt == 34u8 { out.push_byte(34u8); i += 2u64 }   // \"
+            else if nxt == 39u8 { out.push_byte(39u8); i += 2u64 }   // \'
+            else if nxt == 48u8 { out.push_byte(0u8); i += 2u64 }    // \0
+            else if nxt == 117u8 && i + 5u64 < end {                 // \uXXXX
+                let h0 = raw[(i + 2u64)..(i + 6u64)]
+                let cp = parse_hex_u32(h0)
+                push_utf8_cp(mut out, cp)
+                i += 6u64
+            } else {
+                out.push_byte(nxt)
+                i += 2u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn parse_hex_u32(s: str) -> u32 {
+    let bytes: [u8] = s
+    let acc: u32 = 0u32
+    for b in bytes {
+        let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+            else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_u32() }
+            else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_u32() }
+            else { 0u32 }
+        acc = (acc << 4u32) | d
+    }
+    acc
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn is_upper_ident(s: str) -> bool {
+    let bytes: [u8] = s
+    bytes.len() > 0u64 && bytes[0u64] >= 65u8 && bytes[0u64] <= 90u8
+}
+
+/// Checks if the current position starts a QML object instantiation: `TypeName {` or `Ns.TypeName {`.
+priv fn Parser.looks_like_qml_object(p: Parser) -> bool {
+    if p.kind() != .Ident { return false }
+    let off: u64 = 0u64
+    let last_tok = p.peek_at(0u64)
+    while p.peek_at(off).kind == .Ident {
+        last_tok = p.peek_at(off)
+        off += 1u64
+        if p.peek_at(off).kind == .Dot {
+            off += 1u64
+            continue
+        }
+        break
+    }
+    p.peek_at(off).kind == .LBrace && is_upper_ident(p.text_of(last_tok))
+}
+
+/// Checks if current position is a QML grouped property `foo {` or `a.b {`.
+priv fn Parser.looks_like_grouped_prop(p: Parser) -> bool {
+    if p.kind() != .Ident { return false }
+    let off: u64 = 0u64
+    let last_tok = p.peek_at(0u64)
+    while p.peek_at(off).kind == .Ident {
+        last_tok = p.peek_at(off)
+        off += 1u64
+        if p.peek_at(off).kind == .Dot {
+            off += 1u64
+            continue
+        }
+        break
+    }
+    p.peek_at(off).kind == .LBrace && !is_upper_ident(p.text_of(last_tok))
+}
+
+/// Checks if current position is `prop.path:` (property binding or signal handler).
+priv fn Parser.looks_like_binding(p: Parser) -> bool {
+    if p.kind() != .Ident { return false }
+    let off: u64 = 0u64
+    while p.peek_at(off).kind == .Ident {
+        off += 1u64
+        if p.peek_at(off).kind == .Dot {
+            off += 1u64
+            continue
+        }
+        break
+    }
+    p.peek_at(off).kind == .Colon
+}
+
+/// Parse dotted name like `anchors.fill` or `Quickshell.Wayland` or `WlrLayershell.layer`.
+priv fn Parser.parse_dotted_name(mut p: Parser) -> str {
+    let out = p.text().to_owned()
+    let _ = p.advance()
+    while p.at(.Dot) && p.peek_at(1u64).kind == .Ident {
+        let _ = p.advance()
+        out.push(".")
+        out.push(p.text())
+        let _ = p.advance()
+    }
+    out
+}
+
+/// Checks if current `(` begins a parenthesized arrow function `(a, b) => ...` or `() => ...`.
+priv fn Parser.looks_like_arrow_params(p: Parser) -> bool {
+    if !p.at(.LParen) { return false }
+    let off: u64 = 1u64
+    let depth: u32 = 1u32
+    while off < 64u64 {
+        let tk = p.peek_at(off).kind
+        if tk == .Eof { return false }
+        if tk == .LParen { depth += 1u32 }
+        else if tk == .RParen {
+            depth -= 1u32
+            if depth == 0u32 {
+                return p.peek_at(off + 1u64).kind == .Arrow
+            }
+        }
+        off += 1u64
+    }
+    false
+}
+
+/// Checks if `{` starts a JS statement block (vs an object literal) in QML binding position.
+priv fn Parser.brace_looks_like_block(p: Parser) -> bool {
+    if !p.at(.LBrace) { return false }
+    let t1 = p.peek_at(1u64)
+    if t1.kind == .RBrace { return true }
+    if t1.kind == .Ident {
+        let s = p.text_of(t1)
+        if s == "const" || s == "let" || s == "var" || s == "if" || s == "for"
+            || s == "while" || s == "return" || s == "try" || s == "switch"
+            || s == "throw" || s == "function" || s == "do" {
+            return true
+        }
+        // `{ key: val }` -> object literal ONLY if not a label/statement; in QML bindings
+        // `{ ... }` is ALWAYS a JS statement block (object literals in QML must be wrapped as `({ ... })`!)
+        return true
+    }
+    true
+}
+
+// =========================================================================
+// ECMAScript Expression Parser (Pratt / Precedence Climbing)
+// =========================================================================
+
+priv fn Parser.parse_expr(mut p: Parser) -> u32 {
+    p.parse_assign_expr()
+}
+
+priv fn Parser.parse_comma_expr(mut p: Parser) -> u32 {
+    let first = p.parse_assign_expr()
+    if !p.at(.Comma) { return first }
+    let items: Vec<u32> = Vec.new()
+    items.push(first)
+    while p.eat(.Comma) {
+        items.push(p.parse_assign_expr())
+    }
+    p.arena.add_expr(osmund_shell.ast.Expr.Seq { items: move items })
+}
+
+priv fn Parser.parse_assign_expr(mut p: Parser) -> u32 {
+    // Arrow function: `x => ...`
+    if p.at(.Ident) && p.peek_at(1u64).kind == .Arrow {
+        let pname = p.text().to_owned()
+        let _ = p.advance()
+        let _ = p.advance()
+        let params: Vec<str> = Vec.new()
+        params.push(move pname)
+        return p.parse_arrow_body(move params)
+    }
+    // Arrow function: `(a, b) => ...`
+    if p.looks_like_arrow_params() {
+        let _ = p.advance() // (
+        let params: Vec<str> = Vec.new()
+        while !p.at(.RParen) && !p.at(.Eof) {
+            let _ = p.eat(.Spread)
+            if p.at(.Ident) {
+                params.push(p.text().to_owned())
+                let _ = p.advance()
+            } else {
+                let _ = p.advance()
+            }
+            // Optional QML type annotation `: int` or default `= expr`
+            if p.eat(.Colon) {
+                if p.at(.Ident) { let _ = p.advance() }
+            }
+            if p.eat(.Assign) {
+                let _ = p.parse_assign_expr()
+            }
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.eat(.RParen)
+        let _ = p.eat(.Arrow)
+        return p.parse_arrow_body(move params)
+    }
+
+    let left = p.parse_ternary_expr()
+    let k = p.kind()
+    let assign_op: Option<osmund_shell.ast.BinOp> = match k {
+        .Assign => .Some(.Assign)
+        .PlusAssign => .Some(.AddAssign)
+        .MinusAssign => .Some(.SubAssign)
+        .StarAssign => .Some(.MulAssign)
+        .SlashAssign => .Some(.DivAssign)
+        .PercentAssign => .Some(.ModAssign)
+        .BitOrAssign => .Some(.BitOrAssign)
+        .BitAndAssign => .Some(.BitAndAssign)
+        _ => .None
+    }
+    if assign_op is .Some(op) {
+        let _ = p.advance()
+        let right = p.parse_assign_expr()
+        return p.arena.add_expr(osmund_shell.ast.Expr.Binary { op: op, left: left, right: right })
+    }
+    left
+}
+
+priv fn Parser.parse_arrow_body(mut p: Parser, move params: Vec<str>) -> u32 {
+    if p.at(.LBrace) {
+        let stmts = p.parse_block_stmts()
+        return p.arena.add_expr(osmund_shell.ast.Expr.Arrow {
+            params: move params
+            body_expr: osmund_shell.ast.NO_NODE
+            body_stmts: move stmts
+        })
+    }
+    let body_e = p.parse_assign_expr()
+    p.arena.add_expr(osmund_shell.ast.Expr.Arrow {
+        params: move params
+        body_expr: body_e
+        body_stmts: Vec.new()
+    })
+}
+
+priv fn Parser.parse_ternary_expr(mut p: Parser) -> u32 {
+    let cond = p.parse_binary_expr(1u32)
+    if p.eat(.Question) {
+        let then_e = p.parse_assign_expr()
+        let _ = p.eat(.Colon)
+        let else_e = p.parse_assign_expr()
+        return p.arena.add_expr(osmund_shell.ast.Expr.Ternary { cond: cond, then_e: then_e, else_e: else_e })
+    }
+    cond
+}
+
+priv fn bin_prec(k: osmund_shell.lexer.TokKind, txt: str) -> (u32, Option<osmund_shell.ast.BinOp>) {
+    match k {
+        .Nullish => (1u32, .Some(.Nullish))
+        .OrOr => (2u32, .Some(.Or))
+        .AndAnd => (3u32, .Some(.And))
+        .BitOr => (4u32, .Some(.BitOr))
+        .BitXor => (5u32, .Some(.BitXor))
+        .BitAnd => (6u32, .Some(.BitAnd))
+        .EqEq => (7u32, .Some(.Eq))
+        .EqEqEq => (7u32, .Some(.StrictEq))
+        .NotEq => (7u32, .Some(.Ne))
+        .NotEqEq => (7u32, .Some(.StrictNe))
+        .Lt => (8u32, .Some(.Lt))
+        .Le => (8u32, .Some(.Le))
+        .Gt => (8u32, .Some(.Gt))
+        .Ge => (8u32, .Some(.Ge))
+        .Shl => (9u32, .Some(.Shl))
+        .Shr => (9u32, .Some(.Shr))
+        .UShr => (9u32, .Some(.UShr))
+        .Plus => (10u32, .Some(.Add))
+        .Minus => (10u32, .Some(.Sub))
+        .Star => (11u32, .Some(.Mul))
+        .Slash => (11u32, .Some(.Div))
+        .Percent => (11u32, .Some(.Mod))
+        .StarStar => (12u32, .Some(.Pow))
+        .Ident => {
+            if txt == "in" { (8u32, .Some(.In)) }
+            else if txt == "instanceof" { (8u32, .Some(.InstanceOf)) }
+            else { (0u32, .None) }
+        }
+        _ => (0u32, .None)
+    }
+}
+
+priv fn Parser.parse_binary_expr(mut p: Parser, min_prec: u32) -> u32 {
+    let left = p.parse_unary_expr()
+    while true {
+        let info = bin_prec(p.kind(), p.text())
+        let prec = info.0
+        let op_opt = info.1
+        if prec < min_prec { break }
+        let .Some(op) = op_opt else { break }
+        let _ = p.advance()
+        let next_min = if op == .Pow { prec } else { prec + 1u32 }
+        let right = p.parse_binary_expr(next_min)
+        left = p.arena.add_expr(osmund_shell.ast.Expr.Binary { op: op, left: left, right: right })
+    }
+    left
+}
+
+priv fn Parser.parse_unary_expr(mut p: Parser) -> u32 {
+    let k = p.kind()
+    if k == .Bang { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .Not, arg: a }) }
+    if k == .Minus { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .Neg, arg: a }) }
+    if k == .Plus { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .Pos, arg: a }) }
+    if k == .Tilde { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .BitNot, arg: a }) }
+    if k == .PlusPlus { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .PreInc, arg: a }) }
+    if k == .MinusMinus { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .PreDec, arg: a }) }
+    if k == .Spread { let _ = p.advance(); let a = p.parse_assign_expr(); return p.arena.add_expr(.Unary { op: .Spread, arg: a }) }
+    if p.at_kw("typeof") { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .TypeOf, arg: a }) }
+    if p.at_kw("void") { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .Void, arg: a }) }
+    if p.at_kw("delete") { let _ = p.advance(); let a = p.parse_unary_expr(); return p.arena.add_expr(.Unary { op: .Delete, arg: a }) }
+    if p.at_kw("new") {
+        let _ = p.advance()
+        let callee = p.parse_primary_expr()
+        while p.at(.Dot) {
+            let _ = p.advance()
+            let mname = p.text().to_owned()
+            let _ = p.advance()
+            callee = p.arena.add_expr(.Member { obj: callee, prop: move mname, optional: false })
+        }
+        let args: Vec<u32> = Vec.new()
+        if p.eat(.LParen) {
+            while !p.at(.RParen) && !p.at(.Eof) {
+                args.push(p.parse_assign_expr())
+                if !p.eat(.Comma) { break }
+            }
+            let _ = p.eat(.RParen)
+        }
+        let e = p.arena.add_expr(.Call { callee: callee, args: move args, is_new: true })
+        return p.parse_postfix_tail(e)
+    }
+    let prim = p.parse_primary_expr()
+    p.parse_postfix_tail(prim)
+}
+
+priv fn Parser.parse_postfix_tail(mut p: Parser, base_in: u32) -> u32 {
+    let expr = base_in
+    while true {
+        if p.eat(.Dot) {
+            let name = p.text().to_owned()
+            let _ = p.advance()
+            expr = p.arena.add_expr(.Member { obj: expr, prop: move name, optional: false })
+        } else if p.eat(.OptChain) {
+            if p.eat(.LBracket) {
+                let idx = p.parse_comma_expr()
+                let _ = p.eat(.RBracket)
+                expr = p.arena.add_expr(.Index { obj: expr, idx: idx, optional: true })
+            } else if p.eat(.LParen) {
+                let args: Vec<u32> = Vec.new()
+                while !p.at(.RParen) && !p.at(.Eof) {
+                    args.push(p.parse_assign_expr())
+                    if !p.eat(.Comma) { break }
+                }
+                let _ = p.eat(.RParen)
+                expr = p.arena.add_expr(.Call { callee: expr, args: move args, is_new: false })
+            } else {
+                let name = p.text().to_owned()
+                let _ = p.advance()
+                expr = p.arena.add_expr(.Member { obj: expr, prop: move name, optional: true })
+            }
+        } else if p.eat(.LBracket) {
+            let idx = p.parse_comma_expr()
+            let _ = p.eat(.RBracket)
+            expr = p.arena.add_expr(.Index { obj: expr, idx: idx, optional: false })
+        } else if p.eat(.LParen) {
+            let args: Vec<u32> = Vec.new()
+            while !p.at(.RParen) && !p.at(.Eof) {
+                args.push(p.parse_assign_expr())
+                if !p.eat(.Comma) { break }
+            }
+            let _ = p.eat(.RParen)
+            expr = p.arena.add_expr(.Call { callee: expr, args: move args, is_new: false })
+        } else if p.eat(.PlusPlus) {
+            expr = p.arena.add_expr(.Unary { op: .PostInc, arg: expr })
+        } else if p.eat(.MinusMinus) {
+            expr = p.arena.add_expr(.Unary { op: .PostDec, arg: expr })
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_num_literal(raw: str) -> (f64, bool, i64) {
+    let clean = raw.replace("_", "")
+    if clean.starts_with("0x") || clean.starts_with("0X") {
+        let hex_part = clean[2u64..clean.len()]
+        let u = parse_hex_u32(hex_part).to_i64()
+        return (u.to_f64(), true, u)
+    }
+    if !clean.contains(".") && !clean.contains("e") && !clean.contains("E") {
+        let iv = std.num.parse_i64(clean) ?? 0i64
+        return (iv.to_f64(), true, iv)
+    }
+    let fv = std.num.parse_f64(clean) ?? 0.0
+    (fv, false, fv.to_i64())
+}
+
+priv fn Parser.parse_primary_expr(mut p: Parser) -> u32 {
+    let k = p.kind()
+    if k == .Number {
+        let raw = p.text().to_owned()
+        let _ = p.advance()
+        let parsed = parse_num_literal(raw)
+        return p.arena.add_expr(.Number { val: parsed.0, is_int: parsed.1, int_val: parsed.2 })
+    }
+    if k == .Str {
+        let raw = p.text().to_owned()
+        let _ = p.advance()
+        return p.arena.add_expr(.Str { val: unquote_string(raw) })
+    }
+    if k == .Template {
+        let raw = p.text().to_owned()
+        let _ = p.advance()
+        let inner = if raw.len() >= 2u64 { raw[1u64..(raw.len() - 1u64)].clone() } else { "" }
+        return p.arena.add_expr(.Template { raw: move inner })
+    }
+    if k == .Regex {
+        let raw = p.text().to_owned()
+        let _ = p.advance()
+        let bytes: [u8] = raw
+        let last_slash = bytes.len() - 1u64
+        while last_slash > 0u64 && bytes[last_slash] != 47u8 { last_slash -= 1u64 }
+        let pat = if last_slash > 1u64 { raw[1u64..last_slash].clone() } else { "" }
+        let flg = if last_slash + 1u64 < raw.len() { raw[(last_slash + 1u64)..raw.len()].clone() } else { "" }
+        return p.arena.add_expr(.Regex { pattern: move pat, flags: move flg })
+    }
+    if k == .Ident {
+        let name = p.text().to_owned()
+        let _ = p.advance()
+        if name == "true" { return p.arena.add_expr(.Bool { val: true }) }
+        if name == "false" { return p.arena.add_expr(.Bool { val: false }) }
+        if name == "null" { return p.arena.add_expr(.Null) }
+        if name == "undefined" { return p.arena.add_expr(.Undefined) }
+        if name == "this" { return p.arena.add_expr(.This) }
+        if name == "function" {
+            // Anonymous or named function expression: `function(a, b) { ... }`
+            if p.at(.Ident) { let _ = p.advance() }
+            let params = p.parse_param_list()
+            let stmts = p.parse_block_stmts()
+            return p.arena.add_expr(.Arrow { params: move params, body_expr: osmund_shell.ast.NO_NODE, body_stmts: move stmts })
+        }
+        return p.arena.add_expr(.Ident { name: move name })
+    }
+    if p.eat(.LParen) {
+        let inner = p.parse_comma_expr()
+        let _ = p.eat(.RParen)
+        return inner
+    }
+    if p.eat(.LBracket) {
+        let items: Vec<u32> = Vec.new()
+        while !p.at(.RBracket) && !p.at(.Eof) {
+            if p.at(.Comma) {
+                items.push(p.arena.add_expr(.Undefined))
+                let _ = p.advance()
+                continue
+            }
+            items.push(p.parse_assign_expr())
+            if !p.eat(.Comma) { break }
+        }
+        let _ = p.eat(.RBracket)
+        return p.arena.add_expr(.Array { items: move items })
+    }
+    if p.at(.LBrace) {
+        return p.parse_object_literal()
+    }
+    // Recovery
+    p.note_err("unexpected token in expression")
+    if !p.at(.Eof) { let _ = p.advance() }
+    p.arena.add_expr(.Undefined)
+}
+
+priv fn Parser.parse_object_literal(mut p: Parser) -> u32 {
+    let _ = p.eat(.LBrace)
+    let entries: Vec<osmund_shell.ast.PropEntry> = Vec.new()
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        if p.eat(.Spread) {
+            let sp = p.parse_assign_expr()
+            entries.push(osmund_shell.ast.PropEntry { key: "...", computed_key: osmund_shell.ast.NO_NODE, val: sp })
+            if !p.eat(.Comma) { break }
+            continue
+        }
+        let key = ""
+        let ckey = osmund_shell.ast.NO_NODE
+        if p.at(.LBracket) {
+            let _ = p.advance()
+            ckey = p.parse_assign_expr()
+            let _ = p.eat(.RBracket)
+        } else if p.at(.Str) {
+            key = unquote_string(p.text().to_owned())
+            let _ = p.advance()
+        } else if p.at(.Ident) || p.at(.Number) {
+            key = p.text().to_owned()
+            let _ = p.advance()
+        } else {
+            let _ = p.advance()
+            continue
+        }
+        let val = osmund_shell.ast.NO_NODE
+        if p.eat(.Colon) {
+            val = p.parse_assign_expr()
+        } else if p.at(.LParen) {
+            // Method shorthand: `{ foo(x) { ... } }`
+            let params = p.parse_param_list()
+            let stmts = p.parse_block_stmts()
+            val = p.arena.add_expr(.Arrow { params: move params, body_expr: osmund_shell.ast.NO_NODE, body_stmts: move stmts })
+        } else {
+            // Shorthand property `{ a }` -> `{ a: a }`
+            val = p.arena.add_expr(.Ident { name: key.clone() })
+        }
+        entries.push(osmund_shell.ast.PropEntry { key: move key, computed_key: ckey, val: val })
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.eat(.RBrace)
+    p.arena.add_expr(.Object { entries: move entries })
+}
+
+// =========================================================================
+// ECMAScript Statement Parser
+// =========================================================================
+
+priv fn Parser.parse_param_list(mut p: Parser) -> Vec<str> {
+    let params: Vec<str> = Vec.new()
+    let _ = p.eat(.LParen)
+    while !p.at(.RParen) && !p.at(.Eof) {
+        let _ = p.eat(.Spread)
+        if p.at(.Ident) {
+            params.push(p.text().to_owned())
+            let _ = p.advance()
+        } else {
+            let _ = p.advance()
+        }
+        if p.eat(.Colon) {
+            // Optional QML parameter type annotation `name: string` / `x: int` / `a: list<string>`
+            if p.at(.Ident) {
+                let _ = p.advance()
+                if p.eat(.Lt) {
+                    while !p.at(.Gt) && !p.at(.Eof) { let _ = p.advance() }
+                    let _ = p.eat(.Gt)
+                }
+            }
+        }
+        if p.eat(.Assign) {
+            let _ = p.parse_assign_expr()
+        }
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.eat(.RParen)
+    // Optional QML return type annotation `: void` / `: bool` / `: string`
+    if p.eat(.Colon) {
+        if p.at(.Ident) {
+            let _ = p.advance()
+            if p.eat(.Lt) {
+                while !p.at(.Gt) && !p.at(.Eof) { let _ = p.advance() }
+                let _ = p.eat(.Gt)
+            }
+        }
+    }
+    params
+}
+
+priv fn Parser.parse_block_stmts(mut p: Parser) -> Vec<u32> {
+    let stmts: Vec<u32> = Vec.new()
+    let _ = p.eat(.LBrace)
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let prev = p.pos
+        stmts.push(p.parse_stmt())
+        if p.pos == prev { let _ = p.advance() }
+    }
+    let _ = p.eat(.RBrace)
+    stmts
+}
+
+priv fn Parser.parse_var_decl(mut p: Parser) -> u32 {
+    let is_const = p.at_kw("const")
+    let _ = p.advance() // const | let | var
+    let decls: Vec<osmund_shell.ast.VarBinding> = Vec.new()
+    while !p.at(.Semi) && !p.at(.RBrace) && !p.at(.Eof) {
+        if p.at(.LBrace) || p.at(.LBracket) {
+            // Skip simple destructuring pattern into placeholder binding
+            let open = p.kind()
+            let close = if open == .LBrace { osmund_shell.lexer.TokKind.RBrace } else { osmund_shell.lexer.TokKind.RBracket }
+            let depth: u32 = 0u32
+            while !p.at(.Eof) {
+                if p.kind() == open { depth += 1u32 }
+                else if p.kind() == close {
+                    depth -= 1u32
+                    let _ = p.advance()
+                    if depth == 0u32 { break }
+                    continue
+                }
+                let _ = p.advance()
+            }
+            let init = if p.eat(.Assign) { p.parse_assign_expr() } else { osmund_shell.ast.NO_NODE }
+            decls.push(osmund_shell.ast.VarBinding { name: "_destruct", init: init })
+        } else if p.at(.Ident) {
+            let name = p.text().to_owned()
+            let _ = p.advance()
+            let init = if p.eat(.Assign) { p.parse_assign_expr() } else { osmund_shell.ast.NO_NODE }
+            decls.push(osmund_shell.ast.VarBinding { name: move name, init: init })
+        } else {
+            break
+        }
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.eat(.Semi)
+    p.arena.add_stmt(.VarDecl { is_const: is_const, decls: move decls })
+}
+
+priv fn Parser.parse_stmt(mut p: Parser) -> u32 {
+    if p.eat(.Semi) {
+        return p.arena.add_stmt(.Empty)
+    }
+    if p.at(.LBrace) {
+        let stmts = p.parse_block_stmts()
+        return p.arena.add_stmt(.Block { stmts: move stmts })
+    }
+    if p.at_kw("const") || p.at_kw("let") || p.at_kw("var") {
+        return p.parse_var_decl()
+    }
+    if p.eat_kw("if") {
+        let _ = p.eat(.LParen)
+        let cond = p.parse_comma_expr()
+        let _ = p.eat(.RParen)
+        let then_s = p.parse_stmt()
+        let else_s = if p.eat_kw("else") { p.parse_stmt() } else { osmund_shell.ast.NO_NODE }
+        return p.arena.add_stmt(.If { cond: cond, then_s: then_s, else_s: else_s })
+    }
+    if p.eat_kw("while") {
+        let _ = p.eat(.LParen)
+        let cond = p.parse_comma_expr()
+        let _ = p.eat(.RParen)
+        let body = p.parse_stmt()
+        return p.arena.add_stmt(.While { cond: cond, body: body })
+    }
+    if p.eat_kw("do") {
+        let body = p.parse_stmt()
+        let _ = p.eat_kw("while")
+        let _ = p.eat(.LParen)
+        let cond = p.parse_comma_expr()
+        let _ = p.eat(.RParen)
+        let _ = p.eat(.Semi)
+        return p.arena.add_stmt(.DoWhile { body: body, cond: cond })
+    }
+    if p.eat_kw("for") {
+        let _ = p.eat(.LParen)
+        // Check for `for (const/let/var x of/in iter)` or `for (x of/in iter)`
+        let has_decl = p.at_kw("const") || p.at_kw("let") || p.at_kw("var")
+        let name_off: u64 = if has_decl { 1u64 } else { 0u64 }
+        let op_tok = p.peek_at(name_off + 1u64)
+        let op_txt = p.text_of(op_tok)
+        if p.peek_at(name_off).kind == .Ident && op_tok.kind == .Ident && (op_txt == "of" || op_txt == "in") {
+            if has_decl { let _ = p.advance() }
+            let vname = p.text().to_owned()
+            let _ = p.advance()
+            let is_in = p.text() == "in"
+            let _ = p.advance()
+            let iter = p.parse_comma_expr()
+            let _ = p.eat(.RParen)
+            let body = p.parse_stmt()
+            return p.arena.add_stmt(.ForOf { var_name: move vname, is_in: is_in, iter: iter, body: body })
+        }
+        let init_s = osmund_shell.ast.NO_NODE
+        if p.eat(.Semi) {
+            init_s = osmund_shell.ast.NO_NODE
+        } else if p.at_kw("const") || p.at_kw("let") || p.at_kw("var") {
+            init_s = p.parse_var_decl()
+        } else {
+            let e = p.parse_comma_expr()
+            let _ = p.eat(.Semi)
+            init_s = p.arena.add_stmt(.Expr { expr: e })
+        }
+        let cond = if p.at(.Semi) { osmund_shell.ast.NO_NODE } else { p.parse_comma_expr() }
+        let _ = p.eat(.Semi)
+        let step = if p.at(.RParen) { osmund_shell.ast.NO_NODE } else { p.parse_comma_expr() }
+        let _ = p.eat(.RParen)
+        let body = p.parse_stmt()
+        return p.arena.add_stmt(.For { init_stmt: init_s, cond: cond, step: step, body: body })
+    }
+    if p.eat_kw("switch") {
+        let _ = p.eat(.LParen)
+        let disc = p.parse_comma_expr()
+        let _ = p.eat(.RParen)
+        let _ = p.eat(.LBrace)
+        let cases: Vec<osmund_shell.ast.SwitchCase> = Vec.new()
+        while !p.at(.RBrace) && !p.at(.Eof) {
+            let test_e = osmund_shell.ast.NO_NODE
+            if p.eat_kw("case") {
+                test_e = p.parse_expr()
+                let _ = p.eat(.Colon)
+            } else if p.eat_kw("default") {
+                let _ = p.eat(.Colon)
+            } else {
+                let _ = p.advance()
+                continue
+            }
+            let cstmts: Vec<u32> = Vec.new()
+            while !p.at(.RBrace) && !p.at_kw("case") && !p.at_kw("default") && !p.at(.Eof) {
+                let prev = p.pos
+                cstmts.push(p.parse_stmt())
+                if p.pos == prev { let _ = p.advance() }
+            }
+            cases.push(osmund_shell.ast.SwitchCase { test_expr: test_e, stmts: move cstmts })
+        }
+        let _ = p.eat(.RBrace)
+        return p.arena.add_stmt(.Switch { disc: disc, cases: move cases })
+    }
+    if p.eat_kw("try") {
+        let bstmts = p.parse_block_stmts()
+        let body = p.arena.add_stmt(.Block { stmts: move bstmts })
+        let cvar = ""
+        let cbody = osmund_shell.ast.NO_NODE
+        if p.eat_kw("catch") {
+            if p.eat(.LParen) {
+                if p.at(.Ident) { cvar = p.text().to_owned(); let _ = p.advance() }
+                let _ = p.eat(.RParen)
+            }
+            let cs = p.parse_block_stmts()
+            cbody = p.arena.add_stmt(.Block { stmts: move cs })
+        }
+        let fbody = osmund_shell.ast.NO_NODE
+        if p.eat_kw("finally") {
+            let fs = p.parse_block_stmts()
+            fbody = p.arena.add_stmt(.Block { stmts: move fs })
+        }
+        return p.arena.add_stmt(.Try { body: body, catch_var: move cvar, catch_body: cbody, finally_body: fbody })
+    }
+    if p.eat_kw("return") {
+        let prev_line = p.peek_at(0u64).line
+        let ret_tok_line = if p.pos > 0u64 { p.toks[p.pos - 1u64].line } else { prev_line }
+        let e = if p.at(.Semi) || p.at(.RBrace) || p.at(.Eof) || p.cur().line > ret_tok_line {
+            osmund_shell.ast.NO_NODE
+        } else {
+            p.parse_comma_expr()
+        }
+        let _ = p.eat(.Semi)
+        return p.arena.add_stmt(.Return { expr: e })
+    }
+    if p.eat_kw("throw") {
+        let e = p.parse_comma_expr()
+        let _ = p.eat(.Semi)
+        return p.arena.add_stmt(.Throw { expr: e })
+    }
+    if p.eat_kw("break") {
+        let _ = p.eat(.Semi)
+        return p.arena.add_stmt(.Break)
+    }
+    if p.eat_kw("continue") {
+        let _ = p.eat(.Semi)
+        return p.arena.add_stmt(.Continue)
+    }
+    if p.eat_kw("function") {
+        let fname = if p.at(.Ident) { let s = p.text().to_owned(); let _ = p.advance(); s } else { "" }
+        let params = p.parse_param_list()
+        let stmts = p.parse_block_stmts()
+        let body = p.arena.add_stmt(.Block { stmts: move stmts })
+        return p.arena.add_stmt(.FuncStmt { name: move fname, params: move params, body: body })
+    }
+
+    let expr = p.parse_comma_expr()
+    let _ = p.eat(.Semi)
+    p.arena.add_stmt(.Expr { expr: expr })
+}
+
+// =========================================================================
+// QML Object & Document Parser
+// =========================================================================
+
+priv fn is_signal_handler_name(name: str) -> bool {
+    // Matches `onClicked`, `onLoaded`, `input.onAccepted`, `Keys.onEscapePressed`, `Component.onCompleted`
+    let dot_pos: u64 = 0u64
+    let bytes: [u8] = name
+    for idx in 0..bytes.len() {
+        if bytes[idx] == 46u8 { dot_pos = idx + 1u64 }
+    }
+    let tail = name[dot_pos..name.len()]
+    let tb: [u8] = tail
+    tb.len() >= 3u64 && tb[0u64] == 111u8 && tb[1u64] == 110u8 && tb[2u64] >= 65u8 && tb[2u64] <= 90u8
+}
+
+priv fn Parser.parse_qml_binding_value(mut p: Parser, prop_name: str, is_handler: bool) -> osmund_shell.ast.PropBinding {
+    // Child QML object value: `mask: Region { ... }`, `delegate: RowLayout { ... }`, `stdout: StdioCollector { ... }`
+    if p.looks_like_qml_object() {
+        let obj_id = p.parse_qml_object()
+        let _ = p.eat(.Semi)
+        return osmund_shell.ast.PropBinding {
+            name: prop_name.clone()
+            is_handler: is_handler
+            expr: osmund_shell.ast.NO_NODE
+            stmt: osmund_shell.ast.NO_NODE
+            obj: obj_id
+            objs: Vec.new()
+        }
+    }
+    // Array of QML objects: `transitions: [ Transition { ... } ]`
+    if p.at(.LBracket) && p.peek_at(1u64).kind == .Ident && is_upper_ident(p.text_of(p.peek_at(1u64))) {
+        let saved = p.pos
+        let _ = p.advance() // [
+        if p.looks_like_qml_object() {
+            let objs: Vec<u32> = Vec.new()
+            while !p.at(.RBracket) && !p.at(.Eof) {
+                if p.looks_like_qml_object() {
+                    objs.push(p.parse_qml_object())
+                } else {
+                    break
+                }
+                let _ = p.eat(.Comma)
+            }
+            if p.eat(.RBracket) {
+                let _ = p.eat(.Semi)
+                return osmund_shell.ast.PropBinding {
+                    name: prop_name.clone()
+                    is_handler: is_handler
+                    expr: osmund_shell.ast.NO_NODE
+                    stmt: osmund_shell.ast.NO_NODE
+                    obj: osmund_shell.ast.NO_NODE
+                    objs: move objs
+                }
+            }
+        }
+        p.pos = saved
+    }
+    // Statement block `{ ... }` (used by both handlers `onLoaded: { ... }` and multi-line bindings `readonly property string x: { ... }`)
+    if p.at(.LBrace) && p.brace_looks_like_block() {
+        let stmts = p.parse_block_stmts()
+        let _ = p.eat(.Semi)
+        if is_handler {
+            let blk = p.arena.add_stmt(.Block { stmts: move stmts })
+            return osmund_shell.ast.PropBinding {
+                name: prop_name.clone()
+                is_handler: true
+                expr: osmund_shell.ast.NO_NODE
+                stmt: blk
+                obj: osmund_shell.ast.NO_NODE
+                objs: Vec.new()
+            }
+        } else {
+            let be = p.arena.add_expr(.BlockExpr { stmts: move stmts })
+            return osmund_shell.ast.PropBinding {
+                name: prop_name.clone()
+                is_handler: false
+                expr: be
+                stmt: osmund_shell.ast.NO_NODE
+                obj: osmund_shell.ast.NO_NODE
+                objs: Vec.new()
+            }
+        }
+    }
+    // Single-statement handler like `onClicked: if (ok) doIt()` or `onExited: (code, status) => { ... }`
+    if is_handler {
+        if p.at_kw("if") || p.at_kw("for") || p.at_kw("while") || p.at_kw("try") || p.at_kw("switch") || p.at_kw("const") || p.at_kw("let") || p.at_kw("var") || p.at_kw("return") {
+            let st = p.parse_stmt()
+            return osmund_shell.ast.PropBinding {
+                name: prop_name.clone()
+                is_handler: true
+                expr: osmund_shell.ast.NO_NODE
+                stmt: st
+                obj: osmund_shell.ast.NO_NODE
+                objs: Vec.new()
+            }
+        }
+    }
+    let e = p.parse_expr()
+    let _ = p.eat(.Semi)
+    osmund_shell.ast.PropBinding {
+        name: prop_name.clone()
+        is_handler: is_handler
+        expr: e
+        stmt: osmund_shell.ast.NO_NODE
+        obj: osmund_shell.ast.NO_NODE
+        objs: Vec.new()
+    }
+}
+
+priv fn Parser.parse_qml_object(mut p: Parser) -> u32 {
+    let type_name = p.parse_dotted_name()
+    let _ = p.eat(.LBrace)
+
+    let id_name = ""
+    let props: Vec<osmund_shell.ast.PropDecl> = Vec.new()
+    let bindings: Vec<osmund_shell.ast.PropBinding> = Vec.new()
+    let signals: Vec<osmund_shell.ast.SignalDecl> = Vec.new()
+    let funcs: Vec<osmund_shell.ast.FuncDecl> = Vec.new()
+    let inline_comps: Vec<osmund_shell.ast.InlineCompDecl> = Vec.new()
+    let enums: Vec<osmund_shell.ast.EnumDecl> = Vec.new()
+    let children: Vec<u32> = Vec.new()
+
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let loop_start = p.pos
+        if p.eat(.Semi) { continue }
+
+        // Inline component: `component AllowButton: Rectangle { ... }`
+        if p.eat_kw("component") {
+            let cname = p.text().to_owned()
+            let _ = p.advance()
+            let _ = p.eat(.Colon)
+            let root_id = p.parse_qml_object()
+            inline_comps.push(osmund_shell.ast.InlineCompDecl { name: move cname, root_obj: root_id })
+            continue
+        }
+
+        // Enum declaration: `enum Kind { A, B = 2 }`
+        if p.eat_kw("enum") {
+            let ename = p.text().to_owned()
+            let _ = p.advance()
+            let _ = p.eat(.LBrace)
+            let eitems: Vec<osmund_shell.ast.EnumItem> = Vec.new()
+            let next_v: i64 = 0i64
+            while !p.at(.RBrace) && !p.at(.Eof) {
+                if p.at(.Ident) {
+                    let iname = p.text().to_owned()
+                    let _ = p.advance()
+                    let v = next_v
+                    if p.eat(.Assign) {
+                        if p.at(.Number) {
+                            v = parse_num_literal(p.text().to_owned()).2
+                            let _ = p.advance()
+                        }
+                    }
+                    next_v = v + 1i64
+                    eitems.push(osmund_shell.ast.EnumItem { name: move iname, val: v })
+                } else {
+                    let _ = p.advance()
+                }
+                let _ = p.eat(.Comma)
+            }
+            let _ = p.eat(.RBrace)
+            enums.push(osmund_shell.ast.EnumDecl { name: move ename, items: move eitems })
+            continue
+        }
+
+        // Property declaration: `[readonly|required|default]* property <type> <name> [: val]`
+        if p.at_kw("property") || p.at_kw("readonly") || p.at_kw("required") || p.at_kw("default") {
+            let saved = p.pos
+            let is_ro = false
+            let is_req = false
+            let is_def = false
+            while true {
+                if p.eat_kw("readonly") { is_ro = true }
+                else if p.eat_kw("required") { is_req = true }
+                else if p.eat_kw("default") { is_def = true }
+                else { break }
+            }
+            if p.eat_kw("property") {
+                let is_alias = p.eat_kw("alias")
+                let tname = if is_alias { "alias" } else {
+                    let tn = p.parse_dotted_name()
+                    if p.eat(.Lt) {
+                        tn.push("<")
+                        tn.push(p.parse_dotted_name())
+                        let _ = p.eat(.Gt)
+                        tn.push(">")
+                    }
+                    tn
+                }
+                let pname = p.text().to_owned()
+                let _ = p.advance()
+                let init_expr = osmund_shell.ast.NO_NODE
+                let init_obj = osmund_shell.ast.NO_NODE
+                let init_objs: Vec<u32> = Vec.new()
+                if p.eat(.Colon) {
+                    let b = p.parse_qml_binding_value(pname, false)
+                    init_expr = b.expr
+                    init_obj = b.obj
+                    init_objs = move b.objs
+                } else {
+                    let _ = p.eat(.Semi)
+                }
+                props.push(osmund_shell.ast.PropDecl {
+                    name: move pname
+                    type_name: move tname
+                    is_readonly: is_ro
+                    is_required: is_req
+                    is_default: is_def
+                    is_alias: is_alias
+                    init_expr: init_expr
+                    init_obj: init_obj
+                    init_objs: move init_objs
+                })
+                continue
+            } else if is_req && p.at(.Ident) {
+                // QML `required modelData` shorthand without `property`
+                let pname = p.text().to_owned()
+                let _ = p.advance()
+                let _ = p.eat(.Semi)
+                props.push(osmund_shell.ast.PropDecl {
+                    name: move pname
+                    type_name: "var"
+                    is_readonly: false
+                    is_required: true
+                    is_default: false
+                    is_alias: false
+                    init_expr: osmund_shell.ast.NO_NODE
+                    init_obj: osmund_shell.ast.NO_NODE
+                    init_objs: Vec.new()
+                })
+                continue
+            } else {
+                p.pos = saved
+            }
+        }
+
+        // Signal declaration: `signal activated()` or `signal askAiRequested(string query)`
+        if p.at_kw("signal") && p.peek_at(1u64).kind == .Ident && p.peek_at(2u64).kind != .Colon {
+            let _ = p.advance()
+            let sname = p.text().to_owned()
+            let _ = p.advance()
+            let sparams: Vec<str> = Vec.new()
+            if p.eat(.LParen) {
+                while !p.at(.RParen) && !p.at(.Eof) {
+                    if p.at(.Ident) {
+                        let first = p.text().to_owned()
+                        let _ = p.advance()
+                        if p.eat(.Colon) {
+                            // `name: type`
+                            sparams.push(move first)
+                            if p.at(.Ident) { let _ = p.advance() }
+                        } else if p.at(.Ident) {
+                            // `type name`
+                            sparams.push(p.text().to_owned())
+                            let _ = p.advance()
+                        } else {
+                            sparams.push(move first)
+                        }
+                    } else {
+                        let _ = p.advance()
+                    }
+                    if !p.eat(.Comma) { break }
+                }
+                let _ = p.eat(.RParen)
+            }
+            let _ = p.eat(.Semi)
+            signals.push(osmund_shell.ast.SignalDecl { name: move sname, params: move sparams })
+            continue
+        }
+
+        // Function declaration: `function foo(a: int): void { ... }`
+        if p.eat_kw("function") {
+            let fname = p.text().to_owned()
+            let _ = p.advance()
+            let fparams = p.parse_param_list()
+            let stmts = p.parse_block_stmts()
+            let body = p.arena.add_stmt(.Block { stmts: move stmts })
+            funcs.push(osmund_shell.ast.FuncDecl { name: move fname, params: move fparams, body: body })
+            continue
+        }
+
+        // Property value source: `<TypeName> on <prop.path> { ... }` (Behavior, SequentialAnimation, NumberAnimation, etc.)
+        if p.at(.Ident) && is_upper_ident(p.text()) && p.peek_at(1u64).kind == .Ident && p.text_of(p.peek_at(1u64)) == "on" {
+            let vtype = p.text().to_owned()
+            let _ = p.advance() // TypeName
+            let _ = p.advance() // on
+            let _prop = p.parse_dotted_name()
+            if p.at(.LBrace) {
+                let b_obj = p.parse_qml_object_body_as(vtype)
+                children.push(b_obj)
+            }
+            continue
+        }
+
+        // Property binding / signal handler: `foo: ...` or `anchors.fill: parent`
+        if p.looks_like_binding() {
+            let bname = p.parse_dotted_name()
+            let _ = p.eat(.Colon)
+            if bname == "id" && p.at(.Ident) {
+                id_name = p.text().to_owned()
+                let _ = p.advance()
+                let _ = p.eat(.Semi)
+                continue
+            }
+            let is_h = is_signal_handler_name(bname)
+            let binding = p.parse_qml_binding_value(bname, is_h)
+            bindings.push(move binding)
+            continue
+        }
+
+        // Grouped property: `anchors { top: true; left: true }` or `font { bold: true }`
+        if p.looks_like_grouped_prop() {
+            let prefix = p.parse_dotted_name()
+            let _ = p.eat(.LBrace)
+            while !p.at(.RBrace) && !p.at(.Eof) {
+                let gstart = p.pos
+                if p.eat(.Semi) { continue }
+                if p.looks_like_binding() {
+                    let sub = p.parse_dotted_name()
+                    let _ = p.eat(.Colon)
+                    let full = "${prefix}.${sub}"
+                    let is_h = is_signal_handler_name(full)
+                    let b = p.parse_qml_binding_value(full, is_h)
+                    bindings.push(move b)
+                } else {
+                    p.note_err("expected binding inside grouped property")
+                    let _ = p.advance()
+                }
+                if p.pos == gstart { let _ = p.advance() }
+            }
+            let _ = p.eat(.RBrace)
+            continue
+        }
+
+        // Child QML object: `Rectangle { ... }` or `QtQuick.Text { ... }`
+        if p.looks_like_qml_object() {
+            let child_id = p.parse_qml_object()
+            children.push(child_id)
+            continue
+        }
+
+        p.note_err("unexpected item in QML object body")
+        let _ = p.advance()
+        if p.pos == loop_start { let _ = p.advance() }
+    }
+
+    let _ = p.eat(.RBrace)
+    p.arena.add_obj(osmund_shell.ast.QmlObject {
+        type_name: move type_name
+        id_name: move id_name
+        props: move props
+        bindings: move bindings
+        signals: move signals
+        funcs: move funcs
+        inline_comps: move inline_comps
+        enums: move enums
+        children: move children
+    })
+}
+
+priv fn Parser.parse_qml_object_body_as(mut p: Parser, type_name: str) -> u32 {
+    let _ = p.eat(.LBrace)
+    let children: Vec<u32> = Vec.new()
+    let bindings: Vec<osmund_shell.ast.PropBinding> = Vec.new()
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let start = p.pos
+        if p.eat(.Semi) { continue }
+        if p.looks_like_binding() {
+            let bname = p.parse_dotted_name()
+            let _ = p.eat(.Colon)
+            bindings.push(p.parse_qml_binding_value(bname, is_signal_handler_name(bname)))
+        } else if p.looks_like_qml_object() {
+            children.push(p.parse_qml_object())
+        } else {
+            let _ = p.advance()
+        }
+        if p.pos == start { let _ = p.advance() }
+    }
+    let _ = p.eat(.RBrace)
+    p.arena.add_obj(osmund_shell.ast.QmlObject {
+        type_name: type_name.clone()
+        id_name: ""
+        props: Vec.new()
+        bindings: move bindings
+        signals: Vec.new()
+        funcs: Vec.new()
+        inline_comps: Vec.new()
+        enums: Vec.new()
+        children: move children
+    })
+}
+
+pub fn parse_qml(path: str, src: str) -> osmund_shell.ast.QmlDocument {
+    let p = Parser.new(src)
+    let doc = osmund_shell.ast.QmlDocument.empty(path)
+
+    // Parse pragmas and imports header
+    while !p.at(.Eof) {
+        if p.at(.PragmaComment) {
+            let txt = p.text().trim()
+            let _ = p.advance()
+            // `//@ pragma AppId dev.obuntu.ai`
+            let parts = txt.split(" ")
+            if parts.len() >= 4u64 && parts[1u64] == "pragma" {
+                let pname = parts[2u64].clone()
+                let pval = parts[3u64].clone()
+                if pname == "AppId" { doc.app_id = pval.clone() }
+                doc.pragmas.push(osmund_shell.ast.PragmaDecl { name: move pname, value: move pval })
+            }
+            continue
+        }
+        if p.eat_kw("pragma") {
+            let pname = p.text().to_owned()
+            let _ = p.advance()
+            let pval = ""
+            if p.eat(.Colon) && (p.at(.Ident) || p.at(.Str)) {
+                pval = p.text().to_owned()
+                let _ = p.advance()
+            }
+            let _ = p.eat(.Semi)
+            if pname == "Singleton" { doc.is_singleton = true }
+            doc.pragmas.push(osmund_shell.ast.PragmaDecl { name: move pname, value: move pval })
+            continue
+        }
+        if p.eat_kw("import") {
+            let is_js = false
+            let mpath = ""
+            if p.at(.Str) {
+                is_js = true
+                mpath = unquote_string(p.text().to_owned())
+                let _ = p.advance()
+            } else if p.at(.Ident) {
+                mpath = p.parse_dotted_name()
+            }
+            let ver = ""
+            if p.at(.Number) {
+                ver = p.text().to_owned()
+                let _ = p.advance()
+            }
+            let alias = ""
+            if p.eat_kw("as") && p.at(.Ident) {
+                alias = p.text().to_owned()
+                let _ = p.advance()
+            }
+            let _ = p.eat(.Semi)
+            doc.imports.push(osmund_shell.ast.ImportDecl {
+                module_path: move mpath
+                is_js: is_js
+                version: move ver
+                alias: move alias
+            })
+            continue
+        }
+        break
+    }
+
+    if !p.at(.Eof) {
+        doc.root_obj = p.parse_qml_object()
+    }
+    doc.arena = move p.arena
+    doc.parse_errors = move p.errors
+    doc
+}
+
+pub fn parse_js_library(path: str, src: str) -> osmund_shell.ast.QmlDocument {
+    let p = Parser.new(src)
+    let doc = osmund_shell.ast.QmlDocument.empty(path)
+    doc.is_js_library = true
+    // Skip `.pragma library` if present
+    if p.at(.Dot) && p.peek_at(1u64).kind == .Ident && p.text_of(p.peek_at(1u64)) == "pragma" {
+        let _ = p.advance()
+        let _ = p.advance()
+        if p.at(.Ident) { let _ = p.advance() }
+        let _ = p.eat(.Semi)
+    }
+    while !p.at(.Eof) {
+        let start = p.pos
+        doc.js_stmts.push(p.parse_stmt())
+        if p.pos == start { let _ = p.advance() }
+    }
+    doc.arena = move p.arena
+    doc.parse_errors = move p.errors
+    doc
+}
+
+test "parser parses Quickshell ShellRoot with FileView, IpcHandler, Variants, and JS" {
+    let src = "//@ pragma AppId dev.obuntu.ai\nimport Quickshell\nimport QtQuick\nShellRoot {\n  id: root\n  property var theme: ({ bg: \"#0b0f17\", fg: \"#e6edf3\" })\n  FileView {\n    id: fv\n    path: Quickshell.env(\"HOME\") + \"/test.json\"\n    watchChanges: true\n    onLoaded: { const x = JSON.parse(text()); root.theme = x; }\n  }\n  IpcHandler {\n    target: \"shell\"\n    function ready(): bool { return true; }\n  }\n  PanelWindow {\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    Text { text: \"OSmund\"; color: root.theme.fg }\n  }\n}"
+    let doc = parse_qml("test.qml", src)
+    assert doc.parse_errors.len() == 0u64
+    assert doc.app_id == "dev.obuntu.ai"
+    assert doc.imports.len() == 2u64
+    assert doc.root_obj != osmund_shell.ast.NO_NODE
+    let root = doc.arena.objects[doc.root_obj.to_u64()]
+    assert root.type_name == "ShellRoot"
+    assert root.id_name == "root"
+    assert root.props.len() == 1u64
+    assert root.children.len() == 3u64
+}
+
+test "parser parses ALL 72 real OSmund QML shell files and 3 JS helper files with zero errors" {
+    provide { std.sys.Host } {
+        let root_dir = "/home/jordan/osmund/core/ui/quickshell"
+        if !(std.sys.Fs.exists(root_dir) ?? false) { return }
+        let entries = std.fs_ops.walk_dir(root_dir)?
+        let qml_count: u64 = 0u64
+        let js_count: u64 = 0u64
+        let total_objs: u64 = 0u64
+        for ent in entries {
+            let p = ent.path
+            if p.ends_with(".qml") {
+                let src = std.sys.Fs.read_text(p)?
+                let doc = parse_qml(p, src)
+                if doc.parse_errors.len() > 0u64 {
+                    std.sys.Stdio.eprintln("PARSE ERROR in $p: ${doc.parse_errors[0u64]}")
+                }
+                assert doc.parse_errors.len() == 0u64
+                assert doc.root_obj != osmund_shell.ast.NO_NODE
+                qml_count += 1u64
+                total_objs += doc.arena.objects.len()
+            } else if p.ends_with(".js") {
+                let src = std.sys.Fs.read_text(p)?
+                let doc = parse_js_library(p, src)
+                if doc.parse_errors.len() > 0u64 {
+                    std.sys.Stdio.eprintln("JS PARSE ERROR in $p: ${doc.parse_errors[0u64]}")
+                }
+                assert doc.parse_errors.len() == 0u64
+                js_count += 1u64
+            }
+        }
+        assert qml_count >= 70u64
+        assert js_count >= 3u64
+        assert total_objs > 1000u64
+    }
+}

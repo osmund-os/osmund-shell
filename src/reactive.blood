@@ -1,0 +1,2219 @@
+/// OSmund Shell — Arena-Backed Reactive Scene Graph, Dependency-Tracked Binding Engine & QML/JS Evaluator
+///
+/// Key performance architecture:
+///  - Scene nodes live in a dense `Vec<SceneNode>` arena with generational handles `(index, gen)`.
+///  - Hot geometry & paint fields (`x, y, w, h, implicit_w, implicit_h, visible, opacity, color,
+///    radius, border_w, border_color, z, spacing, anchors, layout_*, wlr_*`) live inline on
+///    `SceneNode` so layout & SIMD rendering read flat struct fields with zero hash lookups.
+///  - Dynamic QML properties are keyed by interned `u32` `SymId`.
+///  - Reactive bindings track read dependencies `(node_id << 32 | sym_id) -> [binding_id]` and
+///    propagate invalidations through a reusable `dirty_bindings` queue (zero-alloc steady state).
+namespace osmund_shell.reactive
+
+pub const INVALID_NODE: u32 = 0xFFFFFFFFu32
+
+// Anchor bitmask flags (for fast inline anchor layout without map lookups)
+pub const ANC_FILL: u32 = 1u32 << 0u32
+pub const ANC_CENTER_IN: u32 = 1u32 << 1u32
+pub const ANC_TOP: u32 = 1u32 << 2u32
+pub const ANC_BOTTOM: u32 = 1u32 << 3u32
+pub const ANC_LEFT: u32 = 1u32 << 4u32
+pub const ANC_RIGHT: u32 = 1u32 << 5u32
+pub const ANC_HCENTER: u32 = 1u32 << 6u32
+pub const ANC_VCENTER: u32 = 1u32 << 7u32
+
+@derive(Copy, Eq, Show)
+pub enum NodeKind {
+    ShellRoot
+    Scope
+    Singleton
+    PanelWindow
+    PopupWindow
+    FloatingWindow
+    Item
+    Rectangle
+    Text
+    Image
+    Canvas
+    TextInput
+    MouseArea
+    HoverHandler
+    Row
+    Column
+    Flow
+    RowLayout
+    ColumnLayout
+    GridLayout
+    Repeater
+    Variants
+    Loader
+    LazyLoader
+    FileView
+    Process
+    StdioCollector
+    SplitParser
+    Socket
+    Timer
+    IpcHandler
+    Connections
+    TextMetrics
+    Region
+    Behavior
+    Animation
+    Custom
+}
+
+pub fn classify_type(t: str) -> NodeKind {
+    if t == "ShellRoot" { return .ShellRoot }
+    if t == "Scope" { return .Scope }
+    if t == "Singleton" { return .Singleton }
+    if t == "PanelWindow" { return .PanelWindow }
+    if t == "PopupWindow" { return .PopupWindow }
+    if t == "FloatingWindow" { return .FloatingWindow }
+    if t == "Item" || t == "FocusScope" || t == "Flickable" || t == "ListView" { return .Item }
+    if t == "Rectangle" { return .Rectangle }
+    if t == "Text" || t == "Label" { return .Text }
+    if t == "Image" { return .Image }
+    if t == "Canvas" { return .Canvas }
+    if t == "TextInput" { return .TextInput }
+    if t == "MouseArea" { return .MouseArea }
+    if t == "HoverHandler" { return .HoverHandler }
+    if t == "Row" { return .Row }
+    if t == "Column" { return .Column }
+    if t == "Flow" { return .Flow }
+    if t == "RowLayout" { return .RowLayout }
+    if t == "ColumnLayout" { return .ColumnLayout }
+    if t == "GridLayout" { return .GridLayout }
+    if t == "Repeater" { return .Repeater }
+    if t == "Variants" { return .Variants }
+    if t == "Loader" { return .Loader }
+    if t == "LazyLoader" { return .LazyLoader }
+    if t == "FileView" { return .FileView }
+    if t == "Process" { return .Process }
+    if t == "StdioCollector" { return .StdioCollector }
+    if t == "SplitParser" { return .SplitParser }
+    if t == "Socket" { return .Socket }
+    if t == "Timer" { return .Timer }
+    if t == "IpcHandler" { return .IpcHandler }
+    if t == "Connections" { return .Connections }
+    if t == "TextMetrics" { return .TextMetrics }
+    if t == "Region" { return .Region }
+    if t == "Behavior" { return .Behavior }
+    if t == "NumberAnimation" || t == "ColorAnimation" || t == "SequentialAnimation" { return .Animation }
+    .Custom
+}
+
+@derive(Copy, Eq)
+pub struct NodeHandle {
+    pub id: u32
+    pub gen: u32
+}
+
+pub struct ScreenInfo {
+    pub id: u32
+    pub name: str
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale: i32
+}
+
+pub struct HandlerRec {
+    pub doc_id: u32
+    pub expr_id: u32
+    pub stmt_id: u32
+}
+
+pub struct MethodRec {
+    pub doc_id: u32
+    pub params: Vec<str>
+    pub body_stmt: u32
+}
+
+pub struct BindingRec {
+    pub node_id: u32
+    pub sym_id: u32
+    pub prop_name: str
+    pub doc_id: u32
+    pub expr_id: u32
+    pub scope_root: u32
+    pub dirty: bool
+}
+
+pub struct FileViewState {
+    pub node_id: u32
+    pub path: str
+    pub watch_changes: bool
+    pub loaded_text: str
+    pub last_mtime_ns: i64
+    pub last_size: u64
+    pub loaded_once: bool
+}
+
+pub struct TimerState {
+    pub node_id: u32
+    pub interval_ms: u64
+    pub running: bool
+    pub repeat: bool
+    pub next_fire_ms: u64
+}
+
+pub struct ProcessState {
+    pub node_id: u32
+    pub command: Vec<str>
+    pub running: bool
+    pub stdout_node: u32
+    pub last_stdout: str
+}
+
+pub struct IpcTargetRec {
+    pub target: str
+    pub node_id: u32
+    pub methods: Vec<str>
+}
+
+pub struct SceneNode {
+    pub id: u32
+    pub gen: u32
+    pub alive: bool
+    pub kind: NodeKind
+    pub type_name: str
+    pub qml_id: str
+    pub doc_id: u32
+    pub scope_root: u32
+    pub parent: u32
+    pub children: Vec<u32>
+
+    // Hot inline geometry & visual slots (zero map lookup during layout/render!)
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub has_explicit_w: bool
+    pub has_explicit_h: bool
+    pub implicit_w: f64
+    pub implicit_h: f64
+    pub visible: bool
+    pub opacity: f64
+    pub color: u32
+    pub has_color: bool
+    pub radius: f64
+    pub border_w: f64
+    pub border_color: u32
+    pub z: f64
+    pub spacing: f64
+    pub clip: bool
+    pub font_px: i32
+    pub font_bold: bool
+    pub text: str
+
+    // Hot inline anchors & Layout attached properties
+    pub anchors_mask: u32
+    pub anchor_margin: f64
+    pub anchor_left_m: f64
+    pub anchor_right_m: f64
+    pub anchor_top_m: f64
+    pub anchor_bottom_m: f64
+    pub layout_fill_w: bool
+    pub layout_fill_h: bool
+    pub layout_pref_w: f64
+    pub layout_pref_h: f64
+    pub layout_max_w: f64
+    pub layout_min_w: f64
+    pub layout_align: u32
+
+    // Layer-shell properties (for PanelWindow)
+    pub wlr_layer: u32
+    pub wlr_kb_focus: u32
+    pub exclusive_zone: i32
+    pub wlr_namespace: str
+    pub surface_id: u32
+
+    // Computed absolute layout output (populated by src/layout.blood)
+    pub abs_x: i32
+    pub abs_y: i32
+    pub comp_w: i32
+    pub comp_h: i32
+    pub computed_visible: bool
+
+    // Dynamic properties, handlers, methods & local IDs
+    pub props: Map<u32, osmund_shell.value.QmlVal>
+    pub handlers: Map<str, HandlerRec>
+    pub methods: Map<str, MethodRec>
+    pub id_map: Map<str, u32>
+}
+
+pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope_root: u32, parent: u32) -> SceneNode {
+    SceneNode {
+        id: id
+        gen: 1u32
+        alive: true
+        kind: kind
+        type_name: type_name.clone()
+        qml_id: ""
+        doc_id: doc_id
+        scope_root: scope_root
+        parent: parent
+        children: Vec.new()
+        x: 0.0
+        y: 0.0
+        w: 0.0
+        h: 0.0
+        has_explicit_w: false
+        has_explicit_h: false
+        implicit_w: 0.0
+        implicit_h: 0.0
+        visible: true
+        opacity: 1.0
+        color: if kind == .Rectangle { 0xFFFFFFFFu32 } else { 0x00000000u32 }
+        has_color: kind == .Rectangle
+        radius: 0.0
+        border_w: 0.0
+        border_color: 0x00000000u32
+        z: 0.0
+        spacing: if kind == .RowLayout || kind == .ColumnLayout { 5.0 } else { 0.0 }
+        clip: false
+        font_px: 13i32
+        font_bold: false
+        text: ""
+        anchors_mask: 0u32
+        anchor_margin: 0.0
+        anchor_left_m: 0.0
+        anchor_right_m: 0.0
+        anchor_top_m: 0.0
+        anchor_bottom_m: 0.0
+        layout_fill_w: false
+        layout_fill_h: false
+        layout_pref_w: -1.0
+        layout_pref_h: -1.0
+        layout_max_w: 1000000.0
+        layout_min_w: 0.0
+        layout_align: 0u32
+        wlr_layer: osmund_shell.wl_ffi.LAYER_TOP
+        wlr_kb_focus: osmund_shell.wl_ffi.KB_NONE
+        exclusive_zone: 0i32
+        wlr_namespace: "osmund-shell"
+        surface_id: 0u32
+        abs_x: 0i32
+        abs_y: 0i32
+        comp_w: 0i32
+        comp_h: 0i32
+        computed_visible: true
+        props: Map.new()
+        handlers: Map.new()
+        methods: Map.new()
+        id_map: Map.new()
+    }
+}
+
+priv struct EvalFlow {
+    pub val: osmund_shell.value.QmlVal
+    pub returned: bool
+    pub broke: bool
+    pub continued: bool
+    pub thrown: bool
+}
+
+priv fn flow_ok(move v: osmund_shell.value.QmlVal) -> EvalFlow {
+    EvalFlow { val: move v, returned: false, broke: false, continued: false, thrown: false }
+}
+
+priv struct ScopeFrame {
+    pub vars: Map<str, osmund_shell.value.QmlVal>
+}
+
+pub struct Engine {
+    pub intern: osmund_shell.intern.Interner
+    pub heap: osmund_shell.value.ValueHeap
+    pub docs: Vec<osmund_shell.ast.QmlDocument>
+    pub doc_by_path: Map<str, u32>
+    pub base_dir: str
+    pub entry_path: str
+
+    pub nodes: Vec<SceneNode>
+    pub root_node: u32
+    pub singletons: Map<str, u32>
+    pub js_libs: Map<str, u32> // alias -> object_id in ValueHeap
+
+    // Reactive dependency graph
+    pub bindings: Vec<BindingRec>
+    pub dep_edges: Map<u64, Vec<u32>>
+    pub dirty_queue: Vec<u32>
+    priv active_binding: u32
+    priv eval_depth: u32
+
+    // Runtime subsystems
+    pub screens: Vec<ScreenInfo>
+    pub screen_arr_id: u32
+    pub file_views: Vec<FileViewState>
+    pub timers: Vec<TimerState>
+    pub processes: Vec<ProcessState>
+    pub ipc_targets: Vec<IpcTargetRec>
+    pub hypr_focused_monitor: str
+    pub hypr_focused_ws: i64
+    pub hypr_active_title: str
+    pub detached_cmds: Vec<Vec<str>>
+    pub env_cache: Map<str, str>
+
+    // Telemetry counters
+    pub bindings_evaluated: u64
+    pub layout_dirty: bool
+    pub damage_dirty: bool
+    pub reload_requested: bool
+
+    priv scopes: Vec<ScopeFrame>
+}
+
+pub fn Engine.new() -> Engine {
+    let e = Engine {
+        intern: osmund_shell.intern.Interner.new()
+        heap: osmund_shell.value.ValueHeap.new()
+        docs: Vec.with_capacity(32u64)
+        doc_by_path: Map.new()
+        base_dir: "."
+        entry_path: ""
+        nodes: Vec.with_capacity(256u64)
+        root_node: INVALID_NODE
+        singletons: Map.new()
+        js_libs: Map.new()
+        bindings: Vec.with_capacity(512u64)
+        dep_edges: Map.new()
+        dirty_queue: Vec.with_capacity(128u64)
+        active_binding: INVALID_NODE
+        eval_depth: 0u32
+        screens: Vec.new()
+        screen_arr_id: osmund_shell.value.INVALID_REF
+        file_views: Vec.new()
+        timers: Vec.new()
+        processes: Vec.new()
+        ipc_targets: Vec.new()
+        hypr_focused_monitor: "HEADLESS-1"
+        hypr_focused_ws: 1i64
+        hypr_active_title: ""
+        detached_cmds: Vec.new()
+        env_cache: Map.new()
+        bindings_evaluated: 0u64
+        layout_dirty: true
+        damage_dirty: true
+        reload_requested: false
+        scopes: Vec.with_capacity(16u64)
+    }
+    e.set_default_screen(1920i32, 1080i32, "HEADLESS-1")
+    e
+}
+
+pub fn Engine.set_default_screen(mut e: Engine, w: i32, h: i32, name: str) {
+    e.screens.clear()
+    e.screens.push(ScreenInfo { id: 1u32, name: name.clone(), x: 0i32, y: 0i32, width: w, height: h, scale: 1i32 })
+    e.hypr_focused_monitor = name.clone()
+    e.rebuild_screens_value()
+}
+
+pub fn Engine.rebuild_screens_value(mut e: Engine) {
+    let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(e.screens.len())
+    for i in 0..e.screens.len() {
+        let oid = e.heap.alloc_object()
+        let sc_name = e.screens[i].name.clone()
+        let sc_x = e.screens[i].x.to_i64()
+        let sc_y = e.screens[i].y.to_i64()
+        let sc_w = e.screens[i].width.to_i64()
+        let sc_h = e.screens[i].height.to_i64()
+        let sc_scale = e.screens[i].scale.to_i64()
+        e.heap.obj_set(oid, "name", .Str { v: move sc_name })
+        e.heap.obj_set(oid, "x", .Int { v: sc_x })
+        e.heap.obj_set(oid, "y", .Int { v: sc_y })
+        e.heap.obj_set(oid, "width", .Int { v: sc_w })
+        e.heap.obj_set(oid, "height", .Int { v: sc_h })
+        e.heap.obj_set(oid, "devicePixelRatio", .Int { v: sc_scale })
+        arr.push(.Object { id: oid })
+    }
+    e.screen_arr_id = e.heap.alloc_array(move arr)
+}
+
+@inline
+priv fn dep_key(node_id: u32, sym_id: u32) -> u64 {
+    (node_id.to_u64() << 32u64) | sym_id.to_u64()
+}
+
+priv fn Engine.record_dep(mut e: Engine, node_id: u32, sym_id: u32) {
+    if e.active_binding == INVALID_NODE { return }
+    let key = dep_key(node_id, sym_id)
+    let bid = e.active_binding
+    if e.dep_edges.get_view(key) is .Some(existing) {
+        for b in existing {
+            if b == bid { return }
+        }
+        let next = existing.to_owned()
+        next.push(bid)
+        e.dep_edges.insert(key, move next)
+    } else {
+        let list: Vec<u32> = Vec.with_capacity(4u64)
+        list.push(bid)
+        e.dep_edges.insert(key, move list)
+    }
+}
+
+priv fn Engine.mark_dependents_dirty(mut e: Engine, node_id: u32, sym_id: u32) {
+    let key = dep_key(node_id, sym_id)
+    if e.dep_edges.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            let bid = list[i]
+            let bi = bid.to_u64()
+            if bi < e.bindings.len() && !e.bindings[bi].dirty {
+                e.bindings[bi].dirty = true
+                e.dirty_queue.push(bid)
+            }
+        }
+    }
+}
+
+/// Syncs a property write into the hot inline `SceneNode` fields so layout and SIMD render
+/// never do hash-map lookups on the frame hot path.
+priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVal) {
+    if sym == osmund_shell.intern.SYM_X { n.x = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_Y { n.y = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_WIDTH { n.w = osmund_shell.value.to_f64(val); n.has_explicit_w = true }
+    else if sym == osmund_shell.intern.SYM_HEIGHT { n.h = osmund_shell.value.to_f64(val); n.has_explicit_h = true }
+    else if sym == osmund_shell.intern.SYM_IMPLICIT_WIDTH { n.implicit_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_IMPLICIT_HEIGHT { n.implicit_h = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_VISIBLE { n.visible = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_OPACITY { n.opacity = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_COLOR { n.color = osmund_shell.value.val_to_color(val); n.has_color = true }
+    else if sym == osmund_shell.intern.SYM_RADIUS { n.radius = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_Z { n.z = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_CLIP { n.clip = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_SPACING { n.spacing = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_TEXT {
+        n.text = osmund_shell.value.to_string(val)
+        // Fast intrinsic text sizing (60% of pixelSize average advance + 1.35x line height)
+        let char_count = n.text.len().to_f64()
+        let px = n.font_px.to_f64()
+        n.implicit_w = char_count * (px * 0.62)
+        n.implicit_h = px * 1.35
+    } else if sym == osmund_shell.intern.SYM_FONT_PIXEL_SIZE {
+        let px = osmund_shell.value.to_i64(val).to_i32()
+        if px > 0i32 { n.font_px = px }
+        let char_count = n.text.len().to_f64()
+        let pxf = n.font_px.to_f64()
+        n.implicit_w = char_count * (pxf * 0.62)
+        n.implicit_h = pxf * 1.35
+    } else if sym == osmund_shell.intern.SYM_FONT_BOLD { n.font_bold = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_BORDER_WIDTH { n.border_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_BORDER_COLOR { n.border_color = osmund_shell.value.val_to_color(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_FILL { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_FILL } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_CENTER_IN { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_CENTER_IN } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_TOP { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_TOP } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_BOTTOM { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_BOTTOM } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_LEFT } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_RIGHT } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_HCENTER { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_HCENTER } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_VCENTER { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_VCENTER } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_MARGINS { n.anchor_margin = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT_MARGIN { n.anchor_left_m = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT_MARGIN { n.anchor_right_m = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_TOP_MARGIN { n.anchor_top_m = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_BOTTOM_MARGIN { n.anchor_bottom_m = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_FILL_WIDTH { n.layout_fill_w = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_FILL_HEIGHT { n.layout_fill_h = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_PREF_WIDTH { n.layout_pref_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_PREF_HEIGHT { n.layout_pref_h = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_MAX_WIDTH { n.layout_max_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_MIN_WIDTH { n.layout_min_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_ALIGNMENT { n.layout_align = osmund_shell.value.to_i64(val).to_u32() }
+    else if sym == osmund_shell.intern.SYM_EXCLUSIVE_ZONE { n.exclusive_zone = osmund_shell.value.to_i64(val).to_i32() }
+    else if sym == osmund_shell.intern.SYM_WLR_LAYER { n.wlr_layer = osmund_shell.value.to_i64(val).to_u32() }
+    else if sym == osmund_shell.intern.SYM_WLR_KB_FOCUS { n.wlr_kb_focus = osmund_shell.value.to_i64(val).to_u32() }
+    else if sym == osmund_shell.intern.SYM_WLR_NAMESPACE { n.wlr_namespace = osmund_shell.value.to_string(val) }
+}
+
+pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: osmund_shell.value.QmlVal) {
+    let ni = node_id.to_u64()
+    if ni >= e.nodes.len() { return }
+
+    // Skip work if value is unchanged
+    if e.nodes[ni].props.get_view(sym) is .Some(old) {
+        if osmund_shell.value.strict_eq(old, val) {
+            return
+        }
+    }
+    sync_hot_field(mut e.nodes[ni], sym, val)
+    e.nodes[ni].props.insert(sym, move val)
+    e.mark_dependents_dirty(node_id, sym)
+    e.layout_dirty = true
+    e.damage_dirty = true
+
+    // Fire `on<Prop>Changed` handler if registered
+    let pname = e.intern.resolve(sym).to_owned()
+    if pname.len() > 0u64 {
+        let hname = make_changed_handler_name(pname)
+        if e.nodes[ni].handlers.contains(hname) {
+            let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.invoke_handler(node_id, hname, empty_args)
+        }
+    }
+}
+
+priv fn make_changed_handler_name(prop: str) -> str {
+    let bytes: [u8] = prop
+    if bytes.len() == 0u64 { return "" }
+    let first = bytes[0u64]
+    let up = if first >= 97u8 && first <= 122u8 { first - 32u8 } else { first }
+    let b = std.bytes.Bytes.with_capacity(prop.len() + 10u64)
+    b.push_str("on")
+    b.push_byte(up)
+    if bytes.len() > 1u64 {
+        b.push_bytes(bytes[1u64..bytes.len()])
+    }
+    b.push_str("Changed")
+    b.to_str() ?? ""
+}
+
+pub fn Engine.set_prop(mut e: Engine, node_id: u32, name: str, move val: osmund_shell.value.QmlVal) {
+    let sym = e.intern.intern(name)
+    e.set_prop_by_sym(node_id, sym, move val)
+}
+
+pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_shell.value.QmlVal {
+    let ni = node_id.to_u64()
+    if ni >= e.nodes.len() { return .Undefined }
+    e.record_dep(node_id, sym)
+
+    // Virtual computed properties
+    if sym == osmund_shell.intern.SYM_PARENT {
+        let pid = e.nodes[ni].parent
+        if pid == INVALID_NODE { return .Null }
+        return .NodeRef { id: pid }
+    }
+    if sym == osmund_shell.intern.SYM_WIDTH {
+        if e.nodes[ni].comp_w > 0i32 { return .Num { v: e.nodes[ni].comp_w.to_f64() } }
+        if e.nodes[ni].has_explicit_w { return .Num { v: e.nodes[ni].w } }
+        if e.nodes[ni].implicit_w > 0.0 { return .Num { v: e.nodes[ni].implicit_w } }
+    }
+    if sym == osmund_shell.intern.SYM_HEIGHT {
+        if e.nodes[ni].comp_h > 0i32 { return .Num { v: e.nodes[ni].comp_h.to_f64() } }
+        if e.nodes[ni].has_explicit_h { return .Num { v: e.nodes[ni].h } }
+        if e.nodes[ni].implicit_h > 0.0 { return .Num { v: e.nodes[ni].implicit_h } }
+    }
+    if sym == osmund_shell.intern.SYM_IMPLICIT_WIDTH {
+        return .Num { v: e.nodes[ni].implicit_w }
+    }
+    if sym == osmund_shell.intern.SYM_IMPLICIT_HEIGHT {
+        return .Num { v: e.nodes[ni].implicit_h }
+    }
+    if sym == osmund_shell.intern.SYM_VISIBLE {
+        return .Bool { v: e.nodes[ni].visible }
+    }
+    if sym == osmund_shell.intern.SYM_TEXT {
+        return .Str { v: e.nodes[ni].text.clone() }
+    }
+    if e.nodes[ni].props.get_view(sym) is .Some(v) {
+        return v.to_owned()
+    }
+    .Undefined
+}
+
+pub fn Engine.get_prop(mut e: Engine, node_id: u32, name: str) -> osmund_shell.value.QmlVal {
+    let sym = e.intern.intern(name)
+    e.get_prop_by_sym(node_id, sym)
+}
+
+// =========================================================================
+// Document & Component Loading (Multi-File QML + Singletons + JS Libraries)
+// =========================================================================
+
+priv fn dir_of(path: str) -> str {
+    std.path.parent(path) ?? "."
+}
+
+pub fn Engine.load_document(mut e: Engine, path: str) -> u32 needs { std.sys.Fs } {
+    if e.doc_by_path.get_view(path) is .Some(existing) {
+        return existing
+    }
+    try {
+        let src = std.sys.Fs.read_text(path)?
+        let doc = if path.ends_with(".js") {
+            osmund_shell.parser.parse_js_library(path, src)
+        } else {
+            osmund_shell.parser.parse_qml(path, src)
+        }
+        let id = e.docs.len().to_u32()
+        e.docs.push(move doc)
+        e.doc_by_path.insert(path.clone(), id)
+        return id
+    } catch {
+        _ => { return INVALID_NODE }
+    }
+}
+
+pub fn Engine.load_qml_source(mut e: Engine, virtual_path: str, src: str) -> u32 {
+    let doc = osmund_shell.parser.parse_qml(virtual_path, src)
+    let id = e.docs.len().to_u32()
+    e.docs.push(move doc)
+    e.doc_by_path.insert(virtual_path.clone(), id)
+    e.root_node = e.instantiate_document(id, INVALID_NODE, 0u32)
+    e.flush_bindings()
+    e.root_node
+}
+
+pub fn Engine.load_entry_file(mut e: Engine, path: str) -> u32 needs { std.sys.Fs, std.sys.Env } {
+    e.entry_path = path.clone()
+    e.base_dir = dir_of(path)
+    // Pre-cache common environment variables used by OSmund QML
+    let env_keys: [str; 6] = ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "OBUNTU_SHELL_DEFER_MS", "OBUNTU_REDUCE_MOTION"]
+    for k in env_keys {
+        if !e.env_cache.contains(k) {
+            if std.sys.Env.var(k) is .Some(v) {
+                e.env_cache.insert(k.clone(), move v)
+            }
+        }
+    }
+
+    // Auto-load known OSmund singletons if present (`theme/Theme.qml`, `controls/FocusGuard.qml`)
+    let theme_path = std.path.join(e.base_dir, "theme/Theme.qml")
+    if std.sys.Fs.exists(theme_path) ?? false {
+        let tdoc = e.load_document(theme_path)
+        if tdoc != INVALID_NODE {
+            let tnode = e.instantiate_document(tdoc, INVALID_NODE, 0u32)
+            if tnode != INVALID_NODE { e.singletons.insert("Theme", tnode) }
+        }
+    }
+    let fg_path = std.path.join(e.base_dir, "controls/FocusGuard.qml")
+    if std.sys.Fs.exists(fg_path) ?? false {
+        let fdoc = e.load_document(fg_path)
+        if fdoc != INVALID_NODE {
+            let fnode = e.instantiate_document(fdoc, INVALID_NODE, 0u32)
+            if fnode != INVALID_NODE { e.singletons.insert("FocusGuard", fnode) }
+        }
+    }
+
+    let doc_id = e.load_document(path)
+    if doc_id == INVALID_NODE { return INVALID_NODE }
+    e.load_imports_for_doc(doc_id)
+    e.root_node = e.instantiate_document(doc_id, INVALID_NODE, 0u32)
+    e.flush_bindings()
+    e.root_node
+}
+
+priv fn Engine.load_imports_for_doc(mut e: Engine, doc_id: u32) needs { std.sys.Fs } {
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() { return }
+    let doc_dir = dir_of(e.docs[di].path)
+    let n_imp = e.docs[di].imports.len()
+    for i in 0..n_imp {
+        let is_js = e.docs[di].imports[i].is_js
+        let mpath = e.docs[di].imports[i].module_path.clone()
+        let alias = e.docs[di].imports[i].alias.clone()
+        if is_js && !alias.is_empty() && !e.js_libs.contains(alias) {
+            let full = std.path.join(doc_dir, mpath)
+            let jdoc = e.load_document(full)
+            if jdoc != INVALID_NODE {
+                let lib_oid = e.exec_js_library(jdoc)
+                e.js_libs.insert(move alias, lib_oid)
+            }
+        }
+    }
+}
+
+priv fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
+    let lib_oid = e.heap.alloc_object()
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() { return lib_oid }
+    e.push_scope()
+    let n = e.docs[di].js_stmts.len()
+    for i in 0..n {
+        let sid = e.docs[di].js_stmts[i]
+        let _ = e.eval_stmt(doc_id, INVALID_NODE, INVALID_NODE, sid)
+    }
+    // Export top-level vars & functions from the library frame onto lib_oid
+    if e.scopes.len() > 0u64 {
+        let top_idx = e.scopes.len() - 1u64
+        let keys = e.scopes[top_idx].vars.keys_view()
+        for k in keys {
+            if e.scopes[top_idx].vars.get_view(k) is .Some(v) {
+                e.heap.obj_set(lib_oid, k, v.to_owned())
+            }
+        }
+    }
+    e.pop_scope()
+    lib_oid
+}
+
+priv fn Engine.resolve_component_file(e: Engine, from_doc: u32, type_name: str) -> Option<str> needs { std.sys.Fs } {
+    if type_name.is_empty() { return .None }
+    let fname = "${type_name}.qml"
+    let doc_dir = if from_doc.to_u64() < e.docs.len() { dir_of(e.docs[from_doc.to_u64()].path) } else { e.base_dir.clone() }
+    let cand0 = std.path.join(doc_dir, fname)
+    if std.sys.Fs.exists(cand0) ?? false { return .Some(cand0) }
+
+    // Search OSmund `qs.*` directories relative to base_dir
+    let subdirs: [str; 6] = ["panels", "overlays", "controls", "theme", "installer", "Commons"]
+    for sub in subdirs {
+        let p = std.path.join(std.path.join(e.base_dir, sub), fname)
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    .None
+}
+
+pub fn Engine.instantiate_document(mut e: Engine, doc_id: u32, parent: u32, depth: u32) -> u32 {
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || depth > 12u32 { return INVALID_NODE }
+    let root_obj = e.docs[di].root_obj
+    if root_obj == osmund_shell.ast.NO_NODE { return INVALID_NODE }
+    e.instantiate_object(doc_id, root_obj, parent, INVALID_NODE, depth)
+}
+
+priv fn Engine.instantiate_object(
+    mut e: Engine,
+    doc_id: u32,
+    obj_id: u32,
+    parent: u32,
+    scope_root_in: u32,
+    depth: u32,
+) -> u32 {
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || obj_id.to_u64() >= e.docs[di].arena.objects.len() {
+        return INVALID_NODE
+    }
+
+    let tname = e.docs[di].arena.objects[obj_id.to_u64()].type_name.clone()
+    let qid = e.docs[di].arena.objects[obj_id.to_u64()].id_name.clone()
+    let kind = classify_type(tname)
+
+    let nid = e.nodes.len().to_u32()
+    let sroot = if scope_root_in == INVALID_NODE { nid } else { scope_root_in }
+    let node = SceneNode.new(nid, kind, tname, doc_id, sroot, parent)
+    node.qml_id = qid.clone()
+    e.nodes.push(move node)
+
+    if parent != INVALID_NODE && parent.to_u64() < e.nodes.len() {
+        e.nodes[parent.to_u64()].children.push(nid)
+    }
+    if !qid.is_empty() && sroot.to_u64() < e.nodes.len() {
+        e.nodes[sroot.to_u64()].id_map.insert(qid.clone(), nid)
+    }
+
+    // 1. Register functions/methods
+    let n_funcs = e.docs[di].arena.objects[obj_id.to_u64()].funcs.len()
+    for fi in 0..n_funcs {
+        let fname = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].name.clone()
+        let fparams = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].params.clone()
+        let fbody = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].body
+        e.nodes[nid.to_u64()].methods.insert(move fname, MethodRec {
+            doc_id: doc_id
+            params: move fparams
+            body_stmt: fbody
+        })
+    }
+
+    // 2. Register declared properties & their initial binding expressions
+    let n_props = e.docs[di].arena.objects[obj_id.to_u64()].props.len()
+    for pi in 0..n_props {
+        let pname = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].name.clone()
+        let pexpr = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
+        let sym = e.intern.intern(pname)
+        if pexpr != osmund_shell.ast.NO_NODE {
+            e.register_binding(nid, sym, pname, doc_id, pexpr, sroot)
+        } else {
+            // Default zero value by QML type
+            let ptype = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].type_name.clone()
+            let defv: osmund_shell.value.QmlVal = if ptype == "bool" { .Bool { v: false } }
+                else if ptype == "int" { .Int { v: 0i64 } }
+                else if ptype == "real" || ptype == "double" { .Num { v: 0.0 } }
+                else if ptype == "string" { .Str { v: "" } }
+                else if ptype == "color" { .Color { argb: 0u32 } }
+                else { .Null }
+            e.nodes[nid.to_u64()].props.insert(sym, move defv)
+        }
+    }
+
+    // 3. Register bindings, handlers, and sub-object properties (`stdout: StdioCollector {}`, `delegate: ...`)
+    let n_bind = e.docs[di].arena.objects[obj_id.to_u64()].bindings.len()
+    let stdout_node_id = INVALID_NODE
+    for bi in 0..n_bind {
+        let bname = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].name.clone()
+        let is_h = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].is_handler
+        let bexpr = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].expr
+        let bstmt = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].stmt
+        let bobj = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].obj
+
+        if is_h {
+            e.nodes[nid.to_u64()].handlers.insert(bname, HandlerRec {
+                doc_id: doc_id
+                expr_id: bexpr
+                stmt_id: bstmt
+            })
+        } else if bobj != osmund_shell.ast.NO_NODE {
+            if bname == "delegate" {
+                // Store template AST object ID for Repeater/Variants instantiation
+                let sym = e.intern.intern("__delegate_obj")
+                e.nodes[nid.to_u64()].props.insert(sym, .Int { v: bobj.to_i64() })
+            } else {
+                let sub_nid = e.instantiate_object(doc_id, bobj, nid, sroot, depth + 1u32)
+                if bname == "stdout" { stdout_node_id = sub_nid }
+                let sym = e.intern.intern(bname)
+                e.nodes[nid.to_u64()].props.insert(sym, .NodeRef { id: sub_nid })
+            }
+        } else if bexpr != osmund_shell.ast.NO_NODE {
+            let sym = e.intern.intern(bname)
+            e.register_binding(nid, sym, bname, doc_id, bexpr, sroot)
+        }
+    }
+
+    // 4. Instantiate child objects (skipping Repeater/Variants direct templates handled later)
+    let n_children = e.docs[di].arena.objects[obj_id.to_u64()].children.len()
+    if kind == .Variants || kind == .Repeater {
+        if n_children > 0u64 {
+            let tmpl = e.docs[di].arena.objects[obj_id.to_u64()].children[0u64]
+            let sym = e.intern.intern("__delegate_obj")
+            e.nodes[nid.to_u64()].props.insert(sym, .Int { v: tmpl.to_i64() })
+        }
+    } else {
+        for ci in 0..n_children {
+            let child_ast = e.docs[di].arena.objects[obj_id.to_u64()].children[ci]
+            let _ = e.instantiate_object(doc_id, child_ast, nid, sroot, depth + 1u32)
+        }
+    }
+
+    // 5. Register runtime subsystem hooks
+    if kind == .FileView {
+        e.file_views.push(FileViewState {
+            node_id: nid
+            path: ""
+            watch_changes: false
+            loaded_text: ""
+            last_mtime_ns: 0i64
+            last_size: 0u64
+            loaded_once: false
+        })
+    } else if kind == .Timer {
+        e.timers.push(TimerState {
+            node_id: nid
+            interval_ms: 1000u64
+            running: false
+            repeat: false
+            next_fire_ms: 0u64
+        })
+    } else if kind == .Process {
+        e.processes.push(ProcessState {
+            node_id: nid
+            command: Vec.new()
+            running: false
+            stdout_node: stdout_node_id
+            last_stdout: ""
+        })
+    } else if kind == .IpcHandler {
+        let mnames: Vec<str> = Vec.new()
+        let mkeys = e.nodes[nid.to_u64()].methods.keys_view()
+        for mk in mkeys { mnames.push(mk.clone()) }
+        e.ipc_targets.push(IpcTargetRec { target: "", node_id: nid, methods: move mnames })
+    }
+
+    nid
+}
+
+priv fn Engine.register_binding(
+    mut e: Engine,
+    node_id: u32,
+    sym_id: u32,
+    prop_name: str,
+    doc_id: u32,
+    expr_id: u32,
+    scope_root: u32,
+) {
+    let bid = e.bindings.len().to_u32()
+    e.bindings.push(BindingRec {
+        node_id: node_id
+        sym_id: sym_id
+        prop_name: prop_name.clone()
+        doc_id: doc_id
+        expr_id: expr_id
+        scope_root: scope_root
+        dirty: true
+    })
+    e.dirty_queue.push(bid)
+}
+
+/// Evaluates all dirty reactive bindings until fixed point (with cycle guard).
+/// Steady-state propagation reuses `dirty_queue` without heap churn.
+pub fn Engine.flush_bindings(mut e: Engine) {
+    let pass: u32 = 0u32
+    while e.dirty_queue.len() > 0u64 && pass < 8u32 {
+        pass += 1u32
+        let count = e.dirty_queue.len()
+        // Process current wave
+        let idx: u64 = 0u64
+        while idx < count {
+            let bid = e.dirty_queue[idx]
+            idx += 1u64
+            let bi = bid.to_u64()
+            if bi >= e.bindings.len() || !e.bindings[bi].dirty { continue }
+            e.bindings[bi].dirty = false
+
+            let nid = e.bindings[bi].node_id
+            let sym = e.bindings[bi].sym_id
+            let doc_id = e.bindings[bi].doc_id
+            let expr_id = e.bindings[bi].expr_id
+            let sroot = e.bindings[bi].scope_root
+
+            let prev_active = e.active_binding
+            e.active_binding = bid
+            let val = e.eval_expr(doc_id, nid, sroot, expr_id)
+            e.active_binding = prev_active
+            e.bindings_evaluated += 1u64
+
+            e.set_prop_by_sym(nid, sym, move val)
+        }
+        // Shift any newly queued items to front without reallocating
+        let total = e.dirty_queue.len()
+        if total > count {
+            let rem = total - count
+            for k in 0..rem {
+                e.dirty_queue[k] = e.dirty_queue[count + k]
+            }
+            e.dirty_queue.truncate(rem)
+        } else {
+            e.dirty_queue.clear()
+        }
+    }
+    e.sync_subsystem_metadata()
+}
+
+/// Syncs evaluated QML properties onto FileView, Timer, Process, IpcHandler, and Repeater/Variants.
+priv fn Engine.sync_subsystem_metadata(mut e: Engine) {
+    for i in 0..e.file_views.len() {
+        let nid = e.file_views[i].node_id
+        let p = osmund_shell.value.to_string(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_PATH))
+        let w = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_WATCH_CHANGES))
+        e.file_views[i].path = p
+        e.file_views[i].watch_changes = w
+    }
+    for i in 0..e.timers.len() {
+        let nid = e.timers[i].node_id
+        let iv = osmund_shell.value.to_i64(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_INTERVAL))
+        let run = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING))
+        let rep = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_REPEAT))
+        if iv > 0i64 { e.timers[i].interval_ms = iv.to_u64() }
+        e.timers[i].running = run
+        e.timers[i].repeat = rep
+    }
+    for i in 0..e.ipc_targets.len() {
+        let nid = e.ipc_targets[i].node_id
+        let tgt = osmund_shell.value.to_string(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_TARGET))
+        if tgt != "undefined" { e.ipc_targets[i].target = tgt }
+    }
+    for i in 0..e.processes.len() {
+        let nid = e.processes[i].node_id
+        let run = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING))
+        e.processes[i].running = run
+        let cmd_v = e.get_prop_by_sym(nid, osmund_shell.intern.SYM_COMMAND)
+        if cmd_v is .Array { id } {
+            let n = e.heap.arr_len(id)
+            e.processes[i].command.clear()
+            for ci in 0..n {
+                e.processes[i].command.push(osmund_shell.value.to_string(e.heap.arr_get(id, ci)))
+            }
+        }
+    }
+}
+
+/// Expands `Variants` and `Repeater` delegates once their `model` has been evaluated.
+pub fn Engine.expand_repeaters(mut e: Engine) {
+    let total = e.nodes.len()
+    let del_sym = e.intern.intern("__delegate_obj")
+    let exp_sym = e.intern.intern("__expanded")
+    for i in 0..total {
+        let kind = e.nodes[i].kind
+        if kind != .Variants && kind != .Repeater { continue }
+        if e.nodes[i].props.contains(exp_sym) { continue }
+        let tmpl_v = e.nodes[i].props.get_view(del_sym)
+        let .Some(tv) = tmpl_v else { continue }
+        let tmpl_obj = osmund_shell.value.to_i64(tv).to_u32()
+        let nid = e.nodes[i].id
+        let doc_id = e.nodes[i].doc_id
+        let sroot = e.nodes[i].scope_root
+        let parent_for_del = if kind == .Repeater && e.nodes[i].parent != INVALID_NODE { e.nodes[i].parent } else { nid }
+        let model_v = e.get_prop_by_sym(nid, osmund_shell.intern.SYM_MODEL)
+
+        let items: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        match model_v {
+            .Int { v } => {
+                let cnt = std.num.clamp(v, 0i64, 64i64)
+                for k in 0..cnt.to_u64() { items.push(.Int { v: k.to_i64() }) }
+            }
+            .Num { v } => {
+                let cnt = std.num.clamp(v.to_i64(), 0i64, 64i64)
+                for k in 0..cnt.to_u64() { items.push(.Int { v: k.to_i64() }) }
+            }
+            .Array { id } => {
+                let cnt = std.num.min(e.heap.arr_len(id), 64u64)
+                for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
+            }
+            _ => {}
+        }
+
+        let instances: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(items.len())
+        for k in 0..items.len() {
+            let child_nid = e.instantiate_object(doc_id, tmpl_obj, parent_for_del, sroot, 1u32)
+            if child_nid != INVALID_NODE {
+                e.set_prop_by_sym(child_nid, osmund_shell.intern.SYM_INDEX, .Int { v: k.to_i64() })
+                e.set_prop_by_sym(child_nid, osmund_shell.intern.SYM_MODEL_DATA, items[k].clone())
+                instances.push(.NodeRef { id: child_nid })
+            }
+        }
+        let inst_arr = e.heap.alloc_array(move instances)
+        e.set_prop(nid, "instances", .Array { id: inst_arr })
+        e.nodes[i].props.insert(exp_sym, .Bool { v: true })
+    }
+    e.flush_bindings()
+}
+
+/// Calls an exported `IpcHandler` method by target name and function name.
+pub fn Engine.call_ipc(mut e: Engine, target: str, method: str, args: [str]) -> Option<str> {
+    for i in 0..e.ipc_targets.len() {
+        if e.ipc_targets[i].target == target {
+            let nid = e.ipc_targets[i].node_id
+            let qargs: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(args.len())
+            for a in args {
+                let parsed_i: Option<i64> = try std.num.parse_i64(a)
+                if parsed_i is .Some(iv) {
+                    qargs.push(.Int { v: iv })
+                } else if a == "true" {
+                    qargs.push(.Bool { v: true })
+                } else if a == "false" {
+                    qargs.push(.Bool { v: false })
+                } else {
+                    qargs.push(.Str { v: a.clone() })
+                }
+            }
+            let res = e.invoke_method(nid, method, qargs)
+            e.flush_bindings()
+            return .Some(osmund_shell.value.to_string(res))
+        }
+    }
+    .None
+}
+
+// =========================================================================
+// ECMAScript / QML Evaluator
+// =========================================================================
+
+priv fn Engine.push_scope(mut e: Engine) {
+    e.scopes.push(ScopeFrame { vars: Map.new() })
+}
+
+priv fn Engine.pop_scope(mut e: Engine) {
+    if e.scopes.len() > 0u64 {
+        e.scopes.truncate(e.scopes.len() - 1u64)
+    }
+}
+
+priv fn Engine.define_var(mut e: Engine, name: str, move val: osmund_shell.value.QmlVal) {
+    if e.scopes.len() > 0u64 {
+        let top = e.scopes.len() - 1u64
+        e.scopes[top].vars.insert(name.clone(), move val)
+    }
+}
+
+priv fn Engine.lookup_local(e: Engine, name: str) -> Option<osmund_shell.value.QmlVal> {
+    let i = e.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if e.scopes[i].vars.get_view(name) is .Some(v) {
+            return .Some(v.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn Engine.assign_local(mut e: Engine, name: str, move val: osmund_shell.value.QmlVal) -> bool {
+    let i = e.scopes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if e.scopes[i].vars.contains(name) {
+            e.scopes[i].vars.insert(name.clone(), move val)
+            return true
+        }
+    }
+    false
+}
+
+pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, args: [osmund_shell.value.QmlVal]) {
+    let ni = node_id.to_u64()
+    if ni >= e.nodes.len() { return }
+    let hrec_opt = e.nodes[ni].handlers.get_view(handler_name)
+    let .Some(hr) = hrec_opt else { return }
+    let doc_id = hr.doc_id
+    let expr_id = hr.expr_id
+    let stmt_id = hr.stmt_id
+    let sroot = e.nodes[ni].scope_root
+
+    e.push_scope()
+    if stmt_id != osmund_shell.ast.NO_NODE {
+        let _ = e.eval_stmt(doc_id, node_id, sroot, stmt_id)
+    } else if expr_id != osmund_shell.ast.NO_NODE {
+        let v = e.eval_expr(doc_id, node_id, sroot, expr_id)
+        // If handler expression was an arrow function `ev => { ... }`, call it!
+        if v is .Func { .. } {
+            let _ = e.call_func_val(v, args)
+        }
+    }
+    e.pop_scope()
+}
+
+pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
+    let ni = node_id.to_u64()
+    if ni >= e.nodes.len() { return .Undefined }
+
+    // Builtin QML object methods
+    if e.nodes[ni].kind == .FileView {
+        if method_name == "text" {
+            for fi in 0..e.file_views.len() {
+                if e.file_views[fi].node_id == node_id {
+                    return .Str { v: e.file_views[fi].loaded_text.clone() }
+                }
+            }
+            return .Str { v: "" }
+        }
+        if method_name == "reload" {
+            // Mark for immediate reload by runtime
+            for fi in 0..e.file_views.len() {
+                if e.file_views[fi].node_id == node_id {
+                    e.file_views[fi].loaded_once = false
+                }
+            }
+            return .Undefined
+        }
+    }
+    if e.nodes[ni].kind == .Timer {
+        for ti in 0..e.timers.len() {
+            if e.timers[ti].node_id == node_id {
+                if method_name == "start" || method_name == "restart" {
+                    e.timers[ti].running = true
+                    e.set_prop_by_sym(node_id, osmund_shell.intern.SYM_RUNNING, .Bool { v: true })
+                    return .Undefined
+                }
+                if method_name == "stop" {
+                    e.timers[ti].running = false
+                    e.set_prop_by_sym(node_id, osmund_shell.intern.SYM_RUNNING, .Bool { v: false })
+                    return .Undefined
+                }
+            }
+        }
+    }
+    if method_name == "forceActiveFocus" || method_name == "requestPaint" {
+        e.damage_dirty = true
+        return .Undefined
+    }
+
+    let mopt = e.nodes[ni].methods.get_view(method_name)
+    let .Some(mrec) = mopt else { return .Undefined }
+    let doc_id = mrec.doc_id
+    let params = mrec.params.clone()
+    let body = mrec.body_stmt
+    let sroot = e.nodes[ni].scope_root
+
+    e.push_scope()
+    for pi in 0..params.len() {
+        let av = if pi < args.len() { args[pi].clone() } else { osmund_shell.value.QmlVal.Undefined }
+        e.define_var(params[pi], move av)
+    }
+    let flow = e.eval_stmt(doc_id, node_id, sroot, body)
+    e.pop_scope()
+    flow.val
+}
+
+priv fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
+    let .Func { doc_id, body_expr, body_stmt, params, owner_node } = fn_val else { return .Undefined }
+    let sroot = if owner_node != INVALID_NODE && owner_node.to_u64() < e.nodes.len() {
+        e.nodes[owner_node.to_u64()].scope_root
+    } else { INVALID_NODE }
+    e.push_scope()
+    for i in 0..params.len() {
+        let av = if i < args.len() { args[i].clone() } else { osmund_shell.value.QmlVal.Undefined }
+        e.define_var(params[i], move av)
+    }
+    let out = if body_expr != osmund_shell.ast.NO_NODE {
+        e.eval_expr(doc_id, owner_node, sroot, body_expr)
+    } else if body_stmt != osmund_shell.ast.NO_NODE {
+        e.eval_stmt(doc_id, owner_node, sroot, body_stmt).val
+    } else {
+        osmund_shell.value.QmlVal.Undefined
+    }
+    e.pop_scope()
+    out
+}
+
+priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name: str) -> osmund_shell.value.QmlVal {
+    // 1. Local JS lexical scope
+    if e.lookup_local(name) is .Some(v) { return v }
+    // 2. Well-known QML / Quickshell globals
+    if name == "Quickshell" || name == "Hyprland" || name == "Qt" || name == "JSON"
+        || name == "Math" || name == "Object" || name == "Array" || name == "String"
+        || name == "Number" || name == "Date" || name == "WlrLayer"
+        || name == "WlrKeyboardFocus" || name == "ExclusionMode" || name == "Easing"
+        || name == "Font" || name == "Text" || name == "Accessible" || name == "DesktopEntries"
+        || name == "console" {
+        return .Str { v: "__GLOBAL__$name" }
+    }
+    if name == "parent" && node_id != INVALID_NODE && node_id.to_u64() < e.nodes.len() {
+        let pid = e.nodes[node_id.to_u64()].parent
+        if pid != INVALID_NODE { return .NodeRef { id: pid } }
+        return .Null
+    }
+    // 3. Component ID lookup in scope_root
+    if scope_root != INVALID_NODE && scope_root.to_u64() < e.nodes.len() {
+        if e.nodes[scope_root.to_u64()].id_map.get_view(name) is .Some(tid) {
+            return .NodeRef { id: tid }
+        }
+    }
+    // 4. Current node property / method
+    if node_id != INVALID_NODE && node_id.to_u64() < e.nodes.len() {
+        let sym = e.intern.lookup(name)
+        if sym != osmund_shell.intern.SYM_INVALID {
+            if e.nodes[node_id.to_u64()].props.contains(sym)
+                || sym == osmund_shell.intern.SYM_WIDTH || sym == osmund_shell.intern.SYM_HEIGHT
+                || sym == osmund_shell.intern.SYM_VISIBLE || sym == osmund_shell.intern.SYM_TEXT
+                || sym == osmund_shell.intern.SYM_IMPLICIT_WIDTH || sym == osmund_shell.intern.SYM_IMPLICIT_HEIGHT {
+                return e.get_prop_by_sym(node_id, sym)
+            }
+        }
+        if e.nodes[node_id.to_u64()].methods.get_view(name) is .Some(m) {
+            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id }
+        }
+    }
+    // 5. Scope root property / method
+    if scope_root != INVALID_NODE && scope_root != node_id && scope_root.to_u64() < e.nodes.len() {
+        let sym = e.intern.lookup(name)
+        if sym != osmund_shell.intern.SYM_INVALID && e.nodes[scope_root.to_u64()].props.contains(sym) {
+            return e.get_prop_by_sym(scope_root, sym)
+        }
+        if e.nodes[scope_root.to_u64()].methods.get_view(name) is .Some(m) {
+            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root }
+        }
+    }
+    // 6. Singletons (`Theme`, `FocusGuard`, etc.)
+    if e.singletons.get_view(name) is .Some(snid) {
+        return .NodeRef { id: snid }
+    }
+    // 7. Imported JS libraries (`BatteryHelper`, `RT`, `Spot`)
+    if e.js_libs.get_view(name) is .Some(oid) {
+        return .Object { id: oid }
+    }
+    .Undefined
+}
+
+priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop: str) -> osmund_shell.value.QmlVal {
+    match base {
+        .Undefined | .Null => .Undefined
+        .NodeRef { id } => {
+            if id.to_u64() < e.nodes.len() {
+                if e.nodes[id.to_u64()].methods.get_view(prop) is .Some(m) {
+                    return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id }
+                }
+            }
+            e.get_prop(id, prop)
+        }
+        .Object { id } => e.heap.obj_get(id, prop)
+        .Array { id } => {
+            if prop == "length" { return .Int { v: e.heap.arr_len(id).to_i64() } }
+            .Undefined
+        }
+        .Color { argb } => {
+            if prop == "r" { return .Num { v: ((argb >> 16u32) & 0xFFu32).to_f64() / 255.0 } }
+            if prop == "g" { return .Num { v: ((argb >> 8u32) & 0xFFu32).to_f64() / 255.0 } }
+            if prop == "b" { return .Num { v: (argb & 0xFFu32).to_f64() / 255.0 } }
+            if prop == "a" { return .Num { v: ((argb >> 24u32) & 0xFFu32).to_f64() / 255.0 } }
+            .Undefined
+        }
+        .Str { v } => {
+            if v.starts_with("__GLOBAL__") {
+                return e.eval_global_prop(v[10u64..v.len()], prop)
+            }
+            if prop == "length" { return .Int { v: v.len().to_i64() } }
+            .Undefined
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_shell.value.QmlVal {
+    if gname == "Quickshell" {
+        if prop == "screens" { return .Array { id: e.screen_arr_id } }
+    }
+    if gname == "Hyprland" {
+        if prop == "focusedMonitor" {
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "name", .Str { v: e.hypr_focused_monitor.clone() })
+            return .Object { id: oid }
+        }
+        if prop == "focusedWorkspace" {
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "id", .Int { v: e.hypr_focused_ws })
+            return .Object { id: oid }
+        }
+        if prop == "activeToplevel" {
+            if e.hypr_active_title.is_empty() { return .Null }
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "title", .Str { v: e.hypr_active_title.clone() })
+            return .Object { id: oid }
+        }
+    }
+    if gname == "WlrLayer" {
+        if prop == "Background" { return .Int { v: 0i64 } }
+        if prop == "Bottom" { return .Int { v: 1i64 } }
+        if prop == "Top" { return .Int { v: 2i64 } }
+        if prop == "Overlay" { return .Int { v: 3i64 } }
+    }
+    if gname == "WlrKeyboardFocus" {
+        if prop == "None" { return .Int { v: 0i64 } }
+        if prop == "Exclusive" { return .Int { v: 1i64 } }
+        if prop == "OnDemand" { return .Int { v: 2i64 } }
+    }
+    if gname == "ExclusionMode" {
+        if prop == "Normal" { return .Int { v: 0i64 } }
+        if prop == "Ignore" { return .Int { v: 1i64 } }
+        if prop == "Auto" { return .Int { v: 2i64 } }
+    }
+    if gname == "Math" {
+        if prop == "PI" { return .Num { v: 3.141592653589793 } }
+    }
+    if gname == "Qt" {
+        if prop == "AlignLeft" { return .Int { v: 1i64 } }
+        if prop == "AlignRight" { return .Int { v: 2i64 } }
+        if prop == "AlignHCenter" { return .Int { v: 4i64 } }
+        if prop == "AlignTop" { return .Int { v: 32i64 } }
+        if prop == "AlignBottom" { return .Int { v: 64i64 } }
+        if prop == "AlignVCenter" { return .Int { v: 128i64 } }
+        if prop == "AlignCenter" { return .Int { v: 132i64 } }
+        if prop == "LeftButton" { return .Int { v: 1i64 } }
+        if prop == "RightButton" { return .Int { v: 2i64 } }
+        if prop == "MiddleButton" { return .Int { v: 4i64 } }
+        if prop == "NoButton" { return .Int { v: 0i64 } }
+        if prop == "Key_Escape" { return .Int { v: 0x01000000i64 } }
+        if prop == "Key_Return" { return .Int { v: 0x01000004i64 } }
+        if prop == "Key_Enter" { return .Int { v: 0x01000005i64 } }
+        if prop == "Key_Space" { return .Int { v: 0x20i64 } }
+    }
+    if gname == "Font" {
+        if prop == "Normal" { return .Int { v: 400i64 } }
+        if prop == "Medium" { return .Int { v: 500i64 } }
+        if prop == "DemiBold" { return .Int { v: 600i64 } }
+        if prop == "Bold" { return .Int { v: 700i64 } }
+    }
+    .Int { v: 0i64 }
+}
+
+priv fn Engine.eval_builtin_call(
+    mut e: Engine,
+    gname: str,
+    method: str,
+    args: [osmund_shell.value.QmlVal],
+) -> osmund_shell.value.QmlVal {
+    if gname == "Quickshell" {
+        if method == "env" && args.len() >= 1u64 {
+            let k = osmund_shell.value.to_string(args[0u64])
+            if e.env_cache.get_view(k) is .Some(v) { return .Str { v: v.to_owned() } }
+            return .Str { v: "" }
+        }
+        if method == "execDetached" && args.len() >= 1u64 {
+            if args[0u64] is .Array { id } {
+                let cmd: Vec<str> = Vec.new()
+                let n = e.heap.arr_len(id)
+                for i in 0..n { cmd.push(osmund_shell.value.to_string(e.heap.arr_get(id, i))) }
+                e.detached_cmds.push(move cmd)
+            }
+            return .Undefined
+        }
+        if method == "reload" {
+            e.reload_requested = true
+            return .Undefined
+        }
+    }
+    if gname == "JSON" {
+        if method == "parse" && args.len() >= 1u64 {
+            return osmund_shell.value.parse_json_val(mut e.heap, osmund_shell.value.to_string(args[0u64]))
+        }
+        if method == "stringify" && args.len() >= 1u64 {
+            return .Str { v: osmund_shell.value.val_to_json(e.heap, args[0u64]) }
+        }
+    }
+    if gname == "Qt" {
+        if method == "color" && args.len() >= 1u64 {
+            return .Color { argb: osmund_shell.value.val_to_color(args[0u64]) }
+        }
+        if method == "rgba" && args.len() >= 4u64 {
+            let c = osmund_shell.value.qt_rgba(
+                osmund_shell.value.to_f64(args[0u64]),
+                osmund_shell.value.to_f64(args[1u64]),
+                osmund_shell.value.to_f64(args[2u64]),
+                osmund_shell.value.to_f64(args[3u64]),
+            )
+            return .Color { argb: c }
+        }
+        if method == "lighter" && args.len() >= 1u64 {
+            let f = if args.len() >= 2u64 { osmund_shell.value.to_f64(args[1u64]) } else { 1.5 }
+            return .Color { argb: osmund_shell.value.qt_lighter(osmund_shell.value.val_to_color(args[0u64]), f) }
+        }
+        if method == "darker" && args.len() >= 1u64 {
+            let f = if args.len() >= 2u64 { osmund_shell.value.to_f64(args[1u64]) } else { 2.0 }
+            return .Color { argb: osmund_shell.value.qt_darker(osmund_shell.value.val_to_color(args[0u64]), f) }
+        }
+        if method == "resolvedUrl" && args.len() >= 1u64 {
+            let rel = osmund_shell.value.to_string(args[0u64])
+            return .Str { v: std.path.join(e.base_dir, rel) }
+        }
+        if method == "formatDateTime" && args.len() >= 2u64 {
+            let ms = osmund_shell.value.to_i64(args[0u64])
+            let fmt = osmund_shell.value.to_string(args[1u64])
+            return .Str { v: osmund_shell.value.qt_format_datetime(ms, fmt) }
+        }
+    }
+    if gname == "Math" {
+        if method == "max" {
+            if args.len() == 0u64 { return .Num { v: 0.0 } }
+            let best = osmund_shell.value.to_f64(args[0u64])
+            for i in 1..args.len() {
+                let x = osmund_shell.value.to_f64(args[i])
+                if x > best { best = x }
+            }
+            return .Num { v: best }
+        }
+        if method == "min" {
+            if args.len() == 0u64 { return .Num { v: 0.0 } }
+            let best = osmund_shell.value.to_f64(args[0u64])
+            for i in 1..args.len() {
+                let x = osmund_shell.value.to_f64(args[i])
+                if x < best { best = x }
+            }
+            return .Num { v: best }
+        }
+        if method == "round" && args.len() >= 1u64 {
+            let x = osmund_shell.value.to_f64(args[0u64])
+            let r = if x >= 0.0 { (x + 0.5).to_i64() } else { (x - 0.5).to_i64() }
+            return .Int { v: r }
+        }
+        if method == "floor" && args.len() >= 1u64 {
+            let x = osmund_shell.value.to_f64(args[0u64])
+            let iv = x.to_i64()
+            let fl = if x < iv.to_f64() { iv - 1i64 } else { iv }
+            return .Int { v: fl }
+        }
+        if method == "ceil" && args.len() >= 1u64 {
+            let x = osmund_shell.value.to_f64(args[0u64])
+            let iv = x.to_i64()
+            let cl = if x > iv.to_f64() { iv + 1i64 } else { iv }
+            return .Int { v: cl }
+        }
+        if method == "abs" && args.len() >= 1u64 {
+            let x = osmund_shell.value.to_f64(args[0u64])
+            return .Num { v: if x < 0.0 { -x } else { x } }
+        }
+        if method == "pow" && args.len() >= 2u64 {
+            let b = osmund_shell.value.to_f64(args[0u64])
+            let p = osmund_shell.value.to_f64(args[1u64])
+            return .Num { v: std.f64.pow(b, p) }
+        }
+    }
+    if gname == "Object" {
+        if method == "keys" && args.len() >= 1u64 {
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            if args[0u64] is .Object { id } {
+                let idx = id.to_u64()
+                if idx < e.heap.objects.len() {
+                    let ks = e.heap.objects[idx].keys_view()
+                    for k in ks { out.push(.Str { v: k.clone() }) }
+                }
+            }
+            return .Array { id: e.heap.alloc_array(move out) }
+        }
+        if method == "assign" && args.len() >= 1u64 {
+            let dst_id = if args[0u64] is .Object { id } { id } else { e.heap.alloc_object() }
+            for ai in 1..args.len() {
+                if args[ai] is .Object { id: sid } {
+                    let si = sid.to_u64()
+                    if si < e.heap.objects.len() {
+                        let ks = e.heap.objects[si].keys_view().to_vec()
+                        for k in ks {
+                            let v = e.heap.obj_get(sid, k)
+                            e.heap.obj_set(dst_id, k, move v)
+                        }
+                    }
+                }
+            }
+            return .Object { id: dst_id }
+        }
+    }
+    if gname == "Date" {
+        if method == "now" {
+            return .Int { v: (std.perf.now_ns() / 1000000u64).to_i64() }
+        }
+    }
+    if gname == "Hyprland" && method == "dispatch" && args.len() >= 1u64 {
+        let cmd: Vec<str> = Vec.new()
+        cmd.push("hyprctl")
+        cmd.push("dispatch")
+        cmd.push(osmund_shell.value.to_string(args[0u64]))
+        e.detached_cmds.push(move cmd)
+        return .Undefined
+    }
+    .Undefined
+}
+
+priv fn Engine.eval_method_on_val(
+    mut e: Engine,
+    base: osmund_shell.value.QmlVal,
+    method: str,
+    args: [osmund_shell.value.QmlVal],
+) -> osmund_shell.value.QmlVal {
+    match base {
+        .NodeRef { id } => e.invoke_method(id, method, args)
+        .Color { argb } => {
+            if method == "toString" { return .Str { v: osmund_shell.value.color_to_hex(argb) } }
+            .Undefined
+        }
+        .Int { v } => {
+            if method == "toString" { return .Str { v: "$v" } }
+            .Undefined
+        }
+        .Num { v } => {
+            if method == "toString" { return .Str { v: osmund_shell.value.to_string(.Num { v: v }) } }
+            .Undefined
+        }
+        .Date { ms } => {
+            if method == "getTime" { return .Int { v: ms } }
+            if method == "getTimezoneOffset" { return .Int { v: 0i64 } }
+            .Undefined
+        }
+        .Str { v } => {
+            if v.starts_with("__GLOBAL__") {
+                return e.eval_builtin_call(v[10u64..v.len()], method, args)
+            }
+            if method == "trim" { return .Str { v: v.trim() } }
+            if method == "toString" { return .Str { v: v.clone() } }
+            if method == "toLowerCase" { return .Str { v: to_ascii_lower(v) } }
+            if method == "toUpperCase" { return .Str { v: to_ascii_upper(v) } }
+            if method == "startsWith" && args.len() >= 1u64 {
+                return .Bool { v: v.starts_with(osmund_shell.value.to_string(args[0u64])) }
+            }
+            if method == "endsWith" && args.len() >= 1u64 {
+                return .Bool { v: v.ends_with(osmund_shell.value.to_string(args[0u64])) }
+            }
+            if method == "includes" && args.len() >= 1u64 {
+                return .Bool { v: v.contains(osmund_shell.value.to_string(args[0u64])) }
+            }
+            if method == "indexOf" && args.len() >= 1u64 {
+                let needle = osmund_shell.value.to_string(args[0u64])
+                try {
+                    let pos = v.find(needle)?
+                    return .Int { v: pos.to_i64() }
+                } catch {
+                    _ => { return .Int { v: -1i64 } }
+                }
+            }
+            if method == "split" && args.len() >= 1u64 {
+                let sep = osmund_shell.value.to_string(args[0u64])
+                let parts = v.split(sep)
+                let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(parts.len())
+                for p in parts { out.push(.Str { v: p.clone() }) }
+                return .Array { id: e.heap.alloc_array(move out) }
+            }
+            if method == "replace" && args.len() >= 2u64 {
+                let pat = match args[0u64] {
+                    .RegExp { pattern, .. } => pattern
+                    _ => osmund_shell.value.to_string(args[0u64])
+                }
+                let rep = osmund_shell.value.to_string(args[1u64])
+                return .Str { v: v.replace(pat, rep) }
+            }
+            .Undefined
+        }
+        .Array { id } => {
+            if method == "push" {
+                for a in args { e.heap.arr_push(id, a.clone()) }
+                return .Int { v: e.heap.arr_len(id).to_i64() }
+            }
+            if method == "pop" {
+                let i = id.to_u64()
+                if i < e.heap.arrays.len() {
+                    return e.heap.arrays[i].pop() ?? .Undefined
+                }
+                return .Undefined
+            }
+            if method == "join" {
+                let sep = if args.len() >= 1u64 { osmund_shell.value.to_string(args[0u64]) } else { "," }
+                let n = e.heap.arr_len(id)
+                let parts: Vec<str> = Vec.with_capacity(n)
+                for k in 0..n { parts.push(osmund_shell.value.to_string(e.heap.arr_get(id, k))) }
+                return .Str { v: std.text.join(parts, sep) }
+            }
+            if method == "filter" && args.len() >= 1u64 {
+                let n = e.heap.arr_len(id)
+                let cb = args[0u64].clone()
+                let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                for k in 0..n {
+                    let item = e.heap.arr_get(id, k)
+                    let call_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                    call_args.push(item.clone())
+                    call_args.push(.Int { v: k.to_i64() })
+                    if osmund_shell.value.to_bool(e.call_func_val(cb, call_args)) {
+                        out.push(move item)
+                    }
+                }
+                return .Array { id: e.heap.alloc_array(move out) }
+            }
+            if method == "map" && args.len() >= 1u64 {
+                let n = e.heap.arr_len(id)
+                let cb = args[0u64].clone()
+                let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(n)
+                for k in 0..n {
+                    let item = e.heap.arr_get(id, k)
+                    let call_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                    call_args.push(move item)
+                    call_args.push(.Int { v: k.to_i64() })
+                    out.push(e.call_func_val(cb, call_args))
+                }
+                return .Array { id: e.heap.alloc_array(move out) }
+            }
+            if method == "some" && args.len() >= 1u64 {
+                let n = e.heap.arr_len(id)
+                let cb = args[0u64].clone()
+                for k in 0..n {
+                    let call_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                    call_args.push(e.heap.arr_get(id, k))
+                    if osmund_shell.value.to_bool(e.call_func_val(cb, call_args)) {
+                        return .Bool { v: true }
+                    }
+                }
+                return .Bool { v: false }
+            }
+            if method == "concat" {
+                let n = e.heap.arr_len(id)
+                let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(n + args.len())
+                for k in 0..n { out.push(e.heap.arr_get(id, k)) }
+                for a in args {
+                    if a is .Array { id: aid } {
+                        let an = e.heap.arr_len(aid)
+                        for k in 0..an { out.push(e.heap.arr_get(aid, k)) }
+                    } else {
+                        out.push(a.clone())
+                    }
+                }
+                return .Array { id: e.heap.alloc_array(move out) }
+            }
+            .Undefined
+        }
+        .Object { id } => {
+            let mv = e.heap.obj_get(id, method)
+            if mv is .Func { .. } {
+                return e.call_func_val(mv, args)
+            }
+            .Undefined
+        }
+        .RegExp { pattern, .. } => {
+            if method == "test" && args.len() >= 1u64 {
+                let target = osmund_shell.value.to_string(args[0u64])
+                if pattern == "^\\d+$" {
+                    let bs: [u8] = target
+                    if bs.len() == 0u64 { return .Bool { v: false } }
+                    for b in bs { if b < 48u8 || b > 57u8 { return .Bool { v: false } } }
+                    return .Bool { v: true }
+                }
+                return .Bool { v: target.contains(pattern) }
+            }
+            .Undefined
+        }
+        _ => .Undefined
+    }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn to_ascii_upper(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn Engine.eval_expr(
+    mut e: Engine,
+    doc_id: u32,
+    node_id: u32,
+    scope_root: u32,
+    expr_id: u32,
+) -> osmund_shell.value.QmlVal {
+    if expr_id == osmund_shell.ast.NO_NODE || e.eval_depth > 48u32 { return .Undefined }
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || expr_id.to_u64() >= e.docs[di].arena.exprs.len() { return .Undefined }
+    e.eval_depth += 1u32
+    defer { e.eval_depth -= 1u32 }
+
+    let expr = e.docs[di].arena.exprs[expr_id.to_u64()].clone()
+    match expr {
+        .Null => .Null
+        .Undefined => .Undefined
+        .Bool { val } => .Bool { v: val }
+        .Number { val, is_int, int_val } => if is_int { .Int { v: int_val } } else { .Num { v: val } }
+        .Str { val } => .Str { v: val }
+        .Template { raw } => .Str { v: raw }
+        .Regex { pattern, flags } => .RegExp { pattern: pattern, flags: flags }
+        .This => if node_id != INVALID_NODE { .NodeRef { id: node_id } } else { .Undefined }
+        .Ident { name } => e.resolve_ident(node_id, scope_root, name)
+        .Array { items } => {
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(e.eval_expr(doc_id, node_id, scope_root, it))
+            }
+            .Array { id: e.heap.alloc_array(move out) }
+        }
+        .Object { entries } => {
+            let oid = e.heap.alloc_object()
+            for ent in entries {
+                let key = if ent.computed_key != osmund_shell.ast.NO_NODE {
+                    osmund_shell.value.to_string(e.eval_expr(doc_id, node_id, scope_root, ent.computed_key))
+                } else { ent.key }
+                let v = e.eval_expr(doc_id, node_id, scope_root, ent.val)
+                e.heap.obj_set(oid, key, move v)
+            }
+            .Object { id: oid }
+        }
+        .Member { obj, prop, .. } => {
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+            e.eval_member(base, prop)
+        }
+        .Index { obj, idx, .. } => {
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+            let iv = e.eval_expr(doc_id, node_id, scope_root, idx)
+            match base {
+                .Array { id } => {
+                    let k = osmund_shell.value.to_i64(iv)
+                    if k >= 0i64 { e.heap.arr_get(id, k.to_u64()) } else { .Undefined }
+                }
+                .Object { id } => e.heap.obj_get(id, osmund_shell.value.to_string(iv))
+                .NodeRef { id } => e.get_prop(id, osmund_shell.value.to_string(iv))
+                _ => .Undefined
+            }
+        }
+        .Arrow { params, body_expr, body_stmts } => {
+            let bstmt = if body_stmts.len() > 0u64 {
+                // Reference first statement or wrap block: find existing stmt if 1
+                if body_stmts.len() == 1u64 { body_stmts[0u64] } else { body_stmts[0u64] }
+            } else { osmund_shell.ast.NO_NODE }
+            .Func { doc_id: doc_id, body_expr: body_expr, body_stmt: bstmt, params: params, owner_node: node_id }
+        }
+        .BlockExpr { stmts } => {
+            e.push_scope()
+            let res = osmund_shell.value.QmlVal.Undefined
+            for sid in stmts {
+                let f = e.eval_stmt(doc_id, node_id, scope_root, sid)
+                if f.returned { res = f.val; break }
+                res = f.val
+            }
+            e.pop_scope()
+            res
+        }
+        .Seq { items } => {
+            let res = osmund_shell.value.QmlVal.Undefined
+            for it in items { res = e.eval_expr(doc_id, node_id, scope_root, it) }
+            res
+        }
+        .Ternary { cond, then_e, else_e } => {
+            let cv = e.eval_expr(doc_id, node_id, scope_root, cond)
+            if osmund_shell.value.to_bool(cv) {
+                e.eval_expr(doc_id, node_id, scope_root, then_e)
+            } else {
+                e.eval_expr(doc_id, node_id, scope_root, else_e)
+            }
+        }
+        .Unary { op, arg } => {
+            let av = e.eval_expr(doc_id, node_id, scope_root, arg)
+            match op {
+                .Not => .Bool { v: !osmund_shell.value.to_bool(av) }
+                .Neg => .Num { v: -osmund_shell.value.to_f64(av) }
+                .Pos => .Num { v: osmund_shell.value.to_f64(av) }
+                .BitNot => .Int { v: osmund_shell.value.to_i64(av) ^ -1i64 }
+                .TypeOf => .Str { v: osmund_shell.value.typeof_str(av) }
+                .Void => .Undefined
+                .PreInc | .PostInc => {
+                    let nv = osmund_shell.value.to_i64(av) + 1i64
+                    e.eval_assign_target(doc_id, node_id, scope_root, arg, .Int { v: nv })
+                    if op == .PreInc { .Int { v: nv } } else { av }
+                }
+                .PreDec | .PostDec => {
+                    let nv = osmund_shell.value.to_i64(av) - 1i64
+                    e.eval_assign_target(doc_id, node_id, scope_root, arg, .Int { v: nv })
+                    if op == .PreDec { .Int { v: nv } } else { av }
+                }
+                _ => av
+            }
+        }
+        .Binary { op, left, right } => {
+            // Short-circuit & assignment ops
+            if op == .And {
+                let lv = e.eval_expr(doc_id, node_id, scope_root, left)
+                if !osmund_shell.value.to_bool(lv) { return lv }
+                return e.eval_expr(doc_id, node_id, scope_root, right)
+            }
+            if op == .Or {
+                let lv = e.eval_expr(doc_id, node_id, scope_root, left)
+                if osmund_shell.value.to_bool(lv) { return lv }
+                return e.eval_expr(doc_id, node_id, scope_root, right)
+            }
+            if op == .Nullish {
+                let lv = e.eval_expr(doc_id, node_id, scope_root, left)
+                if !(lv is .Null | .Undefined) { return lv }
+                return e.eval_expr(doc_id, node_id, scope_root, right)
+            }
+            if op == .Assign {
+                let rv = e.eval_expr(doc_id, node_id, scope_root, right)
+                e.eval_assign_target(doc_id, node_id, scope_root, left, rv.clone())
+                return rv
+            }
+            let lv = e.eval_expr(doc_id, node_id, scope_root, left)
+            let rv = e.eval_expr(doc_id, node_id, scope_root, right)
+            let out = eval_binop_values(op, lv, rv)
+            if op == .AddAssign || op == .SubAssign || op == .MulAssign || op == .DivAssign || op == .ModAssign || op == .BitOrAssign || op == .BitAndAssign {
+                e.eval_assign_target(doc_id, node_id, scope_root, left, out.clone())
+            }
+            out
+        }
+        .Call { callee, args, is_new } => {
+            let eval_args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(args.len())
+            for a in args {
+                // Handle spread `...arr`
+                let is_sp = match e.docs[di].arena.exprs[a.to_u64()] {
+                    .Unary { op: .Spread, .. } => true
+                    _ => false
+                }
+                let av = e.eval_expr(doc_id, node_id, scope_root, a)
+                if is_sp {
+                    if av is .Array { id: aid } {
+                        let n = e.heap.arr_len(aid)
+                        for k in 0..n { eval_args.push(e.heap.arr_get(aid, k)) }
+                        continue
+                    }
+                }
+                eval_args.push(move av)
+            }
+
+            let cexpr = e.docs[di].arena.exprs[callee.to_u64()].clone()
+            if is_new {
+                if cexpr is .Ident { name } {
+                    if name == "Date" {
+                        let ms = if eval_args.len() >= 1u64 { osmund_shell.value.to_i64(eval_args[0u64]) } else { (std.perf.now_ns() / 1000000u64).to_i64() }
+                        return .Date { ms: ms }
+                    }
+                }
+                return .Object { id: e.heap.alloc_object() }
+            }
+            // Method call `obj.method(args)`
+            if cexpr is .Member { obj, prop, .. } {
+                let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+                return e.eval_method_on_val(base, prop, eval_args)
+            }
+            // Direct function call `foo(args)`
+            if cexpr is .Ident { name } {
+                if name == "parseInt" && eval_args.len() >= 1u64 {
+                    let s = osmund_shell.value.to_string(eval_args[0u64]).trim()
+                    let pi: Option<i64> = try std.num.parse_i64(s)
+                    if pi is .Some(iv) { return .Int { v: iv } }
+                    return .Num { v: 0.0 / 0.0 }
+                }
+                if name == "parseFloat" && eval_args.len() >= 1u64 {
+                    let s = osmund_shell.value.to_string(eval_args[0u64]).trim()
+                    if (try std.num.parse_f64(s)) is .Ok(fv) { return .Num { v: fv } }
+                    return .Num { v: 0.0 / 0.0 }
+                }
+                if name == "isNaN" && eval_args.len() >= 1u64 {
+                    let f = osmund_shell.value.to_f64(eval_args[0u64])
+                    return .Bool { v: f != f }
+                }
+                if name == "isFinite" && eval_args.len() >= 1u64 {
+                    let f = osmund_shell.value.to_f64(eval_args[0u64])
+                    return .Bool { v: f == f }
+                }
+                if name == "String" && eval_args.len() >= 1u64 {
+                    return .Str { v: osmund_shell.value.to_string(eval_args[0u64]) }
+                }
+                if name == "Number" && eval_args.len() >= 1u64 {
+                    return .Num { v: osmund_shell.value.to_f64(eval_args[0u64]) }
+                }
+                if name == "Boolean" && eval_args.len() >= 1u64 {
+                    return .Bool { v: osmund_shell.value.to_bool(eval_args[0u64]) }
+                }
+                // Check method on current node or scope root
+                if node_id != INVALID_NODE {
+                    let res = e.invoke_method(node_id, name, eval_args)
+                    if !(res is .Undefined) { return res }
+                }
+            }
+            let fv = e.eval_expr(doc_id, node_id, scope_root, callee)
+            e.call_func_val(fv, eval_args)
+        }
+    }
+}
+
+priv fn eval_binop_values(
+    op: osmund_shell.ast.BinOp,
+    lv: osmund_shell.value.QmlVal,
+    rv: osmund_shell.value.QmlVal,
+) -> osmund_shell.value.QmlVal {
+    match op {
+        .Add | .AddAssign => {
+            if lv is .Str { .. } || rv is .Str { .. } {
+                let s = osmund_shell.value.to_string(lv)
+                s.push(osmund_shell.value.to_string(rv))
+                return .Str { v: move s }
+            }
+            match (lv, rv) {
+                (.Int { v: a }, .Int { v: b }) => .Int { v: a + b }
+                _ => .Num { v: osmund_shell.value.to_f64(lv) + osmund_shell.value.to_f64(rv) }
+            }
+        }
+        .Sub | .SubAssign => .Num { v: osmund_shell.value.to_f64(lv) - osmund_shell.value.to_f64(rv) }
+        .Mul | .MulAssign => .Num { v: osmund_shell.value.to_f64(lv) * osmund_shell.value.to_f64(rv) }
+        .Div | .DivAssign => {
+            let b = osmund_shell.value.to_f64(rv)
+            .Num { v: if b == 0.0 { 0.0 } else { osmund_shell.value.to_f64(lv) / b } }
+        }
+        .Mod | .ModAssign => {
+            let b = osmund_shell.value.to_i64(rv)
+            .Int { v: if b == 0i64 { 0i64 } else { osmund_shell.value.to_i64(lv) % b } }
+        }
+        .Pow => .Num { v: std.f64.pow(osmund_shell.value.to_f64(lv), osmund_shell.value.to_f64(rv)) }
+        .StrictEq => .Bool { v: osmund_shell.value.strict_eq(lv, rv) }
+        .StrictNe => .Bool { v: !osmund_shell.value.strict_eq(lv, rv) }
+        .Eq => .Bool { v: osmund_shell.value.loose_eq(lv, rv) }
+        .Ne => .Bool { v: !osmund_shell.value.loose_eq(lv, rv) }
+        .Lt => .Bool { v: osmund_shell.value.to_f64(lv) < osmund_shell.value.to_f64(rv) }
+        .Le => .Bool { v: osmund_shell.value.to_f64(lv) <= osmund_shell.value.to_f64(rv) }
+        .Gt => .Bool { v: osmund_shell.value.to_f64(lv) > osmund_shell.value.to_f64(rv) }
+        .Ge => .Bool { v: osmund_shell.value.to_f64(lv) >= osmund_shell.value.to_f64(rv) }
+        .BitAnd | .BitAndAssign => .Int { v: osmund_shell.value.to_i64(lv) & osmund_shell.value.to_i64(rv) }
+        .BitOr | .BitOrAssign => .Int { v: osmund_shell.value.to_i64(lv) | osmund_shell.value.to_i64(rv) }
+        .BitXor => .Int { v: osmund_shell.value.to_i64(lv) ^ osmund_shell.value.to_i64(rv) }
+        .Shl => .Int { v: osmund_shell.value.to_i64(lv) << (osmund_shell.value.to_i64(rv) & 31i64) }
+        .Shr => .Int { v: osmund_shell.value.to_i64(lv) >> (osmund_shell.value.to_i64(rv) & 31i64) }
+        _ => .Undefined
+    }
+}
+
+priv fn Engine.eval_assign_target(
+    mut e: Engine,
+    doc_id: u32,
+    node_id: u32,
+    scope_root: u32,
+    target_expr: u32,
+    move val: osmund_shell.value.QmlVal,
+) {
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || target_expr.to_u64() >= e.docs[di].arena.exprs.len() { return }
+    let t = e.docs[di].arena.exprs[target_expr.to_u64()].clone()
+    match t {
+        .Ident { name } => {
+            if !e.assign_local(name, val.clone()) {
+                if node_id != INVALID_NODE {
+                    e.set_prop(node_id, name, move val)
+                }
+            }
+        }
+        .Member { obj, prop, .. } => {
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+            match base {
+                .NodeRef { id } => e.set_prop(id, prop, move val)
+                .Object { id } => e.heap.obj_set(id, prop, move val)
+                _ => {}
+            }
+        }
+        .Index { obj, idx, .. } => {
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+            let iv = e.eval_expr(doc_id, node_id, scope_root, idx)
+            match base {
+                .Object { id } => e.heap.obj_set(id, osmund_shell.value.to_string(iv), move val)
+                .Array { id } => {
+                    let k = osmund_shell.value.to_i64(iv)
+                    let ai = id.to_u64()
+                    if k >= 0i64 && ai < e.heap.arrays.len() && k.to_u64() < e.heap.arrays[ai].len() {
+                        e.heap.arrays[ai][k.to_u64()] = move val
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn Engine.eval_stmt(
+    mut e: Engine,
+    doc_id: u32,
+    node_id: u32,
+    scope_root: u32,
+    stmt_id: u32,
+) -> EvalFlow {
+    if stmt_id == osmund_shell.ast.NO_NODE || e.eval_depth > 48u32 { return flow_ok(.Undefined) }
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || stmt_id.to_u64() >= e.docs[di].arena.stmts.len() { return flow_ok(.Undefined) }
+
+    let st = e.docs[di].arena.stmts[stmt_id.to_u64()].clone()
+    match st {
+        .Empty => flow_ok(.Undefined)
+        .Expr { expr } => flow_ok(e.eval_expr(doc_id, node_id, scope_root, expr))
+        .Block { stmts } => {
+            e.push_scope()
+            let last = flow_ok(.Undefined)
+            for sid in stmts {
+                let f = e.eval_stmt(doc_id, node_id, scope_root, sid)
+                if f.returned || f.broke || f.continued || f.thrown {
+                    e.pop_scope()
+                    return f
+                }
+                last = f
+            }
+            e.pop_scope()
+            last
+        }
+        .VarDecl { decls, .. } => {
+            for d in decls {
+                let v = if d.init != osmund_shell.ast.NO_NODE {
+                    e.eval_expr(doc_id, node_id, scope_root, d.init)
+                } else { osmund_shell.value.QmlVal.Undefined }
+                e.define_var(d.name, move v)
+            }
+            flow_ok(.Undefined)
+        }
+        .If { cond, then_s, else_s } => {
+            let cv = e.eval_expr(doc_id, node_id, scope_root, cond)
+            if osmund_shell.value.to_bool(cv) {
+                e.eval_stmt(doc_id, node_id, scope_root, then_s)
+            } else if else_s != osmund_shell.ast.NO_NODE {
+                e.eval_stmt(doc_id, node_id, scope_root, else_s)
+            } else {
+                flow_ok(.Undefined)
+            }
+        }
+        .While { cond, body } => {
+            let guard: u32 = 0u32
+            while guard < 10000u32 {
+                guard += 1u32
+                let cv = e.eval_expr(doc_id, node_id, scope_root, cond)
+                if !osmund_shell.value.to_bool(cv) { break }
+                let f = e.eval_stmt(doc_id, node_id, scope_root, body)
+                if f.returned || f.thrown { return f }
+                if f.broke { break }
+            }
+            flow_ok(.Undefined)
+        }
+        .For { init_stmt, cond, step, body } => {
+            e.push_scope()
+            if init_stmt != osmund_shell.ast.NO_NODE {
+                let _ = e.eval_stmt(doc_id, node_id, scope_root, init_stmt)
+            }
+            let guard: u32 = 0u32
+            while guard < 10000u32 {
+                guard += 1u32
+                if cond != osmund_shell.ast.NO_NODE {
+                    let cv = e.eval_expr(doc_id, node_id, scope_root, cond)
+                    if !osmund_shell.value.to_bool(cv) { break }
+                }
+                let f = e.eval_stmt(doc_id, node_id, scope_root, body)
+                if f.returned || f.thrown { e.pop_scope(); return f }
+                if f.broke { break }
+                if step != osmund_shell.ast.NO_NODE {
+                    let _ = e.eval_expr(doc_id, node_id, scope_root, step)
+                }
+            }
+            e.pop_scope()
+            flow_ok(.Undefined)
+        }
+        .ForOf { var_name, is_in, iter, body } => {
+            let iv = e.eval_expr(doc_id, node_id, scope_root, iter)
+            let seq: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            match iv {
+                .Array { id } => {
+                    let n = e.heap.arr_len(id)
+                    for k in 0..n {
+                        if is_in { seq.push(.Int { v: k.to_i64() }) }
+                        else { seq.push(e.heap.arr_get(id, k)) }
+                    }
+                }
+                .Object { id } => {
+                    let oi = id.to_u64()
+                    if oi < e.heap.objects.len() {
+                        let ks = e.heap.objects[oi].keys_view().to_vec()
+                        for k in ks { seq.push(.Str { v: k.clone() }) }
+                    }
+                }
+                _ => {}
+            }
+            for item in move seq {
+                e.push_scope()
+                e.define_var(var_name, move item)
+                let f = e.eval_stmt(doc_id, node_id, scope_root, body)
+                e.pop_scope()
+                if f.returned || f.thrown { return f }
+                if f.broke { break }
+            }
+            flow_ok(.Undefined)
+        }
+        .Try { body, catch_body, finally_body, .. } => {
+            let f = e.eval_stmt(doc_id, node_id, scope_root, body)
+            if f.thrown && catch_body != osmund_shell.ast.NO_NODE {
+                f = e.eval_stmt(doc_id, node_id, scope_root, catch_body)
+            }
+            if finally_body != osmund_shell.ast.NO_NODE {
+                let _ = e.eval_stmt(doc_id, node_id, scope_root, finally_body)
+            }
+            f
+        }
+        .Return { expr } => {
+            let v = if expr != osmund_shell.ast.NO_NODE {
+                e.eval_expr(doc_id, node_id, scope_root, expr)
+            } else { osmund_shell.value.QmlVal.Undefined }
+            EvalFlow { val: move v, returned: true, broke: false, continued: false, thrown: false }
+        }
+        .Break => EvalFlow { val: .Undefined, returned: false, broke: true, continued: false, thrown: false }
+        .Continue => EvalFlow { val: .Undefined, returned: false, broke: false, continued: true, thrown: false }
+        .Throw { expr } => {
+            let v = e.eval_expr(doc_id, node_id, scope_root, expr)
+            EvalFlow { val: move v, returned: false, broke: false, continued: false, thrown: true }
+        }
+        .FuncStmt { name, params, body } => {
+            let fv = osmund_shell.value.QmlVal.Func {
+                doc_id: doc_id
+                body_expr: osmund_shell.ast.NO_NODE
+                body_stmt: body
+                params: params
+                owner_node: node_id
+            }
+            e.define_var(name, move fv)
+            flow_ok(.Undefined)
+        }
+        _ => flow_ok(.Undefined)
+    }
+}
+
+test "reactive binding engine tracks dependencies, propagates updates, and executes IPC + Repeater" {
+    let src = "ShellRoot {\n  id: root\n  property int count: 2\n  property int doubled: count * 2\n  property string label: \"items=\" + doubled\n  IpcHandler {\n    target: \"counter\"\n    function bump(n: int): int { root.count = root.count + n; return root.count; }\n  }\n  PanelWindow {\n    id: bar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#040b1c\"\n    Text { id: txt; text: root.label; color: \"#f8fafc\" }\n  }\n}"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("inline.qml", src)
+    assert rid != INVALID_NODE
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "doubled")) == 4i64
+    assert osmund_shell.value.to_string(eng.get_prop(rid, "label")) == "items=4"
+
+    // Mutate via IPC handler and verify reactive dependency propagation!
+    let res = eng.call_ipc("counter", "bump", ["5"])
+    assert res == .Some("7")
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "doubled")) == 14i64
+    assert osmund_shell.value.to_string(eng.get_prop(rid, "label")) == "items=14"
+}

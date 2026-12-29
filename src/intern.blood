@@ -1,0 +1,202 @@
+/// OSmund Shell — String Interner & Well-Known Property/Type Symbol Arena
+///
+/// Interns all QML identifiers, property names, signal names, and type names into dense
+/// `u32` IDs so reactive dependency tracking, property lookups, and layout reads avoid
+/// heap string hashing on the hot path.
+namespace osmund_shell.intern
+
+pub const SYM_INVALID: u32 = 0u32
+
+// Pre-interned hot property/type symbol IDs (guaranteed indices 1..=N)
+pub const SYM_ID: u32 = 1u32
+pub const SYM_X: u32 = 2u32
+pub const SYM_Y: u32 = 3u32
+pub const SYM_WIDTH: u32 = 4u32
+pub const SYM_HEIGHT: u32 = 5u32
+pub const SYM_IMPLICIT_WIDTH: u32 = 6u32
+pub const SYM_IMPLICIT_HEIGHT: u32 = 7u32
+pub const SYM_VISIBLE: u32 = 8u32
+pub const SYM_OPACITY: u32 = 9u32
+pub const SYM_COLOR: u32 = 10u32
+pub const SYM_RADIUS: u32 = 11u32
+pub const SYM_Z: u32 = 12u32
+pub const SYM_CLIP: u32 = 13u32
+pub const SYM_TEXT: u32 = 14u32
+pub const SYM_SPACING: u32 = 15u32
+pub const SYM_ENABLED: u32 = 16u32
+pub const SYM_PARENT: u32 = 17u32
+pub const SYM_SCREEN: u32 = 18u32
+pub const SYM_MODEL: u32 = 19u32
+pub const SYM_MODEL_DATA: u32 = 20u32
+pub const SYM_INDEX: u32 = 21u32
+pub const SYM_TARGET: u32 = 22u32
+pub const SYM_PATH: u32 = 23u32
+pub const SYM_RUNNING: u32 = 24u32
+pub const SYM_INTERVAL: u32 = 25u32
+pub const SYM_REPEAT: u32 = 26u32
+pub const SYM_SOURCE: u32 = 27u32
+pub const SYM_ACTIVE: u32 = 28u32
+pub const SYM_LOADING: u32 = 29u32
+pub const SYM_ITEM: u32 = 30u32
+pub const SYM_COMMAND: u32 = 31u32
+pub const SYM_WATCH_CHANGES: u32 = 32u32
+pub const SYM_EXCLUSIVE_ZONE: u32 = 33u32
+pub const SYM_EXCLUSION_MODE: u32 = 34u32
+pub const SYM_FOCUS: u32 = 35u32
+pub const SYM_CONTAINS_MOUSE: u32 = 36u32
+pub const SYM_PRESSED: u32 = 37u32
+pub const SYM_HOVER_ENABLED: u32 = 38u32
+pub const SYM_FONT_PIXEL_SIZE: u32 = 39u32
+pub const SYM_FONT_BOLD: u32 = 40u32
+pub const SYM_FONT_FAMILY: u32 = 41u32
+pub const SYM_BORDER_WIDTH: u32 = 42u32
+pub const SYM_BORDER_COLOR: u32 = 43u32
+pub const SYM_ANCHORS_FILL: u32 = 44u32
+pub const SYM_ANCHORS_CENTER_IN: u32 = 45u32
+pub const SYM_ANCHORS_TOP: u32 = 46u32
+pub const SYM_ANCHORS_BOTTOM: u32 = 47u32
+pub const SYM_ANCHORS_LEFT: u32 = 48u32
+pub const SYM_ANCHORS_RIGHT: u32 = 49u32
+pub const SYM_ANCHORS_HCENTER: u32 = 50u32
+pub const SYM_ANCHORS_VCENTER: u32 = 51u32
+pub const SYM_ANCHORS_MARGINS: u32 = 52u32
+pub const SYM_ANCHORS_LEFT_MARGIN: u32 = 53u32
+pub const SYM_ANCHORS_RIGHT_MARGIN: u32 = 54u32
+pub const SYM_ANCHORS_TOP_MARGIN: u32 = 55u32
+pub const SYM_ANCHORS_BOTTOM_MARGIN: u32 = 56u32
+pub const SYM_LAYOUT_FILL_WIDTH: u32 = 57u32
+pub const SYM_LAYOUT_FILL_HEIGHT: u32 = 58u32
+pub const SYM_LAYOUT_PREF_WIDTH: u32 = 59u32
+pub const SYM_LAYOUT_PREF_HEIGHT: u32 = 60u32
+pub const SYM_LAYOUT_MAX_WIDTH: u32 = 61u32
+pub const SYM_LAYOUT_MIN_WIDTH: u32 = 62u32
+pub const SYM_LAYOUT_ALIGNMENT: u32 = 63u32
+pub const SYM_WLR_LAYER: u32 = 64u32
+pub const SYM_WLR_NAMESPACE: u32 = 65u32
+pub const SYM_WLR_KB_FOCUS: u32 = 66u32
+pub const SYM_TRIGGERED_ON_START: u32 = 67u32
+pub const SYM_STATUS: u32 = 68u32
+pub const SYM_DELEGATE: u32 = 69u32
+
+pub struct Interner {
+    pub strings: Vec<str>
+    priv index: Map<str, u32>
+}
+
+pub fn Interner.new() -> Interner {
+    let it = Interner {
+        strings: Vec.with_capacity(512u64)
+        index: Map.new()
+    }
+    it.strings.push("") // 0 = SYM_INVALID
+    let _ = it.intern("id")
+    let _ = it.intern("x")
+    let _ = it.intern("y")
+    let _ = it.intern("width")
+    let _ = it.intern("height")
+    let _ = it.intern("implicitWidth")
+    let _ = it.intern("implicitHeight")
+    let _ = it.intern("visible")
+    let _ = it.intern("opacity")
+    let _ = it.intern("color")
+    let _ = it.intern("radius")
+    let _ = it.intern("z")
+    let _ = it.intern("clip")
+    let _ = it.intern("text")
+    let _ = it.intern("spacing")
+    let _ = it.intern("enabled")
+    let _ = it.intern("parent")
+    let _ = it.intern("screen")
+    let _ = it.intern("model")
+    let _ = it.intern("modelData")
+    let _ = it.intern("index")
+    let _ = it.intern("target")
+    let _ = it.intern("path")
+    let _ = it.intern("running")
+    let _ = it.intern("interval")
+    let _ = it.intern("repeat")
+    let _ = it.intern("source")
+    let _ = it.intern("active")
+    let _ = it.intern("loading")
+    let _ = it.intern("item")
+    let _ = it.intern("command")
+    let _ = it.intern("watchChanges")
+    let _ = it.intern("exclusiveZone")
+    let _ = it.intern("exclusionMode")
+    let _ = it.intern("focus")
+    let _ = it.intern("containsMouse")
+    let _ = it.intern("pressed")
+    let _ = it.intern("hoverEnabled")
+    let _ = it.intern("font.pixelSize")
+    let _ = it.intern("font.bold")
+    let _ = it.intern("font.family")
+    let _ = it.intern("border.width")
+    let _ = it.intern("border.color")
+    let _ = it.intern("anchors.fill")
+    let _ = it.intern("anchors.centerIn")
+    let _ = it.intern("anchors.top")
+    let _ = it.intern("anchors.bottom")
+    let _ = it.intern("anchors.left")
+    let _ = it.intern("anchors.right")
+    let _ = it.intern("anchors.horizontalCenter")
+    let _ = it.intern("anchors.verticalCenter")
+    let _ = it.intern("anchors.margins")
+    let _ = it.intern("anchors.leftMargin")
+    let _ = it.intern("anchors.rightMargin")
+    let _ = it.intern("anchors.topMargin")
+    let _ = it.intern("anchors.bottomMargin")
+    let _ = it.intern("Layout.fillWidth")
+    let _ = it.intern("Layout.fillHeight")
+    let _ = it.intern("Layout.preferredWidth")
+    let _ = it.intern("Layout.preferredHeight")
+    let _ = it.intern("Layout.maximumWidth")
+    let _ = it.intern("Layout.minimumWidth")
+    let _ = it.intern("Layout.alignment")
+    let _ = it.intern("WlrLayershell.layer")
+    let _ = it.intern("WlrLayershell.namespace")
+    let _ = it.intern("WlrLayershell.keyboardFocus")
+    let _ = it.intern("triggeredOnStart")
+    let _ = it.intern("status")
+    let _ = it.intern("delegate")
+    it
+}
+
+pub fn Interner.intern(mut it: Interner, s: str) -> u32 {
+    if it.index.get_view(s) is .Some(v) {
+        return v
+    }
+    let id = it.strings.len().to_u32()
+    let owned = s.clone()
+    it.strings.push(owned.clone())
+    it.index.insert(move owned, id)
+    id
+}
+
+pub fn Interner.lookup(it: Interner, s: str) -> u32 {
+    if it.index.get_view(s) is .Some(v) {
+        return v
+    }
+    SYM_INVALID
+}
+
+pub fn Interner.resolve(it: Interner, id: u32) -> view str from { it } {
+    let idx = id.to_u64()
+    if idx < it.strings.len() {
+        it.strings[idx]
+    } else {
+        ""
+    }
+}
+
+test "interner pre-interned well-known symbol IDs match constants" {
+    let it = Interner.new()
+    assert it.lookup("id") == SYM_ID
+    assert it.lookup("width") == SYM_WIDTH
+    assert it.lookup("anchors.fill") == SYM_ANCHORS_FILL
+    assert it.lookup("WlrLayershell.layer") == SYM_WLR_LAYER
+    assert it.lookup("delegate") == SYM_DELEGATE
+    let custom = it.intern("myCustomProp")
+    assert custom > SYM_DELEGATE
+    assert it.intern("myCustomProp") == custom
+    assert it.resolve(custom) == "myCustomProp"
+}

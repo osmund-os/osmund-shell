@@ -1,0 +1,456 @@
+/// OSmund Shell — SIMD-Accelerated QML & ECMAScript Lexer
+///
+/// Zero per-token heap allocations: every token stores `(kind, start, len, line)` slicing
+/// directly into the source byte buffer. Uses AVX2 `std.simd.u8x32` fast whitespace scanning.
+namespace osmund_shell.lexer
+
+@derive(Copy, Eq, Show)
+pub enum TokKind {
+    Eof
+    Ident
+    Number
+    Str
+    Template
+    Regex
+    PragmaComment // //@ pragma ...
+
+    // Punctuation
+    LBrace     // {
+    RBrace     // }
+    LParen     // (
+    RParen     // )
+    LBracket   // [
+    RBracket   // ]
+    Dot        // .
+    Spread     // ...
+    Comma      // ,
+    Colon      // :
+    Semi       // ;
+    Question   // ?
+    OptChain   // ?.
+    Nullish    // ??
+    Arrow      // =>
+
+    // Operators
+    Assign     // =
+    PlusAssign // +=
+    MinusAssign // -=
+    StarAssign // *=
+    SlashAssign // /=
+    PercentAssign // %=
+    BitOrAssign // |=
+    BitAndAssign // &=
+    EqEq       // ==
+    EqEqEq     // ===
+    NotEq      // !=
+    NotEqEq    // !==
+    Lt         // <
+    Le         // <=
+    Gt         // >
+    Ge         // >=
+    Plus       // +
+    PlusPlus   // ++
+    Minus      // -
+    MinusMinus // --
+    Star       // *
+    StarStar   // **
+    Slash      // /
+    Percent    // %
+    Bang       // !
+    Tilde      // ~
+    AndAnd     // &&
+    OrOr       // ||
+    BitAnd     // &
+    BitOr      // |
+    BitXor     // ^
+    Shl        // <<
+    Shr        // >>
+    UShr       // >>>
+}
+
+@derive(Copy, Eq)
+pub struct Token {
+    pub kind: TokKind
+    pub start: u32
+    pub len: u32
+    pub line: u32
+}
+
+pub fn token_text(src: str, tok: Token) -> view str from { src } {
+    let a = tok.start.to_u64()
+    let b = a + tok.len.to_u64()
+    if b <= src.len() {
+        src[a..b]
+    } else {
+        ""
+    }
+}
+
+@inline
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b == 36u8 || b >= 128u8
+}
+
+@inline
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+@inline
+priv fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline
+priv fn is_hex_digit(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+/// Fast SIMD horizontal whitespace skip (spaces & tabs) using 32-byte AVX2 vectors.
+@inline
+priv fn skip_hspace_simd(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    let i = pos
+    let sp = std.simd.u8x32.splat(32u8)
+    let tab = std.simd.u8x32.splat(9u8)
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(bytes, i)
+        let is_ws = (v == sp) | (v == tab)
+        let mask = is_ws.bitmask()
+        if mask != 0xFFFFFFFFu32 {
+            let inv = mask ^ 0xFFFFFFFFu32
+            return i + inv.trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8) {
+        i += 1u64
+    }
+    i
+}
+
+/// Whether `/` after `prev` begins a regex literal rather than division.
+priv fn allows_regex_after(prev: TokKind, prev_text: str) -> bool {
+    match prev {
+        .Eof | .LBrace | .LParen | .LBracket | .Comma | .Colon | .Semi
+        | .Question | .Nullish | .Arrow | .Assign | .PlusAssign | .MinusAssign
+        | .StarAssign | .SlashAssign | .PercentAssign | .BitOrAssign | .BitAndAssign
+        | .EqEq | .EqEqEq | .NotEq | .NotEqEq | .Lt | .Le | .Gt | .Ge
+        | .Plus | .Minus | .Star | .StarStar | .Slash | .Percent
+        | .Bang | .Tilde | .AndAnd | .OrOr | .BitAnd | .BitOr | .BitXor
+        | .Shl | .Shr | .UShr => true
+        .Ident => {
+            prev_text == "return" || prev_text == "case" || prev_text == "throw"
+            || prev_text == "in" || prev_text == "of" || prev_text == "typeof"
+            || prev_text == "void" || prev_text == "delete" || prev_text == "new"
+            || prev_text == "else" || prev_text == "do"
+        }
+        _ => false
+    }
+}
+
+pub fn lex(src: str) -> Vec<Token> {
+    let bytes: [u8] = src
+    let n = bytes.len()
+    let out: Vec<Token> = Vec.with_capacity(n / 4u64 + 32u64)
+    let i: u64 = 0u64
+    let line: u32 = 1u32
+    let prev_kind = TokKind.Eof
+    let prev_start: u32 = 0u32
+    let prev_len: u32 = 0u32
+
+    while i < n {
+        // Fast skip whitespace
+        let b = bytes[i]
+        if b == 32u8 || b == 9u8 {
+            i = skip_hspace_simd(bytes, i)
+            continue
+        }
+        if b == 10u8 {
+            line += 1u32
+            i += 1u64
+            continue
+        }
+        if b == 13u8 || b == 12u8 || b == 11u8 {
+            i += 1u64
+            continue
+        }
+
+        // Comments (including `//@ pragma ...`)
+        if b == 47u8 && i + 1u64 < n {
+            let nxt = bytes[i + 1u64]
+            if nxt == 47u8 {
+                let start = i
+                i += 2u64
+                while i < n && bytes[i] != 10u8 {
+                    i += 1u64
+                }
+                // Check for //@ pragma
+                if i - start >= 3u64 && bytes[start + 2u64] == 64u8 {
+                    out.push(Token { kind: .PragmaComment, start: start.to_u32(), len: (i - start).to_u32(), line: line })
+                }
+                continue
+            }
+            if nxt == 42u8 {
+                i += 2u64
+                while i + 1u64 < n {
+                    if bytes[i] == 10u8 { line += 1u32 }
+                    if bytes[i] == 42u8 && bytes[i + 1u64] == 47u8 {
+                        i += 2u64
+                        break
+                    }
+                    i += 1u64
+                }
+                if i + 1u64 == n && !(bytes[i - 1u64] == 47u8) {
+                    i = n
+                }
+                continue
+            }
+        }
+
+        let start = i
+        let tok_line = line
+
+        // String literals "..." or '...'
+        if b == 34u8 || b == 39u8 {
+            let quote = b
+            i += 1u64
+            while i < n {
+                let c = bytes[i]
+                if c == 92u8 && i + 1u64 < n {
+                    if bytes[i + 1u64] == 10u8 { line += 1u32 }
+                    i += 2u64
+                    continue
+                }
+                if c == 10u8 { line += 1u32 }
+                if c == quote {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            let tlen = (i - start).to_u32()
+            out.push(Token { kind: .Str, start: start.to_u32(), len: tlen, line: tok_line })
+            prev_kind = .Str
+            prev_start = start.to_u32()
+            prev_len = tlen
+            continue
+        }
+
+        // Template literal `...`
+        if b == 96u8 {
+            i += 1u64
+            let brace_depth: u32 = 0u32
+            while i < n {
+                let c = bytes[i]
+                if c == 92u8 && i + 1u64 < n {
+                    if bytes[i + 1u64] == 10u8 { line += 1u32 }
+                    i += 2u64
+                    continue
+                }
+                if c == 10u8 { line += 1u32 }
+                if c == 36u8 && i + 1u64 < n && bytes[i + 1u64] == 123u8 {
+                    brace_depth += 1u32
+                    i += 2u64
+                    continue
+                }
+                if brace_depth > 0u32 {
+                    if c == 123u8 { brace_depth += 1u32 }
+                    else if c == 125u8 { brace_depth -= 1u32 }
+                    i += 1u64
+                    continue
+                }
+                if c == 96u8 {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            let tlen = (i - start).to_u32()
+            out.push(Token { kind: .Template, start: start.to_u32(), len: tlen, line: tok_line })
+            prev_kind = .Template
+            prev_start = start.to_u32()
+            prev_len = tlen
+            continue
+        }
+
+        // Regex literal /pattern/flags
+        if b == 47u8 {
+            let ptxt = if prev_kind == .Ident {
+                src[prev_start.to_u64()..(prev_start.to_u64() + prev_len.to_u64())]
+            } else {
+                ""
+            }
+            if allows_regex_after(prev_kind, ptxt) {
+                let scan = i + 1u64
+                let in_class = false
+                let closed = false
+                while scan < n {
+                    let c = bytes[scan]
+                    if c == 10u8 { break }
+                    if c == 92u8 && scan + 1u64 < n {
+                        scan += 2u64
+                        continue
+                    }
+                    if c == 91u8 { in_class = true }
+                    else if c == 93u8 { in_class = false }
+                    else if c == 47u8 && !in_class {
+                        scan += 1u64
+                        closed = true
+                        break
+                    }
+                    scan += 1u64
+                }
+                if closed {
+                    while scan < n && is_ident_start(bytes[scan]) {
+                        scan += 1u64
+                    }
+                    i = scan
+                    let tlen = (i - start).to_u32()
+                    out.push(Token { kind: .Regex, start: start.to_u32(), len: tlen, line: tok_line })
+                    prev_kind = .Regex
+                    prev_start = start.to_u32()
+                    prev_len = tlen
+                    continue
+                }
+            }
+        }
+
+        // Numbers (including 0x..., 1.5, .5, 1e-5)
+        if is_digit(b) || (b == 46u8 && i + 1u64 < n && is_digit(bytes[i + 1u64])) {
+            if b == 48u8 && i + 1u64 < n && (bytes[i + 1u64] == 120u8 || bytes[i + 1u64] == 88u8) {
+                i += 2u64
+                while i < n && (is_hex_digit(bytes[i]) || bytes[i] == 95u8) { i += 1u64 }
+            } else {
+                while i < n && (is_digit(bytes[i]) || bytes[i] == 95u8) { i += 1u64 }
+                if i < n && bytes[i] == 46u8 && !(i + 1u64 < n && bytes[i + 1u64] == 46u8) {
+                    i += 1u64
+                    while i < n && (is_digit(bytes[i]) || bytes[i] == 95u8) { i += 1u64 }
+                }
+                if i < n && (bytes[i] == 101u8 || bytes[i] == 69u8) {
+                    i += 1u64
+                    if i < n && (bytes[i] == 43u8 || bytes[i] == 45u8) { i += 1u64 }
+                    while i < n && is_digit(bytes[i]) { i += 1u64 }
+                }
+            }
+            let tlen = (i - start).to_u32()
+            out.push(Token { kind: .Number, start: start.to_u32(), len: tlen, line: tok_line })
+            prev_kind = .Number
+            prev_start = start.to_u32()
+            prev_len = tlen
+            continue
+        }
+
+        // Identifiers & keywords
+        if is_ident_start(b) {
+            i += 1u64
+            while i < n && is_ident_cont(bytes[i]) { i += 1u64 }
+            let tlen = (i - start).to_u32()
+            out.push(Token { kind: .Ident, start: start.to_u32(), len: tlen, line: tok_line })
+            prev_kind = .Ident
+            prev_start = start.to_u32()
+            prev_len = tlen
+            continue
+        }
+
+        // Multi-char & single-char operators/punctuation
+        let c1: u8 = if i + 1u64 < n { bytes[i + 1u64] } else { 0u8 }
+        let c2: u8 = if i + 2u64 < n { bytes[i + 2u64] } else { 0u8 }
+
+        let kind = TokKind.Eof
+        let adv: u64 = 1u64
+
+        if b == 123u8 { kind = .LBrace }
+        else if b == 125u8 { kind = .RBrace }
+        else if b == 40u8 { kind = .LParen }
+        else if b == 41u8 { kind = .RParen }
+        else if b == 91u8 { kind = .LBracket }
+        else if b == 93u8 { kind = .RBracket }
+        else if b == 44u8 { kind = .Comma }
+        else if b == 58u8 { kind = .Colon }
+        else if b == 59u8 { kind = .Semi }
+        else if b == 126u8 { kind = .Tilde }
+        else if b == 94u8 { kind = .BitXor }
+        else if b == 46u8 {
+            if c1 == 46u8 && c2 == 46u8 { kind = .Spread; adv = 3u64 }
+            else { kind = .Dot }
+        } else if b == 63u8 {
+            if c1 == 63u8 { kind = .Nullish; adv = 2u64 }
+            else if c1 == 46u8 && !is_digit(c2) { kind = .OptChain; adv = 2u64 }
+            else { kind = .Question }
+        } else if b == 61u8 {
+            if c1 == 61u8 && c2 == 61u8 { kind = .EqEqEq; adv = 3u64 }
+            else if c1 == 61u8 { kind = .EqEq; adv = 2u64 }
+            else if c1 == 62u8 { kind = .Arrow; adv = 2u64 }
+            else { kind = .Assign }
+        } else if b == 33u8 {
+            if c1 == 61u8 && c2 == 61u8 { kind = .NotEqEq; adv = 3u64 }
+            else if c1 == 61u8 { kind = .NotEq; adv = 2u64 }
+            else { kind = .Bang }
+        } else if b == 60u8 {
+            if c1 == 60u8 { kind = .Shl; adv = 2u64 }
+            else if c1 == 61u8 { kind = .Le; adv = 2u64 }
+            else { kind = .Lt }
+        } else if b == 62u8 {
+            if c1 == 62u8 && c2 == 62u8 { kind = .UShr; adv = 3u64 }
+            else if c1 == 62u8 { kind = .Shr; adv = 2u64 }
+            else if c1 == 61u8 { kind = .Ge; adv = 2u64 }
+            else { kind = .Gt }
+        } else if b == 43u8 {
+            if c1 == 43u8 { kind = .PlusPlus; adv = 2u64 }
+            else if c1 == 61u8 { kind = .PlusAssign; adv = 2u64 }
+            else { kind = .Plus }
+        } else if b == 45u8 {
+            if c1 == 45u8 { kind = .MinusMinus; adv = 2u64 }
+            else if c1 == 61u8 { kind = .MinusAssign; adv = 2u64 }
+            else { kind = .Minus }
+        } else if b == 42u8 {
+            if c1 == 42u8 { kind = .StarStar; adv = 2u64 }
+            else if c1 == 61u8 { kind = .StarAssign; adv = 2u64 }
+            else { kind = .Star }
+        } else if b == 47u8 {
+            if c1 == 61u8 { kind = .SlashAssign; adv = 2u64 }
+            else { kind = .Slash }
+        } else if b == 37u8 {
+            if c1 == 61u8 { kind = .PercentAssign; adv = 2u64 }
+            else { kind = .Percent }
+        } else if b == 38u8 {
+            if c1 == 38u8 { kind = .AndAnd; adv = 2u64 }
+            else if c1 == 61u8 { kind = .BitAndAssign; adv = 2u64 }
+            else { kind = .BitAnd }
+        } else if b == 124u8 {
+            if c1 == 124u8 { kind = .OrOr; adv = 2u64 }
+            else if c1 == 61u8 { kind = .BitOrAssign; adv = 2u64 }
+            else { kind = .BitOr }
+        } else {
+            // Skip unknown byte safely
+            i += 1u64
+            continue
+        }
+
+        i += adv
+        out.push(Token { kind: kind, start: start.to_u32(), len: adv.to_u32(), line: tok_line })
+        prev_kind = kind
+        prev_start = start.to_u32()
+        prev_len = adv.to_u32()
+    }
+
+    out.push(Token { kind: .Eof, start: n.to_u32(), len: 0u32, line: line })
+    out
+}
+
+test "lexer tokenizes QML, pragma comments, regexes, arrow functions, and operators" {
+    let src = "//@ pragma AppId dev.obuntu.ai\nPanelWindow { readonly property bool ok: /^\\d+$/.test(x) && a !== b; onClicked: ev => run(ev) }"
+    let toks = lex(src)
+    assert toks.len() > 20u64
+    assert toks[0u64].kind == .PragmaComment
+    assert token_text(src, toks[1u64]) == "PanelWindow"
+    let found_regex = false
+    let found_arrow = false
+    for t in toks {
+        if t.kind == .Regex { found_regex = true }
+        if t.kind == .Arrow { found_arrow = true }
+    }
+    assert found_regex
+    assert found_arrow
+}

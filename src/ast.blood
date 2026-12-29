@@ -1,0 +1,249 @@
+/// OSmund Shell — Compact Arena-Backed QML & ECMAScript AST
+///
+/// Every AST node lives in flat `Vec` arenas indexed by `u32` IDs — zero pointers,
+/// zero GC, cache-friendly traversal for both QML instantiation and JS evaluation.
+namespace osmund_shell.ast
+
+pub const NO_NODE: u32 = 0xFFFFFFFFu32
+
+@derive(Copy, Eq, Show)
+pub enum BinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Eq
+    StrictEq
+    Ne
+    StrictNe
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+    Nullish
+    BitAnd
+    BitOr
+    BitXor
+    Shl
+    Shr
+    UShr
+    In
+    InstanceOf
+    Assign
+    AddAssign
+    SubAssign
+    MulAssign
+    DivAssign
+    ModAssign
+    BitOrAssign
+    BitAndAssign
+}
+
+@derive(Copy, Eq, Show)
+pub enum UnOp {
+    Neg
+    Pos
+    Not
+    BitNot
+    TypeOf
+    Void
+    Delete
+    PreInc
+    PreDec
+    PostInc
+    PostDec
+    Spread
+}
+
+pub struct PropEntry {
+    pub key: str
+    pub computed_key: u32 // NO_NODE if static key
+    pub val: u32          // ExprId
+}
+
+pub enum Expr {
+    Null
+    Undefined
+    Bool { val: bool }
+    Number { val: f64, is_int: bool, int_val: i64 }
+    Str { val: str }
+    Template { raw: str }
+    Regex { pattern: str, flags: str }
+    Ident { name: str }
+    This
+    Array { items: Vec<u32> }
+    Object { entries: Vec<PropEntry> }
+    Member { obj: u32, prop: str, optional: bool }
+    Index { obj: u32, idx: u32, optional: bool }
+    Call { callee: u32, args: Vec<u32>, is_new: bool }
+    Unary { op: UnOp, arg: u32 }
+    Binary { op: BinOp, left: u32, right: u32 }
+    Ternary { cond: u32, then_e: u32, else_e: u32 }
+    Arrow { params: Vec<str>, body_expr: u32, body_stmts: Vec<u32> }
+    BlockExpr { stmts: Vec<u32> }
+    Seq { items: Vec<u32> }
+}
+
+pub struct VarBinding {
+    pub name: str
+    pub init: u32 // ExprId or NO_NODE
+}
+
+pub struct SwitchCase {
+    pub test_expr: u32 // NO_NODE for default
+    pub stmts: Vec<u32>
+}
+
+pub enum Stmt {
+    Empty
+    Expr { expr: u32 }
+    Block { stmts: Vec<u32> }
+    VarDecl { is_const: bool, decls: Vec<VarBinding> }
+    If { cond: u32, then_s: u32, else_s: u32 }
+    While { cond: u32, body: u32 }
+    DoWhile { body: u32, cond: u32 }
+    For { init_stmt: u32, cond: u32, step: u32, body: u32 }
+    ForOf { var_name: str, is_in: bool, iter: u32, body: u32 }
+    Switch { disc: u32, cases: Vec<SwitchCase> }
+    Try { body: u32, catch_var: str, catch_body: u32, finally_body: u32 }
+    Return { expr: u32 }
+    Throw { expr: u32 }
+    Break
+    Continue
+    FuncStmt { name: str, params: Vec<str>, body: u32 }
+}
+
+pub struct ImportDecl {
+    pub module_path: str
+    pub is_js: bool
+    pub version: str
+    pub alias: str
+}
+
+pub struct PragmaDecl {
+    pub name: str
+    pub value: str
+}
+
+pub struct PropDecl {
+    pub name: str
+    pub type_name: str
+    pub is_readonly: bool
+    pub is_required: bool
+    pub is_default: bool
+    pub is_alias: bool
+    pub init_expr: u32      // ExprId or NO_NODE
+    pub init_obj: u32       // ObjId or NO_NODE
+    pub init_objs: Vec<u32> // list of ObjIds if property: [ Obj {}, ... ]
+}
+
+pub struct PropBinding {
+    pub name: str           // e.g. "width", "anchors.fill", "WlrLayershell.layer", "onClicked"
+    pub is_handler: bool
+    pub expr: u32           // ExprId or NO_NODE
+    pub stmt: u32           // StmtId or NO_NODE (for statement-block handlers)
+    pub obj: u32            // ObjId or NO_NODE (e.g. `mask: Region { ... }`, `delegate: Item { ... }`)
+    pub objs: Vec<u32>      // list of ObjIds
+}
+
+pub struct SignalDecl {
+    pub name: str
+    pub params: Vec<str>
+}
+
+pub struct FuncDecl {
+    pub name: str
+    pub params: Vec<str>
+    pub body: u32 // StmtId (Block)
+}
+
+pub struct InlineCompDecl {
+    pub name: str
+    pub root_obj: u32 // ObjId
+}
+
+pub struct EnumItem {
+    pub name: str
+    pub val: i64
+}
+
+pub struct EnumDecl {
+    pub name: str
+    pub items: Vec<EnumItem>
+}
+
+pub struct QmlObject {
+    pub type_name: str
+    pub id_name: str
+    pub props: Vec<PropDecl>
+    pub bindings: Vec<PropBinding>
+    pub signals: Vec<SignalDecl>
+    pub funcs: Vec<FuncDecl>
+    pub inline_comps: Vec<InlineCompDecl>
+    pub enums: Vec<EnumDecl>
+    pub children: Vec<u32> // ObjId list
+}
+
+pub struct AstArena {
+    pub exprs: Vec<Expr>
+    pub stmts: Vec<Stmt>
+    pub objects: Vec<QmlObject>
+}
+
+pub fn AstArena.new() -> AstArena {
+    AstArena {
+        exprs: Vec.with_capacity(256u64)
+        stmts: Vec.with_capacity(128u64)
+        objects: Vec.with_capacity(64u64)
+    }
+}
+
+pub fn AstArena.add_expr(mut a: AstArena, move e: Expr) -> u32 {
+    let id = a.exprs.len().to_u32()
+    a.exprs.push(move e)
+    id
+}
+
+pub fn AstArena.add_stmt(mut a: AstArena, move s: Stmt) -> u32 {
+    let id = a.stmts.len().to_u32()
+    a.stmts.push(move s)
+    id
+}
+
+pub fn AstArena.add_obj(mut a: AstArena, move o: QmlObject) -> u32 {
+    let id = a.objects.len().to_u32()
+    a.objects.push(move o)
+    id
+}
+
+pub struct QmlDocument {
+    pub path: str
+    pub is_singleton: bool
+    pub is_js_library: bool
+    pub app_id: str
+    pub pragmas: Vec<PragmaDecl>
+    pub imports: Vec<ImportDecl>
+    pub root_obj: u32
+    pub js_stmts: Vec<u32>
+    pub arena: AstArena
+    pub parse_errors: Vec<str>
+}
+
+pub fn QmlDocument.empty(path: str) -> QmlDocument {
+    QmlDocument {
+        path: path.clone()
+        is_singleton: false
+        is_js_library: false
+        app_id: ""
+        pragmas: Vec.new()
+        imports: Vec.new()
+        root_obj: NO_NODE
+        js_stmts: Vec.new()
+        arena: AstArena.new()
+        parse_errors: Vec.new()
+    }
+}

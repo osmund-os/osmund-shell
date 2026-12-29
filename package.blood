@@ -1,0 +1,18 @@
+Package {
+    name: "osmund_shell"
+    version: "0.1.0"
+    entry: "osmund_shell.main"
+    ffi: Ffi {
+        symbols: ["oss_*"]
+        linux: Link {
+            c_sources: [
+                "csrc/wl_client_bridge.c",
+                "csrc/gen/xdg-shell-protocol.c",
+                "csrc/gen/wlr-layer-shell-unstable-v1-protocol.c",
+            ]
+            include_dirs: ["csrc", "csrc/gen"]
+            c_flags: ["-O3", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["wayland-client", "xkbcommon", "m"]
+        }
+    }
+}

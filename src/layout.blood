@@ -71,6 +71,10 @@ priv struct WalkEntry {
 pub struct LayoutEngine {
     pub paint_list: Vec<u32>
     priv stack: Vec<WalkEntry>
+    pub safe_top: i32
+    pub safe_right: i32
+    pub safe_bottom: i32
+    pub safe_left: i32
     pub runs: u64
     pub total_ns: u64
     pub max_ns: u64
@@ -80,10 +84,21 @@ pub fn LayoutEngine.new() -> LayoutEngine {
     LayoutEngine {
         paint_list: Vec.with_capacity(512u64)
         stack: Vec.with_capacity(512u64)
+        safe_top: 0i32
+        safe_right: 0i32
+        safe_bottom: 0i32
+        safe_left: 0i32
         runs: 0u64
         total_ns: 0u64
         max_ns: 0u64
     }
+}
+
+pub fn LayoutEngine.set_safe_area(mut le: LayoutEngine, top: i32, right: i32, bottom: i32, left: i32) {
+    le.safe_top = std.num.max(top, 0i32)
+    le.safe_right = std.num.max(right, 0i32)
+    le.safe_bottom = std.num.max(bottom, 0i32)
+    le.safe_left = std.num.max(left, 0i32)
 }
 
 @inline
@@ -149,17 +164,22 @@ pub fn LayoutEngine.compute(
         return
     }
 
+    let sv_x = std.num.clamp(le.safe_left, 0i32, std.num.max(vp_w - 1i32, 0i32))
+    let sv_y = std.num.clamp(le.safe_top, 0i32, std.num.max(vp_h - 1i32, 0i32))
+    let sv_w = std.num.max(vp_w - sv_x - std.num.max(le.safe_right, 0i32), 1i32)
+    let sv_h = std.num.max(vp_h - sv_y - std.num.max(le.safe_bottom, 0i32), 1i32)
+
     le.stack.push(WalkEntry {
         node_id: root_id
-        parent_x: 0i32
-        parent_y: 0i32
-        parent_w: vp_w
-        parent_h: vp_h
+        parent_x: sv_x
+        parent_y: sv_y
+        parent_w: sv_w
+        parent_h: sv_h
         parent_vis: true
         assigned_pos: false
         parent_opacity: 1.0
         has_clip: false
-        clip_x: 0i32, clip_y: 0i32, clip_w: vp_w, clip_h: vp_h
+        clip_x: sv_x, clip_y: sv_y, clip_w: sv_w, clip_h: sv_h
     })
 
     while le.stack.len() > 0u64 {
@@ -215,40 +235,42 @@ pub fn LayoutEngine.compute(
                 let has_t = (anc & osmund_shell.reactive.ANC_TOP) != 0u32
                 let has_b = (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32
                 if has_l && has_r {
-                    x = m_l
-                    w = std.num.max(vp_w - m_l - m_r, 1i32)
+                    x = sv_x + m_l
+                    w = std.num.max(sv_w - m_l - m_r, 1i32)
                 } else if has_r {
                     if w <= 0i32 { w = 340i32 }
-                    x = vp_w - w - m_r
+                    x = sv_x + sv_w - w - m_r
                 } else if has_l {
                     if w <= 0i32 { w = 340i32 }
-                    x = m_l
+                    x = sv_x + m_l
                 } else {
-                    if w <= 0i32 { w = vp_w }
-                    x = (vp_w - w) / 2i32
+                    if w <= 0i32 { w = sv_w }
+                    x = sv_x + (sv_w - w) / 2i32
                 }
                 if has_t && has_b {
-                    y = m_t
-                    h = std.num.max(vp_h - m_t - m_b, 1i32)
+                    y = sv_y + m_t
+                    h = std.num.max(sv_h - m_t - m_b, 1i32)
                 } else if has_b {
                     if h <= 0i32 { h = 48i32 }
-                    y = vp_h - h - m_b
+                    y = sv_y + sv_h - h - m_b
                 } else if has_t {
                     if h <= 0i32 { h = 24i32 }
-                    y = m_t
+                    y = sv_y + m_t
                 } else {
-                    if h <= 0i32 { h = vp_h }
-                    y = (vp_h - h) / 2i32
+                    if h <= 0i32 { h = sv_h }
+                    y = sv_y + (sv_h - h) / 2i32
                 }
             } else if kind == .FloatingWindow || kind == .PopupWindow {
                 if w <= 0i32 { w = if kind == .FloatingWindow { 760i32 } else { 260i32 } }
                 if h <= 0i32 { h = if kind == .FloatingWindow { 520i32 } else { 140i32 } }
+                if w > sv_w { w = sv_w }
+                if h > sv_h { h = sv_h }
                 if kind == .PopupWindow && (nodes[ni].x != 0.0 || nodes[ni].y != 0.0) {
-                    x = std.num.clamp(nodes[ni].x.to_i32(), 0i32, std.num.max(vp_w - w, 0i32))
-                    y = std.num.clamp(nodes[ni].y.to_i32(), 0i32, std.num.max(vp_h - h, 0i32))
+                    x = std.num.clamp(nodes[ni].x.to_i32(), sv_x, sv_x + std.num.max(sv_w - w, 0i32))
+                    y = std.num.clamp(nodes[ni].y.to_i32(), sv_y, sv_y + std.num.max(sv_h - h, 0i32))
                 } else {
-                    x = std.num.max((vp_w - w) / 2i32, 0i32)
-                    y = std.num.max((vp_h - h) / 2i32, 0i32)
+                    x = sv_x + std.num.max((sv_w - w) / 2i32, 0i32)
+                    y = sv_y + std.num.max((sv_h - h) / 2i32, 0i32)
                 }
             } else if (anc & osmund_shell.reactive.ANC_FILL) != 0u32 {
                 x = entry.parent_x + m_l

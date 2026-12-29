@@ -75,6 +75,18 @@ pub fn ValueHeap.obj_has(h: ValueHeap, obj_id: u32, key: str) -> bool {
     false
 }
 
+pub fn ValueHeap.obj_keys(h: ValueHeap, obj_id: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i = obj_id.to_u64()
+    if i < h.objects.len() {
+        let ks = h.objects[i].keys_view()
+        for k in 0..ks.len() {
+            out.push(ks[k].clone())
+        }
+    }
+    out
+}
+
 pub fn ValueHeap.arr_len(h: ValueHeap, arr_id: u32) -> u64 {
     let i = arr_id.to_u64()
     if i < h.arrays.len() { h.arrays[i].len() } else { 0u64 }

@@ -404,9 +404,226 @@ priv fn key_name_to_keysym(name: str) -> (u32, u32) {
     (0u32, 0u32)
 }
 
-/// Executes a zero-vision semantic UI IPC verb (`AI_TREE`, `AI_FIND`, `AI_CLICK`, `AI_HOVER`,
-/// `AI_TYPE`, `AI_KEY`, `AI_SCROLL`, `AI_FOCUS`, `AI_SET_PROP`, `AI_SET_LAYOUT`, `AI_STOP`).
+/// Runs deterministic, zero-vision shell + system self-diagnostics (ONLY when explicitly invoked!).
+/// Reports whether an AI model is available/loaded so automated diagnostics run only when backed by a model.
+pub fn build_ai_diagnostics_json(
+    mut rt: osmund_shell.runtime.ShellRuntime,
+    loaded_model: str,
+    sys_status: str,
+) -> str {
+    if rt.eng.layout_dirty {
+        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        rt.eng.layout_dirty = false
+    }
+    let model_avail = !loaded_model.is_empty()
+    let rss = std.perf.rss_bytes() ?? 0u64
+    let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
+
+    let offscreen_wins: u32 = 0u32
+    let zero_size_btns: u32 = 0u32
+    let unlabeled_btns: u32 = 0u32
+    let stuck_grabs: u32 = 0u32
+    let act_sym = rt.eng.intern.lookup("active")
+    let n_total = rt.eng.nodes.len()
+    for i in 0..n_total {
+        if !rt.eng.nodes[i].alive { continue }
+        let nid = rt.eng.nodes[i].id
+        let k = rt.eng.nodes[i].kind
+        if k == .HyprlandFocusGrab && act_sym != 0u32 {
+            if osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, act_sym)) { stuck_grabs += 1u32 }
+        }
+        if !rt.eng.nodes[i].computed_visible { continue }
+        if k == .PanelWindow || k == .PopupWindow || k == .FloatingWindow {
+            let x = rt.eng.nodes[i].abs_x
+            let y = rt.eng.nodes[i].abs_y
+            if x + rt.eng.nodes[i].comp_w <= 0i32 || y + rt.eng.nodes[i].comp_h <= 0i32
+                || x >= rt.vp_width || y >= rt.vp_height {
+                offscreen_wins += 1u32
+            }
+        }
+        if k == .MouseArea && !node_is_ignored(mut rt.eng, nid) {
+            if rt.eng.nodes[i].comp_w <= 0i32 || rt.eng.nodes[i].comp_h <= 0i32 {
+                zero_size_btns += 1u32
+            }
+            if node_semantic_name(mut rt.eng, nid).is_empty() {
+                unlabeled_btns += 1u32
+            }
+        }
+    }
+
+    let status_s = if !model_avail { "no_model_loaded" }
+        else if offscreen_wins > 0u32 || zero_size_btns > 0u32 || stuck_grabs > 0u32 { "degraded" }
+        else { "healthy" }
+
+    let b = std.bytes.Bytes.with_capacity(1024u64)
+    b.push_str("{\"schema_version\":\"1.0.0\",\"vision_tokens\":0,\"ai_mcp_enabled\":${rt.ai_mcp_enabled},\"model_available\":$model_avail,\"model\":\"${json_esc(loaded_model)}\",\"status\":\"$status_s\",\"system_status\":\"${json_esc(sys_status)}\",\"shell_health\":{\"surfaces\":${rt.surfaces.len()},\"nodes\":${rt.eng.nodes.len()},\"bindings\":${rt.eng.bindings.len()},\"ipc_targets\":${rt.eng.ipc_targets.len()},\"layout_id\":\"${json_esc(rt.eng.shell_layout.preset)}\",\"rss_bytes\":$rss,\"peak_rss_bytes\":$peak_rss,\"hot_reloads\":${rt.hot_reload_count}},\"anomalies\":{\"offscreen_windows\":$offscreen_wins,\"zero_size_hitboxes\":$zero_size_btns,\"unlabeled_buttons\":$unlabeled_btns,\"active_focus_grabs\":$stuck_grabs}}")
+    b.to_str() ?? "{}"
+}
+
+/// On-demand live diagnostic probe (0 background polling; reads monitor/diagnostics JSON only when called!).
+pub fn run_ai_diagnostics_live(
+    mut rt: osmund_shell.runtime.ShellRuntime,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let model = if !rt.ai_model_name.is_empty() {
+        rt.ai_model_name.clone()
+    } else {
+        std.sys.Env.var("OSMUND_AI_MODEL") ?? ""
+    }
+    let sys_status = "unknown"
+
+    // Probe /run/osmund/monitor.json (with /run/obuntu/monitor.json fallback) on demand
+    let mon_path = if std.sys.Fs.exists("/run/osmund/monitor.json") ?? false {
+        "/run/osmund/monitor.json"
+    } else if std.sys.Fs.exists("/run/obuntu/monitor.json") ?? false {
+        "/run/obuntu/monitor.json"
+    } else { "" }
+    if !mon_path.is_empty() {
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(mon_path)
+        if txt_opt is .Some(txt) {
+            let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
+            if v is .Object { id } {
+                let st = osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "status"))
+                if !st.is_empty() && st != "undefined" { sys_status = st }
+                if model.is_empty() && rt.eng.heap.obj_has(id, "ai") {
+                    if rt.eng.heap.obj_get(id, "ai") is .Object { id: ai_id } {
+                        if rt.eng.heap.obj_has(ai_id, "loaded_models") {
+                            if rt.eng.heap.obj_get(ai_id, "loaded_models") is .Array { id: m_aid } {
+                                if rt.eng.heap.arr_len(m_aid) > 0u64 {
+                                    let m0 = osmund_shell.value.to_string(rt.eng.heap.arr_get(m_aid, 0u64))
+                                    if !m0.is_empty() && m0 != "undefined" { model = m0 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    build_ai_diagnostics_json(mut rt, model, sys_status)
+}
+
+/// Formats the current per-monitor safe area (`EdgeInsets { top, bottom, left, right }`) as JSON.
+pub fn build_safe_area_json(rt: osmund_shell.runtime.ShellRuntime, monitor: str) -> str {
+    let mon = if monitor.is_empty() { rt.active_monitor_name() } else { monitor }
+    let sa = if rt.safe_areas.get_view(mon) is .Some(v) {
+        osmund_shell.runtime.SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left }
+    } else {
+        rt.active_safe_area()
+    }
+    let usable_w = std.num.max(rt.vp_width - sa.left - sa.right, 1i32)
+    let usable_h = std.num.max(rt.vp_height - sa.top - sa.bottom, 1i32)
+    let active = sa.top > 0i32 || sa.right > 0i32 || sa.bottom > 0i32 || sa.left > 0i32
+    "{\"ok\":true,\"monitor\":\"${json_esc(mon)}\",\"active\":$active,\"safe_area\":{\"top\":${sa.top},\"bottom\":${sa.bottom},\"left\":${sa.left},\"right\":${sa.right}},\"viewport\":{\"w\":${rt.vp_width},\"h\":${rt.vp_height}},\"usable\":{\"x\":${sa.left},\"y\":${sa.top},\"w\":$usable_w,\"h\":$usable_h}}"
+}
+
+/// Handles `AI_SAFE_AREA` IPC with optional live persistence to `~/.config/osmund/display-safe-areas.json`.
+pub fn run_safe_area_live(
+    mut rt: osmund_shell.runtime.ShellRuntime,
+    line: str,
+) -> str needs { std.sys.Fs, std.sys.Env } {
+    let parts = line.trim().split("\t")
+    let resp = handle_ai_ipc_command(mut rt, "AI_SAFE_AREA", parts) ?? "{\"ok\":false}"
+    // Persist when mutating (parts >= 3: set or reset) and accepted
+    if parts.len() >= 3u64 && resp.contains("\"ok\":true") {
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+        let cfg_dir = std.path.join(xdg, "osmund")
+        let cfg_path = std.path.join(cfg_dir, "display-safe-areas.json")
+        let b = std.bytes.Bytes.with_capacity(512u64)
+        b.push_str("{\"schema_version\":\"1.0.0\",\"displays\":{")
+        let first = true
+        let mkeys = rt.safe_areas.keys_view()
+        for mi in 0..mkeys.len() {
+            let mk = mkeys[mi].clone()
+            if rt.safe_areas.get_view(mk) is .Some(ins) {
+                if !first { b.push_str(",") }
+                first = false
+                b.push_str("\"${json_esc(mk)}\":{\"top\":${ins.top},\"bottom\":${ins.bottom},\"left\":${ins.left},\"right\":${ins.right}}")
+            }
+        }
+        b.push_str("}}\n")
+        try {
+            if !(std.sys.Fs.exists(cfg_dir) ?? false) {
+                std.sys.Fs.make_dir_all(cfg_dir)?
+            }
+            std.sys.write_text(cfg_path, b.to_str() ?? "{}")?
+        } catch { _ => {} }
+    }
+    resp
+}
+
+/// Executes a zero-vision semantic UI IPC verb (`AI_STATUS`, `AI_ENABLE`, `AI_DISABLE`, `AI_DIAGNOSE`,
+/// `AI_TREE`, `AI_FIND`, `AI_CLICK`, `AI_HOVER`, `AI_TYPE`, `AI_KEY`, `AI_SCROLL`, `AI_FOCUS`,
+/// `AI_SET_PROP`, `AI_SET_LAYOUT`, `AI_STOP`).
+/// Strictly opt-in: when `rt.ai_mcp_enabled == false`, all observation/control verbs return immediately
+/// with zero scene-tree traversal and zero side effects!
 pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str, parts: [str]) -> Option<str> {
+    if op == "AI_STATUS" {
+        return Option.Some("{\"schema_version\":\"1.0.0\",\"enabled\":${rt.ai_mcp_enabled}}")
+    }
+    if op == "AI_ENABLE" {
+        rt.ai_mcp_enabled = true
+        return Option.Some("{\"ok\":true,\"enabled\":true}")
+    }
+    if op == "AI_DISABLE" {
+        rt.ai_mcp_enabled = false
+        rt.eng.dispatch_pointer_leave()
+        rt.eng.pressed_mouse_area = osmund_shell.reactive.INVALID_NODE
+        return Option.Some("{\"ok\":true,\"enabled\":false}")
+    }
+    if op == "AI_DIAGNOSE" {
+        let model = if parts.len() >= 2u64 && !parts[1u64].is_empty() { parts[1u64].clone() } else { rt.ai_model_name.clone() }
+        return Option.Some(build_ai_diagnostics_json(mut rt, model, "local"))
+    }
+    if op == "AI_SAFE_AREA" {
+        // Read: `AI_SAFE_AREA` or `AI_SAFE_AREA\t<monitor>`
+        // Reset: `AI_SAFE_AREA\t<monitor>\treset`
+        // Set: `AI_SAFE_AREA\t<monitor>\t<top>\t<right>\t<bottom>\t<left>`
+        let mon = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+        if parts.len() <= 2u64 {
+            return Option.Some(build_safe_area_json(rt, mon))
+        }
+        if !rt.ai_mcp_enabled {
+            return Option.Some("{\"ok\":false,\"enabled\":false,\"error\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-ai-mcp, OSMUND_AI_MCP=1, or osmund-shell ai enable\"}")
+        }
+        if parts[2u64] == "reset" {
+            rt.apply_safe_area(mon.clone(), 0i32, 0i32, 0i32, 0i32)
+            rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+            rt.eng.layout_dirty = false
+            return Option.Some(build_safe_area_json(rt, mon))
+        }
+        let top = (std.num.parse_i64(parts[2u64]) ?? 0i64).to_i32()
+        let right = if parts.len() >= 4u64 { (std.num.parse_i64(parts[3u64]) ?? 0i64).to_i32() } else { 0i32 }
+        let bottom = if parts.len() >= 5u64 { (std.num.parse_i64(parts[4u64]) ?? 0i64).to_i32() } else { 0i32 }
+        let left = if parts.len() >= 6u64 { (std.num.parse_i64(parts[5u64]) ?? 0i64).to_i32() } else { 0i32 }
+        rt.apply_safe_area(mon.clone(), top, right, bottom, left)
+        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        rt.eng.layout_dirty = false
+        return Option.Some(build_safe_area_json(rt, mon))
+    }
+    if op == "AI_STOP" {
+        // Immediate human-override stop: disables AI MCP, releases hover/press, clears active HyprlandFocusGrab
+        rt.ai_mcp_enabled = false
+        rt.eng.dispatch_pointer_leave()
+        rt.eng.pressed_mouse_area = osmund_shell.reactive.INVALID_NODE
+        let act_sym = rt.eng.intern.intern("active")
+        for gi in 0..rt.eng.nodes.len() {
+            if rt.eng.nodes[gi].kind == .HyprlandFocusGrab {
+                let gnid = rt.eng.nodes[gi].id
+                if osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(gnid, act_sym)) {
+                    rt.eng.set_prop_by_sym(gnid, act_sym, .Bool { v: false })
+                    let empty_g: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                    rt.eng.invoke_handler(gnid, "onCleared", empty_g)
+                }
+            }
+        }
+        rt.eng.flush_bindings()
+        return Option.Some("{\"ok\":true,\"action\":\"stop\",\"stopped\":true,\"enabled\":false}")
+    }
+    // Zero-cost gate: when AI MCP is turned off, reject immediately with 0 tree work / 0 side effects!
+    if !rt.ai_mcp_enabled {
+        return Option.Some("{\"ok\":false,\"enabled\":false,\"error\":\"ai_mcp_disabled\",\"hint\":\"Enable via --enable-ai-mcp, OSMUND_AI_MCP=1, or osmund-shell ai enable\"}")
+    }
     if op == "AI_TREE" {
         let inc_hidden = parts.len() >= 2u64 && (parts[1u64] == "1" || parts[1u64] == "true")
         return Option.Some(build_semantic_tree_json(mut rt, inc_hidden))
@@ -559,24 +776,6 @@ pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str,
         let active_p = rt.eng.shell_layout.preset.clone()
         return Option.Some("{\"ok\":true,\"action\":\"set_layout\",\"layout_id\":\"${json_esc(active_p)}\"}")
     }
-    if op == "AI_STOP" {
-        // Immediate human-override stop: release pointer hover/press and clear active HyprlandFocusGrab
-        rt.eng.dispatch_pointer_leave()
-        rt.eng.pressed_mouse_area = osmund_shell.reactive.INVALID_NODE
-        let act_sym = rt.eng.intern.intern("active")
-        for gi in 0..rt.eng.nodes.len() {
-            if rt.eng.nodes[gi].kind == .HyprlandFocusGrab {
-                let gnid = rt.eng.nodes[gi].id
-                if osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(gnid, act_sym)) {
-                    rt.eng.set_prop_by_sym(gnid, act_sym, .Bool { v: false })
-                    let empty_g: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                    rt.eng.invoke_handler(gnid, "onCleared", empty_g)
-                }
-            }
-        }
-        rt.eng.flush_bindings()
-        return Option.Some("{\"ok\":true,\"action\":\"stop\",\"stopped\":true}")
-    }
     Option.None
 }
 
@@ -600,7 +799,8 @@ pub fn mcp_tools_list_json() -> str {
     b.push_str("{\"name\":\"ui_set_prop\",\"description\":\"Set a live QML property on a semantic UI node.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},\"property\":{\"type\":\"string\"},\"value\":{\"type\":\"string\"}},\"required\":[\"id\",\"property\",\"value\"]}},")
     b.push_str("{\"name\":\"ui_ipc_call\",\"description\":\"Invoke any registered Quickshell IpcHandler target and method.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"payload\":{\"type\":\"string\"}},\"required\":[\"target\",\"method\"]}},")
     b.push_str("{\"name\":\"ui_set_layout\",\"description\":\"Hot-switch the declarative OSmund desktop layout preset (osmund, windows-11, omarchy, ubuntu, macos) with zero restarts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"layout_id\":{\"type\":\"string\",\"enum\":[\"osmund\",\"windows-11\",\"omarchy\",\"ubuntu\",\"macos\"]}},\"required\":[\"layout_id\"]}},")
-    b.push_str("{\"name\":\"ui_stop\",\"description\":\"Immediately halt active AI interaction, clear hover/press state, and release focus grabs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+    b.push_str("{\"name\":\"ui_stop\",\"description\":\"Immediately halt active AI interaction, clear hover/press state, and release focus grabs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    b.push_str("{\"name\":\"display_safe_area\",\"description\":\"Read or update per-monitor Display Safe Area dead-zone EdgeInsets {top, bottom, left, right} so PanelWindow, TopBar, Dock, and overlays shift cleanly out of cracked/dead LCD strips.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"monitor\":{\"type\":\"string\"},\"top\":{\"type\":\"integer\"},\"bottom\":{\"type\":\"integer\"},\"left\":{\"type\":\"integer\"},\"right\":{\"type\":\"integer\"},\"reset\":{\"type\":\"boolean\"}}}}")
     b.push_str("]}")
     b.to_str() ?? "{\"tools\":[]}"
 }
@@ -699,6 +899,28 @@ priv fn mcp_tool_to_ipc_req(heap: osmund_shell.value.ValueHeap, tname: str, args
     }
     if tname == "ui_stop" {
         return "AI_STOP"
+    }
+    if tname == "ui_diagnose" {
+        return "AI_DIAGNOSE"
+    }
+    if tname == "display_safe_area" {
+        let mon = arg_str(heap, args_oid, "monitor")
+        if args_oid != osmund_shell.value.INVALID_REF && heap.obj_has(args_oid, "reset")
+            && osmund_shell.value.to_bool(heap.obj_get(args_oid, "reset")) {
+            return "AI_SAFE_AREA\t$mon\treset"
+        }
+        let has_set = args_oid != osmund_shell.value.INVALID_REF && (
+            heap.obj_has(args_oid, "top") || heap.obj_has(args_oid, "right")
+            || heap.obj_has(args_oid, "bottom") || heap.obj_has(args_oid, "left")
+        )
+        if !has_set {
+            return if mon.is_empty() { "AI_SAFE_AREA" } else { "AI_SAFE_AREA\t$mon" }
+        }
+        let t = if heap.obj_has(args_oid, "top") { "${osmund_shell.value.to_i64(heap.obj_get(args_oid, "top"))}" } else { "0" }
+        let r = if heap.obj_has(args_oid, "right") { "${osmund_shell.value.to_i64(heap.obj_get(args_oid, "right"))}" } else { "0" }
+        let b = if heap.obj_has(args_oid, "bottom") { "${osmund_shell.value.to_i64(heap.obj_get(args_oid, "bottom"))}" } else { "0" }
+        let l = if heap.obj_has(args_oid, "left") { "${osmund_shell.value.to_i64(heap.obj_get(args_oid, "left"))}" } else { "0" }
+        return "AI_SAFE_AREA\t$mon\t$t\t$r\t$b\t$l"
     }
     if tname == "ui_ipc_call" || tname == "shell_ipc_call" {
         let b = std.bytes.Bytes.with_capacity(128u64)
@@ -857,6 +1079,24 @@ test "zero-vision osmund-ui MCP server matches core/mcp-spec/osmund-mcp-contract
     rt.layout.compute(mut rt.eng.nodes, rid, 1920i32, 1080i32)
     rt.eng.layout_dirty = false
 
+    // 0. Opt-in zero-cost gate: disabled by default until explicitly enabled!
+    assert rt.ai_mcp_enabled == false
+    let r_off = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_click\",\"arguments\":{\"id\":\"Terminal\"}}}") ?? ""
+    assert r_off.contains("ai_mcp_disabled")
+    assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "launched")) == false
+
+    // On-demand diagnostics: cleanly reports `no_model_loaded` when no AI model is present,
+    // and switches to `healthy`/`degraded` once a model is available!
+    let r_diag_none = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":90,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_diagnose\",\"arguments\":{}}}") ?? ""
+    assert r_diag_none.contains("no_model_loaded") && r_diag_none.contains("\\\"model_available\\\":false")
+    rt.ai_model_name = "osmund-s1-7b-q4"
+    let r_diag_ok = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":91,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_diagnose\",\"arguments\":{}}}") ?? ""
+    assert r_diag_ok.contains("\\\"model_available\\\":true") && r_diag_ok.contains("osmund-s1-7b-q4")
+
+    // Explicitly enable AI MCP controls
+    assert rt.handle_ipc_line("AI_ENABLE").contains("\"enabled\":true")
+    assert rt.ai_mcp_enabled == true
+
     // 1. Protocol negotiation (2025-06-18) + canonical serverInfo ("osmund-ui") + all 13 `ui_*` tools
     let r_init = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}") ?? ""
     assert r_init.contains("\"protocolVersion\":\"2025-06-18\"") && r_init.contains("\"name\":\"osmund-ui\"")
@@ -893,6 +1133,22 @@ test "zero-vision osmund-ui MCP server matches core/mcp-spec/osmund-mcp-contract
     assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "closed")) == true
     let r_lay = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_set_layout\",\"arguments\":{\"layout_id\":\"windows-11\"}}}") ?? ""
     assert r_lay.contains("windows-11")
+
+    // 6. `display_safe_area`: shifts PanelWindow cleanly out of broken LCD top/left/right dead zones!
+    let r_sa = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"display_safe_area\",\"arguments\":{\"monitor\":\"HEADLESS-1\",\"top\":48,\"left\":64,\"right\":100,\"bottom\":20}}}") ?? ""
+    assert r_sa.contains("\\\"active\\\":true") && r_sa.contains("\\\"top\\\":48") && r_sa.contains("\\\"w\\\":1756")
+    assert rt.layout.safe_top == 48i32 && rt.layout.safe_left == 64i32
+    // Verify launcher.window shifted to x=64, y=48 (out of cracked top/left dead strip!)
+    let lw_nid = resolve_ai_target(mut rt, "launcher.window", false)
+    assert lw_nid != osmund_shell.reactive.INVALID_NODE
+    assert rt.eng.nodes[lw_nid.to_u64()].abs_x == 64i32 && rt.eng.nodes[lw_nid.to_u64()].abs_y == 48i32
+    // Reset safe area returns cleanly to (0, 0)
+    let r_sa_rst = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"display_safe_area\",\"arguments\":{\"monitor\":\"HEADLESS-1\",\"reset\":true}}}") ?? ""
+    assert r_sa_rst.contains("\\\"active\\\":false")
+    assert rt.eng.nodes[lw_nid.to_u64()].abs_x == 0i32 && rt.eng.nodes[lw_nid.to_u64()].abs_y == 0i32
+
     let r_stop = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"ui_stop\",\"arguments\":{}}}") ?? ""
     assert r_stop.contains("\\\"stopped\\\":true")
+    // ui_stop immediately disables AI MCP controls again!
+    assert rt.ai_mcp_enabled == false
 }

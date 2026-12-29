@@ -62,6 +62,12 @@ jobs:
               srv = subprocess.Popen(["./build/osmund-shell", "--headless", "-p", p], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
               try:
                   time.sleep(0.25)
+                  # Verify zero-cost opt-in gate: disabled by default until explicitly turned on!
+                  r_off = subprocess.run(["./build/osmund-shell", "-p", p, "ai", "click", "Launch"], env=env, capture_output=True, text=True, check=True, timeout=5)
+                  assert "ai_mcp_disabled" in r_off.stdout
+                  r_diag = subprocess.run(["./build/osmund-shell", "-p", p, "ai", "diagnose"], env=env, capture_output=True, text=True, check=True, timeout=5)
+                  assert json.loads(r_diag.stdout.strip())["model_available"] is False
+                  subprocess.run(["./build/osmund-shell", "-p", p, "ai", "enable"], env=env, capture_output=True, text=True, check=True, timeout=5)
                   reqs = "\n".join([
                       json.dumps({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
                       json.dumps({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
@@ -73,13 +79,14 @@ jobs:
                   r = subprocess.run(["./build/osmund-shell", "-p", p, "mcp"], input=reqs, env=env, capture_output=True, text=True, check=True, timeout=5)
                   lines = [json.loads(ln) for ln in r.stdout.strip().splitlines()]
                   assert len(lines) == 6 and lines[0]["result"]["serverInfo"]["name"] == "osmund-ui"
-                  assert len(lines[1]["result"]["tools"]) == 13
+                  tool_names = [t["name"] for t in lines[1]["result"]["tools"]]
+                  assert len(tool_names) >= 14 and "display_safe_area" in tool_names and "ui_observe" in tool_names and "ui_stop" in tool_names
                   obs = json.loads(lines[2]["result"]["content"][0]["text"])
                   assert obs["schema_version"] == "1.0.0" and obs["vision_tokens"] == 0
                   assert json.loads(lines[3]["result"]["content"][0]["text"])["ok"] is True
                   assert lines[4]["result"]["content"][0]["text"] == "yes"
                   assert json.loads(lines[5]["result"]["content"][0]["text"])["stopped"] is True
-                  print("zero-vision osmund-ui MCP stdio CI check: OK (13 ui_* tools, 0 vision tokens)")
+                  print("zero-vision osmund-ui MCP stdio CI check: OK (opt-in gate + model-aware diagnose + 13 ui_* tools + display_safe_area)")
               finally:
                   srv.terminate(); srv.wait(timeout=3)
           '

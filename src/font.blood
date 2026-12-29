@@ -58,6 +58,7 @@ pub struct FontEngine {
     priv default_sans: str
     priv default_mono: str
     priv default_symbols: str
+    priv symbols_probed: bool
     priv scratch_alpha: Vec<u8>
     priv scratch_png: Vec<u32>
     pub initialized: bool
@@ -71,6 +72,7 @@ pub fn FontEngine.new() -> FontEngine {
         default_sans: ""
         default_mono: ""
         default_symbols: ""
+        symbols_probed: false
         scratch_alpha: Vec.filled(16384u64, 0u8)
         scratch_png: Vec.new()
         initialized: false
@@ -140,17 +142,11 @@ pub fn FontEngine.resolve_font(mut fe: FontEngine, family: str, bold: bool, ital
 pub fn FontEngine.ensure_defaults(mut fe: FontEngine) needs { GfxBridge } {
     if fe.initialized { return }
     fe.initialized = true
+    // Fast path: resolve default sans only (hits direct access() probe without invoking FcInit()).
+    // Monospace and Nerd Font Symbols resolve lazily on first actual miss so cold startup & RSS stay minimal.
     fe.default_sans = fe.resolve_font("Inter", false, false)
     if fe.default_sans.is_empty() {
         fe.default_sans = fe.resolve_font("sans-serif", false, false)
-    }
-    fe.default_mono = fe.resolve_font("JetBrains Mono", false, false)
-    if fe.default_mono.is_empty() {
-        fe.default_mono = fe.resolve_font("monospace", false, false)
-    }
-    fe.default_symbols = fe.resolve_font("Symbols Nerd Font", false, false)
-    if fe.default_symbols.is_empty() {
-        fe.default_symbols = fe.default_sans.clone()
     }
 }
 
@@ -187,9 +183,15 @@ priv fn FontEngine.fetch_glyph(mut fe: FontEngine, font_path: str, px_size: i32,
     let metrics: [i32; 6] = [0i32; 6]
     let fp_b: [u8] = font_path
     let ok = GfxBridge.glyph_render(fp_b, px_size, cp, mut fe.scratch_alpha, mut metrics)
-    if ok != 1i32 && !fe.default_symbols.is_empty() && fe.default_symbols != font_path {
-        let sym_b: [u8] = fe.default_symbols
-        ok = GfxBridge.glyph_render(sym_b, px_size, cp, mut fe.scratch_alpha, mut metrics)
+    if ok != 1i32 {
+        if !fe.symbols_probed {
+            fe.symbols_probed = true
+            fe.default_symbols = fe.resolve_font("Symbols Nerd Font", false, false)
+        }
+        if !fe.default_symbols.is_empty() && fe.default_symbols != font_path {
+            let sym_b: [u8] = fe.default_symbols
+            ok = GfxBridge.glyph_render(sym_b, px_size, cp, mut fe.scratch_alpha, mut metrics)
+        }
     }
     if ok != 1i32 { return .None }
 

@@ -21,6 +21,7 @@ priv struct CliOpts {
     bench_suite: bool
     stats_json: bool
     enable_procs: bool
+    no_duplicate: bool
     show_help: bool
     show_version: bool
     subcmd: str
@@ -41,6 +42,7 @@ priv fn default_opts() -> CliOpts {
         bench_suite: false
         stats_json: false
         enable_procs: false
+        no_duplicate: false
         show_help: false
         show_version: false
         subcmd: ""
@@ -67,7 +69,8 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "--bench-suite" { o.bench_suite = true }
         else if a == "--stats-json" { o.stats_json = true }
         else if a == "--enable-processes" { o.enable_procs = true }
-        else if a == "-n" || a == "--no-duplicate" || a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
+        else if a == "-n" || a == "--no-duplicate" { o.no_duplicate = true }
+        else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
             // Accepted Quickshell compatibility flags
         } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" {
             o.subcmd = a.clone()
@@ -282,8 +285,19 @@ priv fn run_bench_suite(target_path: str) -> u8 needs { std.sys.Fs, std.sys.Env,
     0u8
 }
 
-priv fn run_ipc_subcmd(subcmd: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
-    let sock = osmund_shell.runtime.ipc_default_socket_path()
+priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let sock = if !cfg_path.is_empty() {
+        let entry = osmund_shell.runtime.resolve_entry_path(cfg_path, cfg_name)
+        osmund_shell.runtime.ipc_socket_path_for(entry)
+    } else {
+        let ptr = osmund_shell.runtime.ipc_default_pointer_path()
+        let p_txt: Option<str> = try std.sys.Fs.read_text(ptr)
+        if p_txt is .Some(t) && !t.trim().is_empty() {
+            t.trim().clone()
+        } else {
+            osmund_shell.runtime.ipc_default_socket_path()
+        }
+    }
     let req = ""
     if subcmd == "kill" {
         req = "KILL"
@@ -334,7 +348,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         return 0u8
     }
     if !opts.subcmd.is_empty() {
-        return run_ipc_subcmd(opts.subcmd, opts.sub_args)
+        let ipc_cfg = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
+        return run_ipc_subcmd(opts.subcmd, opts.sub_args, ipc_cfg, opts.config)
     }
     if opts.bench_suite {
         return run_bench_suite(opts.path)
@@ -357,7 +372,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         defer osmund_shell.wl_ffi.WaylandClient.destroy(ctx)
 
         let rt = osmund_shell.runtime.ShellRuntime.new(opts.width, opts.height)
-        rt.enable_processes = opts.enable_procs
+        rt.enable_processes = opts.enable_procs || (!opts.headless && !opts.eval_once)
         rt.sync_wayland_outputs(ctx)
         if !opts.headless && !opts.eval_once {
             rt.poll_hyprland()
@@ -385,9 +400,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             return 0u8
         }
 
-        // Start non-blocking Unix-socket IPC listener if runtime dir is writable
+        // Start non-blocking Unix-socket IPC listener keyed by config entry path
         let ipc_dir = osmund_shell.runtime.ipc_runtime_dir()
-        let sock_path = osmund_shell.runtime.ipc_default_socket_path()
+        let sock_path = osmund_shell.runtime.ipc_socket_path_for(entry)
+        if opts.no_duplicate && (std.sys.Fs.exists(sock_path) ?? false) {
+            let probe: Option<str> = try osmund_shell.runtime.ipc_client_request(sock_path, "SHOW")
+            if probe is .Some(_) {
+                return 0u8
+            }
+        }
         let ipc_fd_opt: Option<std.os.Fd> = try {
             std.sys.Fs.make_dir_all(ipc_dir)?
             if std.sys.Fs.exists(sock_path) ?? false {
@@ -396,6 +417,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             let lfd = std.sys.Unix.listen(sock_path, 16i32)?
             errdefer std.sys.Net.close_quiet(move lfd)
             std.sys.Net.set_nonblocking(lfd, true)?
+            let ptr_path = osmund_shell.runtime.ipc_default_pointer_path()
+            if entry.ends_with("/shell.qml") {
+                if std.sys.Fs.exists(ptr_path) ?? false {
+                    try { std.sys.Fs.remove(ptr_path)? } catch { _ => {} }
+                }
+                try { std.sys.write_text(ptr_path, sock_path)? } catch { _ => {} }
+            } else if !(std.sys.Fs.exists(ptr_path) ?? false) {
+                try { std.sys.write_text(ptr_path, sock_path)? } catch { _ => {} }
+            }
             Option.Some(move lfd)
         } catch {
             _ => Option.None

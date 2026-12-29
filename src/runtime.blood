@@ -674,6 +674,25 @@ pub fn ipc_default_socket_path() -> str needs { std.sys.Env } {
     std.path.join(ipc_runtime_dir(), "default.sock")
 }
 
+/// Computes a deterministic per-config IPC socket path so concurrent instances
+/// (`shell.qml`, `center.qml`, `security-center.qml`, `setup-gui.qml`, `spacedock/shell.qml`)
+/// never collide on a single socket.
+pub fn ipc_socket_path_for(entry_path: str) -> str needs { std.sys.Env } {
+    if entry_path.is_empty() {
+        return ipc_default_socket_path()
+    }
+    let bytes: [u8] = entry_path
+    let h: u64 = 14695981039346656037u64
+    for b in bytes {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
+    }
+    std.path.join(ipc_runtime_dir(), "inst-${h}.sock")
+}
+
+pub fn ipc_default_pointer_path() -> str needs { std.sys.Env } {
+    std.path.join(ipc_runtime_dir(), "default.path")
+}
+
 /// Sends a single IPC request line to a running `osmund-shell` instance over Unix socket.
 pub fn ipc_client_request(sock_path: str, req_line: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
     let fd = std.sys.Unix.connect(sock_path)?
@@ -868,6 +887,15 @@ test "runtime boots real OSmund shell.qml, hydrates Late.qml, and handles live I
         let reloaded = rt.poll_hot_reload()
         assert reloaded
         assert rt.hot_reload_count == 1u64
+
+        // Verify per-config IPC socket isolation between shell.qml and center.qml
+        let s_shell = ipc_socket_path_for("/usr/share/obuntu/quickshell/shell.qml")
+        let s_center = ipc_socket_path_for("/usr/share/obuntu/quickshell/center.qml")
+        let s_sec = ipc_socket_path_for("/usr/share/obuntu/quickshell/security-center.qml")
+        assert s_shell != s_center
+        assert s_shell != s_sec
+        assert s_center != s_sec
+        assert s_shell == ipc_socket_path_for("/usr/share/obuntu/quickshell/shell.qml")
     }
 }
 

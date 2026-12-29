@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <fontconfig/fontconfig.h>
@@ -70,6 +71,57 @@ uint32_t oss_gfx_font_resolve(
     uint8_t *out_path, size_t out_cap
 ) {
     if (!out_path || out_cap < 2) return 0;
+
+    /* Fast path: probe common system TrueType fonts via access() before invoking
+     * Fontconfig's ~3 MB / ~5 ms global font-cache scan on every default boot. */
+    if (!italic) {
+        int is_default_sans = (family == NULL || family_len == 0);
+        int is_mono = 0;
+        if (family && family_len > 0) {
+            if ((family_len == 10 && memcmp(family, "sans-serif", 10) == 0) ||
+                (family_len == 5 && memcmp(family, "Inter", 5) == 0) ||
+                (family_len == 11 && memcmp(family, "DejaVu Sans", 11) == 0)) {
+                is_default_sans = 1;
+            } else if ((family_len == 9 && memcmp(family, "monospace", 9) == 0) ||
+                       (family_len == 14 && memcmp(family, "JetBrains Mono", 14) == 0) ||
+                       (family_len == 16 && memcmp(family, "DejaVu Sans Mono", 16) == 0)) {
+                is_mono = 1;
+            }
+        }
+        if (is_default_sans || is_mono) {
+            static const char *const k_sans_reg[] = {
+                "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                NULL
+            };
+            static const char *const k_sans_bold[] = {
+                "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+                NULL
+            };
+            static const char *const k_mono_reg[] = {
+                "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+                NULL
+            };
+            const char *const *list = is_mono ? k_mono_reg : (weight >= 600 ? k_sans_bold : k_sans_reg);
+            for (int i = 0; list[i] != NULL; i++) {
+                if (access(list[i], R_OK) == 0) {
+                    size_t len = strlen(list[i]);
+                    if (len >= out_cap) len = out_cap - 1;
+                    memcpy(out_path, list[i], len);
+                    out_path[len] = '\0';
+                    return (uint32_t)len;
+                }
+            }
+        }
+    }
+
     if (!g_fc_inited) {
         FcInit();
         g_fc_inited = 1;

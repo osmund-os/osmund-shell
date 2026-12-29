@@ -8,6 +8,18 @@ pub struct WatchedFile {
     pub size: u64
 }
 
+@derive(Copy)
+pub struct SafeAreaInsets {
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+    pub left: i32
+}
+
+pub fn empty_safe_area() -> SafeAreaInsets {
+    SafeAreaInsets { top: 0i32, right: 0i32, bottom: 0i32, left: 0i32 }
+}
+
 pub struct SurfaceBinding {
     pub node_id: u32
     pub wl_surface_id: u32
@@ -36,9 +48,15 @@ pub struct ShellRuntime {
     priv layout_cfg_path: str
     priv layout_cfg_mtime_ns: i64
     priv layout_cfg_size: u64
+    pub safe_areas: Map<str, SafeAreaInsets>
+    priv safe_area_cfg_path: str
+    priv safe_area_cfg_mtime_ns: i64
+    priv safe_area_cfg_size: u64
     pub ipc_socket_path: str
     pub running: bool
     pub enable_processes: bool
+    pub ai_mcp_enabled: bool
+    pub ai_model_name: str
     pub parse_us: u64
     pub bind_us: u64
     pub layout_us: u64
@@ -66,9 +84,15 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         layout_cfg_path: ""
         layout_cfg_mtime_ns: -1i64
         layout_cfg_size: 0u64
+        safe_areas: Map.new()
+        safe_area_cfg_path: ""
+        safe_area_cfg_mtime_ns: -1i64
+        safe_area_cfg_size: 0u64
         ipc_socket_path: ""
         running: true
         enable_processes: false
+        ai_mcp_enabled: false
+        ai_model_name: ""
         parse_us: 0u64
         bind_us: 0u64
         layout_us: 0u64
@@ -329,6 +353,7 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     rt.eng.battery = osmund_shell.services.read_battery_info()
     rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
     let _ = rt.poll_layout_config()
+    let _ = rt.poll_safe_area_config()
     rt.hydrate_components(hydrate_lazy)
     let _ = rt.poll_file_views()
     rt.eng.flush_bindings()
@@ -430,6 +455,160 @@ pub fn ShellRuntime.poll_file_views(mut rt: ShellRuntime) -> u64 needs { std.sys
         rt.eng.flush_bindings()
     }
     changed
+}
+
+/// Returns the primary/active Wayland output name for safe-area lookup.
+pub fn ShellRuntime.active_monitor_name(rt: ShellRuntime) -> str {
+    if !rt.eng.hypr_focused_monitor.is_empty() {
+        return rt.eng.hypr_focused_monitor.clone()
+    }
+    if rt.eng.screens.len() > 0u64 && !rt.eng.screens[0u64].name.is_empty() {
+        return rt.eng.screens[0u64].name.clone()
+    }
+    "default"
+}
+
+/// Resolves the active `SafeAreaInsets` for the current monitor (falling back to `"primary"`, `"default"`, `"*"`).
+pub fn ShellRuntime.active_safe_area(rt: ShellRuntime) -> SafeAreaInsets {
+    let mon = rt.active_monitor_name()
+    if rt.safe_areas.get_view(mon) is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+    if rt.safe_areas.get_view("primary") is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+    if rt.safe_areas.get_view("default") is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+    if rt.safe_areas.get_view("*") is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+    empty_safe_area()
+}
+
+/// Applies per-monitor `SafeAreaInsets` live onto `LayoutEngine` and marks layout/damage dirty.
+pub fn ShellRuntime.apply_safe_area(
+    mut rt: ShellRuntime,
+    monitor: str,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    left: i32,
+) {
+    let key = if monitor.is_empty() { rt.active_monitor_name() } else { monitor }
+    let sa = SafeAreaInsets {
+        top: std.num.max(top, 0i32)
+        right: std.num.max(right, 0i32)
+        bottom: std.num.max(bottom, 0i32)
+        left: std.num.max(left, 0i32)
+    }
+    rt.safe_areas.insert(move key, sa)
+    let cur = rt.active_safe_area()
+    rt.layout.set_safe_area(cur.top, cur.right, cur.bottom, cur.left)
+    rt.eng.layout_dirty = true
+    rt.eng.damage_dirty = true
+}
+
+priv fn parse_insets_obj(heap: osmund_shell.value.ValueHeap, oid: u32) -> Option<SafeAreaInsets> {
+    let target_oid = if heap.obj_has(oid, "safe_area") {
+        if heap.obj_get(oid, "safe_area") is .Object { id: sid } { sid } else { oid }
+    } else if heap.obj_has(oid, "insets") {
+        if heap.obj_get(oid, "insets") is .Object { id: iid } { iid } else { oid }
+    } else {
+        oid
+    }
+    let has_any = heap.obj_has(target_oid, "top") || heap.obj_has(target_oid, "bottom")
+        || heap.obj_has(target_oid, "left") || heap.obj_has(target_oid, "right")
+    if !has_any { return .None }
+    Option.Some(SafeAreaInsets {
+        top: std.num.max(osmund_shell.value.to_i64(heap.obj_get(target_oid, "top")).to_i32(), 0i32)
+        right: std.num.max(osmund_shell.value.to_i64(heap.obj_get(target_oid, "right")).to_i32(), 0i32)
+        bottom: std.num.max(osmund_shell.value.to_i64(heap.obj_get(target_oid, "bottom")).to_i32(), 0i32)
+        left: std.num.max(osmund_shell.value.to_i64(heap.obj_get(target_oid, "left")).to_i32(), 0i32)
+    })
+}
+
+/// Parses `~/.config/osmund/display-safe-areas.json` content into `rt.safe_areas` and updates `LayoutEngine`.
+pub fn ShellRuntime.load_safe_areas_json(mut rt: ShellRuntime, txt: str) -> bool {
+    let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
+    let .Object { id: root_oid } = v else { return false }
+    rt.safe_areas.clear()
+
+    // Shape 1: flat EdgeInsets `{ "top": 40, "bottom": 0, "left": 0, "right": 0 }`
+    if parse_insets_obj(rt.eng.heap, root_oid) is .Some(flat) {
+        rt.safe_areas.insert("default", flat)
+    }
+
+    // Shape 2: `{ "displays": { "eDP-1": { ... } } }` or `{ "monitors": { ... } }` or array `[ { "name": "eDP-1", ... } ]`
+    let container_keys: [str; 2] = ["displays", "monitors"]
+    for ck in container_keys {
+        if rt.eng.heap.obj_has(root_oid, ck) {
+            match rt.eng.heap.obj_get(root_oid, ck) {
+                .Object { id: map_oid } => {
+                    let keys = rt.eng.heap.obj_keys(map_oid)
+                    for mk in keys {
+                        if rt.eng.heap.obj_get(map_oid, mk) is .Object { id: m_oid } {
+                            if parse_insets_obj(rt.eng.heap, m_oid) is .Some(ins) {
+                                rt.safe_areas.insert(mk.clone(), ins)
+                            }
+                        }
+                    }
+                }
+                .Array { id: arr_id } => {
+                    let n = rt.eng.heap.arr_len(arr_id)
+                    for ai in 0..n {
+                        if rt.eng.heap.arr_get(arr_id, ai) is .Object { id: m_oid } {
+                            let mname = osmund_shell.value.to_string(rt.eng.heap.obj_get(m_oid, "name"))
+                            let key = if mname.is_empty() || mname == "undefined" { "default" } else { mname }
+                            if parse_insets_obj(rt.eng.heap, m_oid) is .Some(ins) {
+                                rt.safe_areas.insert(move key, ins)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Shape 3: top-level monitor map `{ "eDP-1": { "top": 40, ... } }`
+    let top_keys = rt.eng.heap.obj_keys(root_oid)
+    for tk in top_keys {
+        if tk == "displays" || tk == "monitors" || tk == "schema_version" || tk == "safe_area" || tk == "insets" {
+            continue
+        }
+        if rt.eng.heap.obj_get(root_oid, tk) is .Object { id: m_oid } {
+            if parse_insets_obj(rt.eng.heap, m_oid) is .Some(ins) {
+                rt.safe_areas.insert(tk.clone(), ins)
+            }
+        }
+    }
+
+    let cur = rt.active_safe_area()
+    rt.layout.set_safe_area(cur.top, cur.right, cur.bottom, cur.left)
+    rt.eng.layout_dirty = true
+    rt.eng.damage_dirty = true
+    true
+}
+
+/// Watches `~/.config/osmund/display-safe-areas.json` (with `/run/osmund/display-safe-areas.json`
+/// and `~/.config/obuntu/display-safe-areas.json` fallbacks) and hot-reloads dead-zone insets
+/// with zero overhead when no config file exists.
+pub fn ShellRuntime.poll_safe_area_config(mut rt: ShellRuntime) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let p_osmund = std.path.join(std.path.join(xdg, "osmund"), "display-safe-areas.json")
+    let p_run = "/run/osmund/display-safe-areas.json"
+    let p_legacy = std.path.join(std.path.join(xdg, "obuntu"), "display-safe-areas.json")
+    let target = if std.sys.Fs.exists(p_osmund) ?? false { p_osmund }
+        else if std.sys.Fs.exists(p_run) ?? false { p_run }
+        else if std.sys.Fs.exists(p_legacy) ?? false { p_legacy }
+        else { return false }
+
+    try {
+        let st = std.sys.Fs.stat(target)?
+        if target == rt.safe_area_cfg_path && st.modified.ns == rt.safe_area_cfg_mtime_ns && st.len == rt.safe_area_cfg_size {
+            return false
+        }
+        let txt = std.sys.Fs.read_text(target)?
+        rt.safe_area_cfg_path = target.clone()
+        rt.safe_area_cfg_mtime_ns = st.modified.ns
+        rt.safe_area_cfg_size = st.len
+        return rt.load_safe_areas_json(txt)
+    } catch { _ => {} }
+    false
 }
 
 /// Watches `~/.config/osmund/current/layout.json` (with `~/.config/obuntu/current/layout.json` fallback)
@@ -809,12 +988,13 @@ pub fn ShellRuntime.present_wayland(
                 osmund_shell.wl_ffi.WaylandClient.create_lock_surface(ctx, 0u32, win_w, win_h)
             } else if kind == .PanelWindow {
                 let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
+                let sa = rt.active_safe_area()
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
                     ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
-                    rt.eng.nodes[i].anchor_top_m.to_i32(),
-                    rt.eng.nodes[i].anchor_right_m.to_i32(),
-                    rt.eng.nodes[i].anchor_bottom_m.to_i32(),
-                    rt.eng.nodes[i].anchor_left_m.to_i32(),
+                    rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top,
+                    rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
+                    rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom,
+                    rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left,
                     wl_kb, ns_bytes,
                 )
             } else if kind == .PopupWindow {
@@ -1020,7 +1200,7 @@ pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
 pub fn ShellRuntime.poll_ipc_listener(
     mut rt: ShellRuntime,
     listener: std.os.Fd,
-) -> u64 needs { std.sys.Net } {
+) -> u64 needs { std.sys.Net, std.sys.Fs, std.sys.Env } {
     let handled: u64 = 0u64
     let guard: u32 = 0u32
     while guard < 16u32 {
@@ -1032,7 +1212,14 @@ pub fn ShellRuntime.poll_ipc_listener(
             let n = std.sys.Net.recv_upto(client, mut req_buf, 8192u64)?
             if n > 0u64 {
                 let line = req_buf.to_str() ?? ""
-                let resp = rt.handle_ipc_line(line)
+                let tr = line.trim()
+                let resp = if tr == "AI_DIAGNOSE" || tr.starts_with("AI_DIAGNOSE\t") {
+                    osmund_shell.ai_mcp.run_ai_diagnostics_live(mut rt)
+                } else if tr == "AI_SAFE_AREA" || tr.starts_with("AI_SAFE_AREA\t") {
+                    osmund_shell.ai_mcp.run_safe_area_live(mut rt, tr)
+                } else {
+                    rt.handle_ipc_line(line)
+                }
                 let out = "${resp}\n"
                 let out_bytes: [u8] = out
                 std.sys.Net.send(client, out_bytes)?
@@ -1724,4 +1911,33 @@ test "renderer visual parity: LinearGradient, PathSvg Shape, Dual-Kawase Backdro
         assert rt.renderer.fb[50u64 * 120u64 + 30u64] == 0xFFEAB308u32
         assert rt.renderer.fb[50u64 * 120u64 + 50u64] == 0xFF040B1Cu32
     }
+}
+
+test "display safe area dead-zone masking shifts TopBar, Dock, and overlays out of broken LCD strips" {
+    let src = "ShellRoot {\n  PanelWindow {\n    id: topbar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n  }\n  PanelWindow {\n    id: dock\n    anchors { bottom: true; left: true; right: true }\n    implicitHeight: 48\n  }\n}"
+    let rt = ShellRuntime.new(1920i32, 1080i32)
+    let rid = rt.eng.load_qml_source("safe_area.qml", src)
+    rt.eng.flush_bindings()
+
+    // Load per-monitor safe area JSON (cracked top 40px strip + 120px right dead column + 30px bottom crack)
+    let cfg_json = "{\"schema_version\":\"1.0.0\",\"displays\":{\"HEADLESS-1\":{\"top\":40,\"right\":120,\"bottom\":30,\"left\":20}}}"
+    assert rt.load_safe_areas_json(cfg_json)
+    rt.layout.compute(mut rt.eng.nodes, rid, 1920i32, 1080i32)
+
+    let tb_id = osmund_shell.reactive.INVALID_NODE
+    let dk_id = osmund_shell.reactive.INVALID_NODE
+    for ni in 0..rt.eng.nodes.len() {
+        if rt.eng.nodes[ni].qml_id == "topbar" { tb_id = rt.eng.nodes[ni].id }
+        if rt.eng.nodes[ni].qml_id == "dock" { dk_id = rt.eng.nodes[ni].id }
+    }
+    assert tb_id != osmund_shell.reactive.INVALID_NODE && dk_id != osmund_shell.reactive.INVALID_NODE
+    // TopBar shifts right by left=20, down by top=40, width shrinks to 1920-20-120 = 1780!
+    assert rt.eng.nodes[tb_id.to_u64()].abs_x == 20i32
+    assert rt.eng.nodes[tb_id.to_u64()].abs_y == 40i32
+    assert rt.eng.nodes[tb_id.to_u64()].comp_w == 1780i32
+    assert rt.eng.nodes[tb_id.to_u64()].comp_h == 24i32
+    // Dock shifts up above bottom=30 dead zone: y = 40 + (1080-40-30) - 48 = 1002!
+    assert rt.eng.nodes[dk_id.to_u64()].abs_x == 20i32
+    assert rt.eng.nodes[dk_id.to_u64()].abs_y == 1002i32
+    assert rt.eng.nodes[dk_id.to_u64()].comp_w == 1780i32
 }

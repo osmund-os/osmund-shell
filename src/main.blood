@@ -22,6 +22,7 @@ priv struct CliOpts {
     bench_suite: bool
     stats_json: bool
     enable_procs: bool
+    enable_ai_mcp: bool
     no_duplicate: bool
     show_help: bool
     show_version: bool
@@ -44,6 +45,7 @@ priv fn default_opts() -> CliOpts {
         bench_suite: false
         stats_json: false
         enable_procs: false
+        enable_ai_mcp: false
         no_duplicate: false
         show_help: false
         show_version: false
@@ -72,6 +74,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "--bench-suite" { o.bench_suite = true }
         else if a == "--stats-json" { o.stats_json = true }
         else if a == "--enable-processes" { o.enable_procs = true }
+        else if a == "--enable-ai-mcp" { o.enable_ai_mcp = true }
         else if a == "-n" || a == "--no-duplicate" { o.no_duplicate = true }
         else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
             // Accepted Quickshell compatibility flags
@@ -323,6 +326,16 @@ priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: st
     } else if subcmd == "ai" {
         if sub_args.len() == 0u64 || sub_args[0u64] == "tree" {
             req = if sub_args.len() >= 2u64 { "AI_TREE\t${sub_args[1u64]}" } else { "AI_TREE" }
+        } else if sub_args[0u64] == "status" {
+            req = "AI_STATUS"
+        } else if sub_args[0u64] == "enable" {
+            req = "AI_ENABLE"
+        } else if sub_args[0u64] == "disable" {
+            req = "AI_DISABLE"
+        } else if sub_args[0u64] == "diagnose" {
+            req = "AI_DIAGNOSE"
+        } else if sub_args[0u64] == "stop" {
+            req = "AI_STOP"
         } else if sub_args[0u64] == "find" && sub_args.len() >= 2u64 {
             req = "AI_FIND\t${sub_args[1u64]}"
         } else if sub_args[0u64] == "click" && sub_args.len() >= 2u64 {
@@ -339,8 +352,21 @@ priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: st
             req = "AI_SCROLL\t${sub_args[1u64]}\t${sub_args[2u64]}"
         } else if sub_args[0u64] == "layout" && sub_args.len() >= 2u64 {
             req = "AI_SET_LAYOUT\t${sub_args[1u64]}"
+        } else if sub_args[0u64] == "safe-area" {
+            if sub_args.len() == 1u64 {
+                req = "AI_SAFE_AREA"
+            } else if sub_args.len() == 2u64 {
+                req = "AI_SAFE_AREA\t${sub_args[1u64]}"
+            } else if sub_args.len() == 3u64 && sub_args[2u64] == "reset" {
+                req = "AI_SAFE_AREA\t${sub_args[1u64]}\treset"
+            } else if sub_args.len() >= 6u64 {
+                req = "AI_SAFE_AREA\t${sub_args[1u64]}\t${sub_args[2u64]}\t${sub_args[3u64]}\t${sub_args[4u64]}\t${sub_args[5u64]}"
+            } else {
+                std.sys.Stdio.eprintln("osmund-shell ai: usage: ai safe-area [monitor] [top right bottom left | reset]")
+                return 2u8
+            }
         } else {
-            std.sys.Stdio.eprintln("osmund-shell ai: usage: ai tree|find|click|hover|type|key|scroll|layout ...")
+            std.sys.Stdio.eprintln("osmund-shell ai: usage: ai status|enable|disable|diagnose|stop|safe-area|tree|find|click|hover|type|key|scroll|layout ...")
             return 2u8
         }
     } else if subcmd == "kill" {
@@ -419,6 +445,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         let hypr_ev = osmund_shell.hyprland.HyprClient.new()
         defer osmund_shell.hyprland.HyprClient.close(move hypr_ev)
         rt.enable_processes = opts.enable_procs || (!opts.headless && !opts.eval_once)
+        rt.ai_mcp_enabled = opts.enable_ai_mcp || (std.sys.Env.var("OSMUND_AI_MCP") ?? "") == "1"
+        if !rt.ai_mcp_enabled {
+            let cfg_home = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".config")
+            let ai_cfg = std.path.join(std.path.join(cfg_home, "osmund"), "ai-mcp.json")
+            if std.sys.Fs.exists(ai_cfg) ?? false {
+                let txt_opt: Option<str> = try std.sys.Fs.read_text(ai_cfg)
+                if txt_opt is .Some(txt) {
+                    if txt.contains("\"enabled\":true") || txt.contains("\"enabled\": true") {
+                        rt.ai_mcp_enabled = true
+                    }
+                }
+            }
+        }
         rt.sync_wayland_outputs(ctx)
         if !opts.headless && !opts.eval_once {
             rt.poll_hyprland()
@@ -567,6 +606,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                 last_watch_ms = now_ms
                 let _ = rt.poll_file_views()
                 let _ = rt.poll_layout_config()
+                let _ = rt.poll_safe_area_config()
                 let _ = rt.poll_hot_reload()
                 rt.poll_processes()
                 rt.poll_live_services()

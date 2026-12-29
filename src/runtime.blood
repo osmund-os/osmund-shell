@@ -20,6 +20,8 @@ pub struct ShellRuntime {
     pub eng: osmund_shell.reactive.Engine
     pub layout: osmund_shell.layout.LayoutEngine
     pub renderer: osmund_shell.render.Renderer
+    pub font_eng: osmund_shell.font.FontEngine
+    pub hypr_sock_cmd: str
     pub vp_width: i32
     pub vp_height: i32
     pub watched_qml: Vec<WatchedFile>
@@ -44,6 +46,8 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         eng: move eng
         layout: osmund_shell.layout.LayoutEngine.new()
         renderer: osmund_shell.render.Renderer.new_lazy()
+        font_eng: osmund_shell.font.FontEngine.new()
+        hypr_sock_cmd: ""
         vp_width: vp_w
         vp_height: vp_h
         watched_qml: Vec.new()
@@ -295,6 +299,7 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     }
 
     rt.eng.battery = osmund_shell.services.read_battery_info()
+    rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
     rt.hydrate_components(hydrate_lazy)
     let _ = rt.poll_file_views()
     rt.eng.flush_bindings()
@@ -567,33 +572,53 @@ pub fn ShellRuntime.sync_wayland_outputs(
     }
 }
 
-/// Creates Wayland layer-shell surfaces for visible `PanelWindow` nodes and commits rendered frames.
+/// Creates Wayland layer-shell / toplevel / session-lock surfaces for visible windows and commits rich rendered frames.
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     ctx: osmund_shell.wl_ffi.OssCtx,
-) needs { osmund_shell.wl_ffi.WaylandClient } {
+) needs { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, std.sys.Fs } {
     if rt.eng.layout_dirty {
         rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
         rt.eng.layout_dirty = false
     }
     let dmg = if rt.renderer.width > 0i32 && rt.renderer.height > 0i32 {
-        rt.renderer.render_frame(rt.eng.nodes, rt.layout.paint_list, 0x00000000u32, false)
+        rt.renderer.render_frame_rich(
+            rt.eng.nodes, rt.layout.paint_list, 0x00000000u32, false,
+            mut rt.font_eng, rt.eng.canvases,
+        )
     } else {
         osmund_shell.layout.Rect.empty()
     }
     rt.eng.damage_dirty = false
 
-    // Ensure a Wayland surface exists for each visible PanelWindow / FloatingWindow / PopupWindow
+    // Activate ext-session-lock-v1 if any WlSessionLock node has `locked: true`
+    let locked_sym = rt.eng.intern.intern("locked")
+    for i in 0..rt.eng.nodes.len() {
+        if rt.eng.nodes[i].kind == .WlSessionLock {
+            let want_lock = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(rt.eng.nodes[i].id, locked_sym))
+            if want_lock && !rt.eng.session_lock_requested {
+                let _ = osmund_shell.wl_ffi.WaylandClient.session_lock(ctx)
+                rt.eng.session_lock_requested = true
+            } else if !want_lock && rt.eng.session_lock_requested {
+                osmund_shell.wl_ffi.WaylandClient.session_unlock(ctx)
+                rt.eng.session_lock_requested = false
+            }
+        }
+    }
+
+    // Ensure a Wayland surface exists for each visible PanelWindow / FloatingWindow / PopupWindow / WlSessionLockSurface
     // and apply click-through `Region` input masks (critical for ComputerOverlay.qml!)
     let mask_sym = rt.eng.intern.intern("mask")
     for i in 0..rt.eng.nodes.len() {
         let kind = rt.eng.nodes[i].kind
-        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow
+        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow || kind == .WlSessionLockSurface
         if !is_win || !rt.eng.nodes[i].computed_visible { continue }
         let nid = rt.eng.nodes[i].id
         let sid = rt.eng.nodes[i].surface_id
         if sid == 0u32 {
-            let created: u32 = if kind == .PanelWindow {
+            let created: u32 = if kind == .WlSessionLockSurface {
+                osmund_shell.wl_ffi.WaylandClient.create_lock_surface(ctx, 0u32, rt.eng.nodes[i].comp_w, rt.eng.nodes[i].comp_h)
+            } else if kind == .PanelWindow {
                 let anc = rt.eng.nodes[i].anchors_mask
                 let wl_anc: u32 = 0u32
                 if (anc & osmund_shell.reactive.ANC_TOP) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_TOP }
@@ -802,13 +827,62 @@ priv fn hypr_ipc_query(sock: str, query: str) -> Option<str> needs { std.sys.Uni
     }
 }
 
+/// Applies drained Hyprland `.socket2.sock` reactive events onto engine state.
+pub fn ShellRuntime.apply_hypr_events(mut rt: ShellRuntime, evs: [osmund_shell.hyprland.HyprEvent]) {
+    let hypr_dirty = false
+    for ev in evs {
+        if ev.name == "workspace" {
+            let wi: Option<i64> = try std.num.parse_i64(ev.data)
+            if wi is .Some(w) && w > 0i64 { rt.eng.hypr_focused_ws = w; hypr_dirty = true }
+        } else if ev.name == "focusedmon" {
+            let ps = ev.data.split(",")
+            if ps.len() >= 1u64 { rt.eng.hypr_focused_monitor = ps[0u64].clone(); hypr_dirty = true }
+        } else if ev.name == "activewindow" {
+            let ps = ev.data.split(",")
+            if ps.len() >= 2u64 { rt.eng.hypr_active_title = ps[1u64].clone(); hypr_dirty = true }
+        }
+    }
+    if hypr_dirty { rt.eng.damage_dirty = true }
+}
+
+/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS) when requested by QML.
+pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Unix, std.sys.Net } {
+    // Drain queued `Hyprland.dispatch(cmd)` calls directly over Hyprland's Unix socket
+    if rt.eng.hypr_dispatch_queue.len() > 0u64 {
+        let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
+        for c in move cmds {
+            let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+        }
+    }
+
+    if rt.enable_processes && rt.eng.services_requested {
+        rt.eng.pw_state = osmund_shell.services_live.probe_pipewire()
+        rt.eng.audio_vol = rt.eng.pw_state.sink_vol
+        rt.eng.audio_muted = rt.eng.pw_state.sink_muted
+        rt.eng.bt_state = osmund_shell.services_live.probe_bluetooth()
+        rt.eng.bt_enabled = rt.eng.bt_state.enabled
+        rt.eng.net_state = osmund_shell.services_live.probe_network()
+        rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
+        rt.eng.services_requested = false
+    }
+}
+
 /// Queries live Hyprland active workspace, workspaces, and toplevel clients over Hyprland's Unix IPC socket
 /// (graceful no-op if Hyprland is not running).
-pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
-    let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return }
-    let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
-    let sock = "$xdg/hypr/$sig/.socket.sock"
-    if hypr_ipc_query(sock, "j/activeworkspace") is .Some(txt) {
+pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if rt.hypr_sock_cmd.is_empty() {
+        let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return }
+        let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+        let s1 = "$xdg/hypr/$sig/.socket.sock"
+        if std.sys.Fs.exists(s1) ?? false {
+            rt.hypr_sock_cmd = move s1
+        } else {
+            let fb = "/tmp/hypr/$sig/.socket.sock"
+            if std.sys.Fs.exists(fb) ?? false { rt.hypr_sock_cmd = move fb }
+        }
+    }
+    if rt.hypr_sock_cmd.is_empty() { return }
+    if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/activeworkspace") is .Some(txt) {
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Object { id } {
             let wid = osmund_shell.value.to_i64(rt.eng.heap.obj_get(id, "id"))
@@ -817,13 +891,13 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
             if !mon.is_empty() && mon != "undefined" { rt.eng.hypr_focused_monitor = mon }
         }
     }
-    if hypr_ipc_query(sock, "j/workspaces") is .Some(txt) {
+    if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/workspaces") is .Some(txt) {
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_workspaces_arr = id
         }
     }
-    if hypr_ipc_query(sock, "j/clients") is .Some(txt) {
+    if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/clients") is .Some(txt) {
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_toplevels_arr = id
@@ -1116,6 +1190,7 @@ test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, U
         let src = "ShellRoot {\n  id: root\n  property bool arrFromOk: Array.from(\"ok\").join(\"-\") === \"o-k\"\n  property bool finOk: isFinite(42) && !isFinite(Infinity) && !Number.isFinite(NaN)\n  property bool upowerOk: typeof UPower.displayDevice.percentage === \"number\"\n  property bool pipewireOk: typeof Pipewire.defaultAudioSink.audio.volume === \"number\"\n  property bool hyprOk: Array.isArray(Hyprland.workspaces.values) && Array.isArray(Hyprland.toplevels.values)\n  property int desktopCount: DesktopEntries.applications.values.length\n  IpcHandler { target: \"probe\"; property string status: \"ready\"; function ping() { return \"pong\"; } }\n}"
         let rt = ShellRuntime.new(1280i32, 720i32)
         rt.eng.battery = osmund_shell.services.read_battery_info()
+    rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
         let rid = rt.eng.load_qml_source("services.qml", src)
         assert rid != osmund_shell.reactive.INVALID_NODE
         assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "arrFromOk")) == true
@@ -1138,6 +1213,56 @@ test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, U
             assert desc.starts_with("{")
             assert desc.contains("\"windows\"")
         }
+    }
+}
+
+test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, Flickable wheel, Mpris/SystemTray/Networking/Easing & rich FreeType render" {
+    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+        let src = "ShellRoot {\n  id: root\n  property bool acceptedFired: false\n  property bool servicesOk: Array.isArray(Mpris.players.values) && Array.isArray(SystemTray.items.values) && Array.isArray(UPower.devices.values) && Easing.OutCubic === 5 && TextInput.Password === 2\n  ListModel { id: lm }\n  Canvas {\n    id: cv\n    x: 0; y: 0; width: 32; height: 32\n    onPaint: {\n      const ctx = cv.getContext(\"2d\");\n      ctx.fillStyle = \"#c8102e\";\n      ctx.fillRect(0, 0, 16, 16);\n    }\n  }\n  TextInput {\n    id: inp\n    x: 40; y: 4; width: 200; height: 24\n    focus: true\n    text: \"hi\"\n    onAccepted: root.acceptedFired = true\n  }\n  Flickable {\n    id: fl\n    x: 0; y: 40; width: 200; height: 100\n    contentHeight: 400\n    contentY: 0\n  }\n  Component.onCompleted: {\n    lm.append({ name: \"alpha\" });\n    lm.append({ name: \"beta\" });\n    lm.setProperty(1, \"name\", \"BETA\");\n    cv.requestPaint();\n    Hyprland.dispatch(\"workspace 2\");\n  }\n}"
+        let rt = ShellRuntime.new(320i32, 200i32)
+        let rid = rt.eng.load_qml_source("full_parity.qml", src)
+        assert rid != osmund_shell.reactive.INVALID_NODE
+        rt.eng.fire_completed_handlers()
+        rt.layout.compute(mut rt.eng.nodes, rid, 320i32, 200i32)
+
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "servicesOk")) == true
+        assert rt.eng.hypr_dispatch_queue.len() == 1u64
+        assert rt.eng.hypr_dispatch_queue[0u64] == "workspace 2"
+
+        // Verify ListModel mutations
+        let lm_id = rt.eng.nodes[rid.to_u64()].id_map.get_view("lm") ?? osmund_shell.reactive.INVALID_NODE
+        assert lm_id != osmund_shell.reactive.INVALID_NODE
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(lm_id, "count")) == 2i64
+
+        // Verify Canvas2D actually painted OSmund crimson pixels into its buffer!
+        let cv_id = rt.eng.nodes[rid.to_u64()].id_map.get_view("cv") ?? osmund_shell.reactive.INVALID_NODE
+        assert rt.eng.canvases.contains(cv_id)
+        if rt.eng.canvases.get_view(cv_id) is .Some(c2d) {
+            assert c2d.pixels[4u64 * 32u64 + 4u64] == 0xFFC8102Eu32
+        }
+
+        // Verify live UTF-32 TextInput typing + Backspace + Return -> onAccepted
+        let inp_id = rt.eng.nodes[rid.to_u64()].id_map.get_view("inp") ?? osmund_shell.reactive.INVALID_NODE
+        rt.eng.active_focus_node = inp_id
+        rt.eng.dispatch_key_event(0x21u32, 33u32, true) // '!'
+        assert osmund_shell.value.to_string(rt.eng.get_prop(inp_id, "text")) == "hi!"
+        rt.eng.dispatch_key_event(0xFF08u32, 0u32, true) // Backspace
+        assert osmund_shell.value.to_string(rt.eng.get_prop(inp_id, "text")) == "hi"
+        rt.eng.dispatch_key_event(0xFF0Du32, 0u32, true) // Return
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "acceptedFired")) == true
+
+        // Verify Flickable scroll wheel updates contentY
+        let fl_id = rt.eng.nodes[rid.to_u64()].id_map.get_view("fl") ?? osmund_shell.reactive.INVALID_NODE
+        rt.eng.dispatch_wheel(50i32, 60i32, 10i32)
+        assert osmund_shell.value.to_f64(rt.eng.get_prop(fl_id, "contentY")) == 30.0
+
+        // Verify rich renderer composites FreeType2 text + Canvas2D onto the framebuffer!
+        rt.renderer.resize(320i32, 200i32)
+        let _ = rt.renderer.render_frame_rich(
+            rt.eng.nodes, rt.layout.paint_list, 0xFF040B1Cu32, true,
+            mut rt.font_eng, rt.eng.canvases,
+        )
+        assert rt.renderer.fb[4u64 * 320u64 + 4u64] == 0xFFC8102Eu32
     }
 }
 

@@ -17,7 +17,10 @@ enum {
     OSS_EVT_POINTER_BUTTON  = 6,
     OSS_EVT_KEY             = 7,
     OSS_EVT_OUTPUT_ADDED    = 8,
-    OSS_EVT_OUTPUT_REMOVED  = 9
+    OSS_EVT_OUTPUT_REMOVED  = 9,
+    OSS_EVT_POINTER_AXIS    = 10,
+    OSS_EVT_SESSION_LOCKED  = 11,
+    OSS_EVT_SESSION_FINISHED = 12
 };
 
 /* Layer shell layers */
@@ -129,5 +132,13 @@ int32_t oss_commit_frame(OssContext *ctx,
 int32_t  oss_dispatch(OssContext *ctx, int32_t timeout_ms);
 int32_t  oss_poll_event(OssContext *ctx, OssEvent *out_evt);
 uint64_t oss_monotonic_ms(void);
+
+/* Extended Wayland protocols: ext-session-lock-v1, cursor-shape-v1, ext-foreign-toplevel-list-v1 */
+int32_t  oss_session_lock(OssContext *ctx);
+void     oss_session_unlock(OssContext *ctx);
+uint32_t oss_create_lock_surface(OssContext *ctx, uint32_t output_id, int32_t width, int32_t height);
+void     oss_set_cursor_shape(OssContext *ctx, uint32_t wp_shape);
+uint32_t oss_toplevel_count(const OssContext *ctx);
+uint32_t oss_toplevel_title(const OssContext *ctx, uint32_t index, uint8_t *out_buf, size_t out_cap);
 
 #endif

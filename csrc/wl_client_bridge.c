@@ -15,10 +15,21 @@
 
 #include "xdg-shell-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "ext-session-lock-v1-client-protocol.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "ext-foreign-toplevel-list-v1-client-protocol.h"
 
-#define OSS_MAX_SURFACES 64
-#define OSS_MAX_OUTPUTS  16
-#define OSS_EVT_CAP      256
+#define OSS_MAX_SURFACES  64
+#define OSS_MAX_OUTPUTS   16
+#define OSS_MAX_TOPLEVELS 64
+#define OSS_EVT_CAP       256
+
+typedef struct OssToplevel {
+    int in_use;
+    struct ext_foreign_toplevel_handle_v1 *handle;
+    char title[128];
+    char app_id[128];
+} OssToplevel;
 
 typedef struct OssOutput {
     int in_use;
@@ -47,6 +58,7 @@ typedef struct OssSurface {
     struct zwlr_layer_surface_v1 *layer_surf;
     struct xdg_surface *xdg_surf;
     struct xdg_toplevel *xdg_top;
+    struct ext_session_lock_surface_v1 *lock_surf;
     int32_t width, height;
     int configured;
     OssShmSlot slots[2];
@@ -64,14 +76,21 @@ struct OssContext {
     struct wl_keyboard *keyboard;
     struct zwlr_layer_shell_v1 *layer_shell;
     struct xdg_wm_base *xdg_wm_base;
+    struct ext_session_lock_manager_v1 *lock_mgr;
+    struct ext_session_lock_v1 *session_lock;
+    struct wp_cursor_shape_manager_v1 *cursor_shape_mgr;
+    struct wp_cursor_shape_device_v1 *cursor_shape_dev;
+    struct ext_foreign_toplevel_list_v1 *toplevel_list;
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
     struct xkb_state *xkb_state;
 
     OssOutput outputs[OSS_MAX_OUTPUTS];
     OssSurface surfaces[OSS_MAX_SURFACES];
+    OssToplevel toplevels[OSS_MAX_TOPLEVELS];
     uint32_t next_surface_id;
     uint32_t pointer_surface_id;
+    uint32_t pointer_enter_serial;
     uint32_t keyboard_surface_id;
     int32_t pointer_x, pointer_y;
 
@@ -259,7 +278,12 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial, uint32
     OssEvent ev = { OSS_EVT_POINTER_BUTTON, ctx->pointer_surface_id, ctx->pointer_x, ctx->pointer_y, button, state, time };
     push_event(ctx, ev);
 }
-static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) { (void)d;(void)p;(void)t;(void)a;(void)v; }
+static void ptr_axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t val) {
+    (void)p;
+    OssContext *ctx = (OssContext *)data;
+    OssEvent ev = { OSS_EVT_POINTER_AXIS, ctx->pointer_surface_id, (int32_t)axis, wl_fixed_to_int(val), 0, 0, time };
+    push_event(ctx, ev);
+}
 static void ptr_frame(void *d, struct wl_pointer *p) { (void)d;(void)p; }
 static void ptr_axis_src(void *d, struct wl_pointer *p, uint32_t s) { (void)d;(void)p;(void)s; }
 static void ptr_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d;(void)p;(void)t;(void)a; }
@@ -300,10 +324,12 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial, uint32_t
     (void)kb; (void)serial;
     OssContext *ctx = (OssContext *)data;
     uint32_t sym = 0;
+    uint32_t utf32 = 0;
     if (ctx->xkb_state) {
         sym = (uint32_t)xkb_state_key_get_one_sym(ctx->xkb_state, key + 8u);
+        utf32 = xkb_state_key_get_utf32(ctx->xkb_state, key + 8u);
     }
-    OssEvent ev = { OSS_EVT_KEY, ctx->keyboard_surface_id, (int32_t)key, (int32_t)state, sym, 0, time };
+    OssEvent ev = { OSS_EVT_KEY, ctx->keyboard_surface_id, (int32_t)key, (int32_t)state, sym, utf32, time };
     push_event(ctx, ev);
 }
 static void kb_modifiers(void *data, struct wl_keyboard *kb, uint32_t serial,
@@ -339,6 +365,46 @@ static void xdg_ping(void *data, struct xdg_wm_base *wm, uint32_t serial) {
 }
 static const struct xdg_wm_base_listener g_xdg_wm_listener = { .ping = xdg_ping };
 
+static void tl_handle_closed(void *data, struct ext_foreign_toplevel_handle_v1 *h) {
+    OssToplevel *t = (OssToplevel *)data;
+    if (t) { t->in_use = 0; t->handle = NULL; }
+    ext_foreign_toplevel_handle_v1_destroy(h);
+}
+static void tl_handle_done(void *d, struct ext_foreign_toplevel_handle_v1 *h) { (void)d; (void)h; }
+static void tl_handle_title(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *title) {
+    (void)h;
+    OssToplevel *t = (OssToplevel *)data;
+    if (t && title) snprintf(t->title, sizeof(t->title), "%s", title);
+}
+static void tl_handle_app_id(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *app_id) {
+    (void)h;
+    OssToplevel *t = (OssToplevel *)data;
+    if (t && app_id) snprintf(t->app_id, sizeof(t->app_id), "%s", app_id);
+}
+static void tl_handle_ident(void *d, struct ext_foreign_toplevel_handle_v1 *h, const char *id) { (void)d; (void)h; (void)id; }
+static const struct ext_foreign_toplevel_handle_v1_listener g_tl_handle_listener = {
+    .closed = tl_handle_closed, .done = tl_handle_done, .title = tl_handle_title,
+    .app_id = tl_handle_app_id, .identifier = tl_handle_ident,
+};
+static void tl_list_toplevel(void *data, struct ext_foreign_toplevel_list_v1 *l, struct ext_foreign_toplevel_handle_v1 *h) {
+    (void)l;
+    OssContext *ctx = (OssContext *)data;
+    for (int i = 0; i < OSS_MAX_TOPLEVELS; i++) {
+        if (!ctx->toplevels[i].in_use) {
+            memset(&ctx->toplevels[i], 0, sizeof(OssToplevel));
+            ctx->toplevels[i].in_use = 1;
+            ctx->toplevels[i].handle = h;
+            ext_foreign_toplevel_handle_v1_add_listener(h, &g_tl_handle_listener, &ctx->toplevels[i]);
+            return;
+        }
+    }
+    ext_foreign_toplevel_handle_v1_destroy(h);
+}
+static void tl_list_finished(void *d, struct ext_foreign_toplevel_list_v1 *l) { (void)d; (void)l; }
+static const struct ext_foreign_toplevel_list_v1_listener g_tl_list_listener = {
+    .toplevel = tl_list_toplevel, .finished = tl_list_finished,
+};
+
 static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
     OssContext *ctx = (OssContext *)data;
     if (strcmp(iface, wl_compositor_interface.name) == 0) {
@@ -353,6 +419,13 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name, const
     } else if (strcmp(iface, xdg_wm_base_interface.name) == 0) {
         ctx->xdg_wm_base = wl_registry_bind(reg, name, &xdg_wm_base_interface, ver < 2 ? ver : 2);
         xdg_wm_base_add_listener(ctx->xdg_wm_base, &g_xdg_wm_listener, ctx);
+    } else if (strcmp(iface, ext_session_lock_manager_v1_interface.name) == 0) {
+        ctx->lock_mgr = wl_registry_bind(reg, name, &ext_session_lock_manager_v1_interface, 1);
+    } else if (strcmp(iface, wp_cursor_shape_manager_v1_interface.name) == 0) {
+        ctx->cursor_shape_mgr = wl_registry_bind(reg, name, &wp_cursor_shape_manager_v1_interface, 1);
+    } else if (strcmp(iface, ext_foreign_toplevel_list_v1_interface.name) == 0 && !ctx->toplevel_list) {
+        ctx->toplevel_list = wl_registry_bind(reg, name, &ext_foreign_toplevel_list_v1_interface, 1);
+        ext_foreign_toplevel_list_v1_add_listener(ctx->toplevel_list, &g_tl_list_listener, ctx);
     } else if (strcmp(iface, wl_output_interface.name) == 0) {
         for (int i = 0; i < OSS_MAX_OUTPUTS; i++) {
             if (!ctx->outputs[i].in_use) {
@@ -773,4 +846,132 @@ int32_t oss_poll_event(OssContext *ctx, OssEvent *out_evt) {
     ctx->evt_head = (ctx->evt_head + 1) % OSS_EVT_CAP;
     ctx->evt_count--;
     return 1;
+}
+
+/* ext-session-lock-v1 */
+static void lock_locked(void *data, struct ext_session_lock_v1 *l) {
+    (void)l;
+    OssContext *ctx = (OssContext *)data;
+    OssEvent ev = { OSS_EVT_SESSION_LOCKED, 0, 1, 0, 0, 0, oss_monotonic_ms() };
+    push_event(ctx, ev);
+}
+static void lock_finished(void *data, struct ext_session_lock_v1 *l) {
+    (void)l;
+    OssContext *ctx = (OssContext *)data;
+    OssEvent ev = { OSS_EVT_SESSION_FINISHED, 0, 0, 0, 0, 0, oss_monotonic_ms() };
+    push_event(ctx, ev);
+}
+static const struct ext_session_lock_v1_listener g_lock_listener = {
+    .locked = lock_locked, .finished = lock_finished,
+};
+static void lock_surf_configure(void *data, struct ext_session_lock_surface_v1 *ls, uint32_t serial, uint32_t w, uint32_t h) {
+    OssContext *ctx = (OssContext *)data;
+    ext_session_lock_surface_v1_ack_configure(ls, serial);
+    for (int i = 0; i < OSS_MAX_SURFACES; i++) {
+        if (ctx->surfaces[i].in_use && ctx->surfaces[i].lock_surf == ls) {
+            if (w > 0) ctx->surfaces[i].width = (int32_t)w;
+            if (h > 0) ctx->surfaces[i].height = (int32_t)h;
+            ctx->surfaces[i].configured = 1;
+            OssEvent ev = { OSS_EVT_CONFIGURE, ctx->surfaces[i].id, ctx->surfaces[i].width, ctx->surfaces[i].height, serial, 0, oss_monotonic_ms() };
+            push_event(ctx, ev);
+            break;
+        }
+    }
+}
+static const struct ext_session_lock_surface_v1_listener g_lock_surf_listener = {
+    .configure = lock_surf_configure,
+};
+
+int32_t oss_session_lock(OssContext *ctx) {
+    if (!ctx) return 0;
+    if (ctx->headless) {
+        OssEvent ev = { OSS_EVT_SESSION_LOCKED, 0, 1, 0, 0, 0, oss_monotonic_ms() };
+        push_event(ctx, ev);
+        return 1;
+    }
+    if (!ctx->lock_mgr || ctx->session_lock) return 0;
+    ctx->session_lock = ext_session_lock_manager_v1_lock(ctx->lock_mgr);
+    if (!ctx->session_lock) return 0;
+    ext_session_lock_v1_add_listener(ctx->session_lock, &g_lock_listener, ctx);
+    wl_display_flush(ctx->display);
+    return 1;
+}
+
+void oss_session_unlock(OssContext *ctx) {
+    if (!ctx) return;
+    if (ctx->session_lock) {
+        ext_session_lock_v1_unlock_and_destroy(ctx->session_lock);
+        ctx->session_lock = NULL;
+        if (ctx->display) wl_display_flush(ctx->display);
+    }
+}
+
+uint32_t oss_create_lock_surface(OssContext *ctx, uint32_t output_id, int32_t width, int32_t height) {
+    if (!ctx) return 0;
+    OssSurface *s = NULL;
+    for (int i = 0; i < OSS_MAX_SURFACES; i++) {
+        if (!ctx->surfaces[i].in_use) { s = &ctx->surfaces[i]; break; }
+    }
+    if (!s) return 0;
+    memset(s, 0, sizeof(*s));
+    s->in_use = 1;
+    s->id = ++ctx->next_surface_id;
+    s->width = width > 0 ? width : 1920;
+    s->height = height > 0 ? height : 1080;
+    s->slots[0].fd = -1;
+    s->slots[1].fd = -1;
+    if (ctx->headless || !ctx->compositor || !ctx->session_lock) {
+        s->configured = 1;
+        return s->id;
+    }
+    struct wl_output *target_out = NULL;
+    for (int i = 0; i < OSS_MAX_OUTPUTS; i++) {
+        if (ctx->outputs[i].in_use && (output_id == 0 || ctx->outputs[i].id == output_id)) {
+            target_out = ctx->outputs[i].wl_out;
+            break;
+        }
+    }
+    if (!target_out) return s->id;
+    s->wl_surf = wl_compositor_create_surface(ctx->compositor);
+    s->lock_surf = ext_session_lock_v1_get_lock_surface(ctx->session_lock, s->wl_surf, target_out);
+    ext_session_lock_surface_v1_add_listener(s->lock_surf, &g_lock_surf_listener, ctx);
+    wl_surface_commit(s->wl_surf);
+    wl_display_flush(ctx->display);
+    return s->id;
+}
+
+void oss_set_cursor_shape(OssContext *ctx, uint32_t wp_shape) {
+    if (!ctx || ctx->headless || !ctx->cursor_shape_mgr || !ctx->pointer) return;
+    if (!ctx->cursor_shape_dev) {
+        ctx->cursor_shape_dev = wp_cursor_shape_manager_v1_get_pointer(ctx->cursor_shape_mgr, ctx->pointer);
+    }
+    if (ctx->cursor_shape_dev && wp_shape > 0) {
+        wp_cursor_shape_device_v1_set_shape(ctx->cursor_shape_dev, ctx->pointer_enter_serial, wp_shape);
+    }
+}
+
+uint32_t oss_toplevel_count(const OssContext *ctx) {
+    if (!ctx) return 0;
+    uint32_t c = 0;
+    for (int i = 0; i < OSS_MAX_TOPLEVELS; i++) {
+        if (ctx->toplevels[i].in_use) c++;
+    }
+    return c;
+}
+
+uint32_t oss_toplevel_title(const OssContext *ctx, uint32_t index, uint8_t *out_buf, size_t out_cap) {
+    if (!ctx || !out_buf || out_cap == 0) return 0;
+    uint32_t seen = 0;
+    for (int i = 0; i < OSS_MAX_TOPLEVELS; i++) {
+        if (!ctx->toplevels[i].in_use) continue;
+        if (seen == index) {
+            size_t len = strlen(ctx->toplevels[i].title);
+            if (len >= out_cap) len = out_cap - 1;
+            memcpy(out_buf, ctx->toplevels[i].title, len);
+            out_buf[len] = '\0';
+            return (uint32_t)len;
+        }
+        seen++;
+    }
+    return 0;
 }

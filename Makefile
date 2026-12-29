@@ -2,6 +2,10 @@ BLOOD ?= $(shell command -v blood 2>/dev/null || echo $(HOME)/.local/opt/blood-0
 WAYLAND_PROTOCOLS ?= /usr/share/wayland-protocols
 XDG_SHELL_XML ?= $(WAYLAND_PROTOCOLS)/stable/xdg-shell/xdg-shell.xml
 LAYER_SHELL_XML ?= csrc/protocols/wlr-layer-shell-unstable-v1.xml
+SESSION_LOCK_XML ?= $(WAYLAND_PROTOCOLS)/staging/ext-session-lock/ext-session-lock-v1.xml
+CURSOR_SHAPE_XML ?= $(WAYLAND_PROTOCOLS)/staging/cursor-shape/cursor-shape-v1.xml
+TABLET_V2_XML ?= $(WAYLAND_PROTOCOLS)/unstable/tablet/tablet-unstable-v2.xml
+TOPLEVEL_LIST_XML ?= $(WAYLAND_PROTOCOLS)/staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
 
 GEN_DIR := csrc/gen
 BUILD_DIR := build
@@ -16,7 +20,11 @@ BINDIR := $(PREFIX)/bin
 all: build
 
 proto: $(GEN_DIR)/xdg-shell-client-protocol.h $(GEN_DIR)/xdg-shell-protocol.c \
-       $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.h $(GEN_DIR)/wlr-layer-shell-unstable-v1-protocol.c
+       $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.h $(GEN_DIR)/wlr-layer-shell-unstable-v1-protocol.c \
+       $(GEN_DIR)/ext-session-lock-v1-client-protocol.h $(GEN_DIR)/ext-session-lock-v1-protocol.c \
+       $(GEN_DIR)/cursor-shape-v1-client-protocol.h $(GEN_DIR)/cursor-shape-v1-protocol.c \
+       $(GEN_DIR)/tablet-unstable-v2-client-protocol.h $(GEN_DIR)/tablet-unstable-v2-protocol.c \
+       $(GEN_DIR)/ext-foreign-toplevel-list-v1-client-protocol.h $(GEN_DIR)/ext-foreign-toplevel-list-v1-protocol.c
 
 $(GEN_DIR)/xdg-shell-client-protocol.h: $(XDG_SHELL_XML)
 	@mkdir -p $(GEN_DIR)
@@ -31,6 +39,38 @@ $(GEN_DIR)/wlr-layer-shell-unstable-v1-client-protocol.h: $(LAYER_SHELL_XML)
 	wayland-scanner client-header $< $@
 
 $(GEN_DIR)/wlr-layer-shell-unstable-v1-protocol.c: $(LAYER_SHELL_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner private-code $< $@
+
+$(GEN_DIR)/ext-session-lock-v1-client-protocol.h: $(SESSION_LOCK_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner client-header $< $@
+
+$(GEN_DIR)/ext-session-lock-v1-protocol.c: $(SESSION_LOCK_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner private-code $< $@
+
+$(GEN_DIR)/cursor-shape-v1-client-protocol.h: $(CURSOR_SHAPE_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner client-header $< $@
+
+$(GEN_DIR)/cursor-shape-v1-protocol.c: $(CURSOR_SHAPE_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner private-code $< $@
+
+$(GEN_DIR)/tablet-unstable-v2-client-protocol.h: $(TABLET_V2_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner client-header $< $@
+
+$(GEN_DIR)/tablet-unstable-v2-protocol.c: $(TABLET_V2_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner private-code $< $@
+
+$(GEN_DIR)/ext-foreign-toplevel-list-v1-client-protocol.h: $(TOPLEVEL_LIST_XML)
+	@mkdir -p $(GEN_DIR)
+	wayland-scanner client-header $< $@
+
+$(GEN_DIR)/ext-foreign-toplevel-list-v1-protocol.c: $(TOPLEVEL_LIST_XML)
 	@mkdir -p $(GEN_DIR)
 	wayland-scanner private-code $< $@
 

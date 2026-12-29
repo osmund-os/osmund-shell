@@ -12,6 +12,9 @@ pub const EVT_POINTER_BUTTON: u32 = 6u32
 pub const EVT_KEY: u32 = 7u32
 pub const EVT_OUTPUT_ADDED: u32 = 8u32
 pub const EVT_OUTPUT_REMOVED: u32 = 9u32
+pub const EVT_POINTER_AXIS: u32 = 10u32
+pub const EVT_SESSION_LOCKED: u32 = 11u32
+pub const EVT_SESSION_FINISHED: u32 = 12u32
 
 pub const LAYER_BACKGROUND: u32 = 0u32
 pub const LAYER_BOTTOM: u32 = 1u32
@@ -115,4 +118,10 @@ pub extern service WaylandClient {
     fn dispatch(ctx: OssCtx, timeout_ms: i32) -> i32 = "oss_dispatch"
     fn poll_event(ctx: OssCtx, mut out_evt: OssEvent) -> i32 = "oss_poll_event"
     fn monotonic_ms() -> u64 = "oss_monotonic_ms"
+    fn session_lock(ctx: OssCtx) -> i32 = "oss_session_lock"
+    fn session_unlock(ctx: OssCtx) = "oss_session_unlock"
+    fn create_lock_surface(ctx: OssCtx, output_id: u32, width: i32, height: i32) -> u32 = "oss_create_lock_surface"
+    fn set_cursor_shape(ctx: OssCtx, wp_shape: u32) = "oss_set_cursor_shape"
+    fn toplevel_count(ctx: OssCtx) -> u32 = "oss_toplevel_count"
+    fn toplevel_title(ctx: OssCtx, index: u32, mut out_buf: [u8]) -> u32 = "oss_toplevel_title"
 }

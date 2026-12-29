@@ -97,7 +97,7 @@ priv fn node_intrinsic_h(n: osmund_shell.reactive.SceneNode) -> i32 {
 @inline
 priv fn is_visual_kind(k: osmund_shell.reactive.NodeKind) -> bool {
     match k {
-        .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle | .Text | .Image | .Canvas | .TextInput => true
+        .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle | .Text | .Image | .Canvas | .Shape | .TextInput | .ScreencopyView => true
         _ => false
     }
 }
@@ -106,7 +106,9 @@ priv fn is_visual_kind(k: osmund_shell.reactive.NodeKind) -> bool {
 priv fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
     match k {
         .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
-        | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation => true
+        | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation
+        | .ListModel | .Shortcut | .WheelHandler | .TapHandler | .HoverHandler
+        | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock => true
         _ => false
     }
 }

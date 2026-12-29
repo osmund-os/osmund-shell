@@ -362,7 +362,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     let env_path = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
     let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
 
-    provide { osmund_shell.wl_ffi.WaylandClient } {
+    provide { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge } {
         let hl_flag: u32 = if opts.headless || opts.eval_once { 1u32 } else { 0u32 }
         let ctx_opt = osmund_shell.wl_ffi.WaylandClient.create(hl_flag, opts.width, opts.height)
         let .Some(ctx) = ctx_opt else {
@@ -372,10 +372,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
         defer osmund_shell.wl_ffi.WaylandClient.destroy(ctx)
 
         let rt = osmund_shell.runtime.ShellRuntime.new(opts.width, opts.height)
+        let hypr_ev = osmund_shell.hyprland.HyprClient.new()
+        defer osmund_shell.hyprland.HyprClient.close(move hypr_ev)
         rt.enable_processes = opts.enable_procs || (!opts.headless && !opts.eval_once)
         rt.sync_wayland_outputs(ctx)
         if !opts.headless && !opts.eval_once {
             rt.poll_hyprland()
+            hypr_ev.init()
+            hypr_ev.connect_events()
         }
 
         if !rt.boot(entry, false) {
@@ -463,6 +467,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                         rt.eng.invoke_handler(hit, "onClicked", empty_args)
                         rt.eng.flush_bindings()
                     }
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_AXIS {
+                    rt.eng.dispatch_wheel(ev.a, ev.b, ev.b)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
                 }
@@ -472,13 +478,19 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
 
             let now_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+            let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
             let _ = rt.poll_lazy_loaders()
+            if hypr_ev.available {
+                let hevs = hypr_ev.poll_events()
+                if hevs.len() > 0u64 { rt.apply_hypr_events(hevs) }
+            }
             if now_ms >= last_watch_ms + 100u64 {
                 last_watch_ms = now_ms
                 let _ = rt.poll_file_views()
                 let _ = rt.poll_hot_reload()
                 rt.poll_processes()
+                rt.poll_live_services()
             }
 
             if rt.eng.layout_dirty || rt.eng.damage_dirty {

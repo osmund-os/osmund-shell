@@ -1,0 +1,185 @@
+/// OSmund Shell — Pure Safe Bloodlang Live Hyprland IPC & Reactive Event Stream (`.socket.sock` + `.socket2.sock`)
+///
+/// Implements the complete `Quickshell.Hyprland` backend:
+///  - `Hyprland.dispatch(cmd)` over live `$XDG_RUNTIME_DIR/hypr/$HYPRLAND_INSTANCE_SIGNATURE/.socket.sock`
+///  - Live snapshot queries: `j/activeworkspace`, `j/workspaces`, `j/clients`, `j/monitors`, `j/activewindow`
+///  - Non-blocking reactive event stream over `.socket2.sock` (`workspace>>`, `focusedmon>>`,
+///    `activewindow>>`, `openwindow>>`, `closewindow>>`, `movewindow>>`, `fullscreen>>`,
+///    `monitoradded>>`, `monitorremoved>>`)
+namespace osmund_shell.hyprland
+
+pub struct HyprEvent {
+    pub name: str
+    pub data: str
+}
+
+pub struct HyprClient {
+    pub sock_cmd: str
+    pub sock_evt: str
+    pub available: bool
+    priv evt_fd: Option<std.os.Fd>
+    priv evt_buf: str
+}
+
+pub fn HyprClient.new() -> HyprClient {
+    HyprClient {
+        sock_cmd: ""
+        sock_evt: ""
+        available: false
+        evt_fd: Option.None
+        evt_buf: ""
+    }
+}
+
+pub fn HyprClient.close(move hc: HyprClient) needs { std.sys.Net } {
+    if move hc.evt_fd is .Some(fd) {
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// Stateless command/query dispatch over Hyprland's `.socket.sock` (no retained linear FD).
+pub fn hypr_request_sock(sock_cmd: str, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    if sock_cmd.is_empty() { return .None }
+    try {
+        let fd = std.sys.Unix.connect(sock_cmd)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes: [u8] = payload
+        std.sys.Net.send(fd, bytes)?
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = std.sys.Net.recv_upto(fd, mut buf, 262144u64)?
+        Option.Some(buf.to_str()?)
+    } catch {
+        _ => Option.None
+    }
+}
+
+pub fn hypr_dispatch_sock(sock_cmd: str, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    if sock_cmd.is_empty() || cmd.is_empty() { return false }
+    let wire = if cmd.starts_with("dispatch ") || cmd.starts_with("keyword ") || cmd.starts_with("reload") {
+        cmd.clone()
+    } else {
+        "dispatch ${cmd}"
+    }
+    hypr_request_sock(sock_cmd, wire) is .Some(_)
+}
+
+/// Discovers Hyprland sockets from `$HYPRLAND_INSTANCE_SIGNATURE` + `$XDG_RUNTIME_DIR`.
+pub fn HyprClient.init(mut hc: HyprClient) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else {
+        hc.available = false
+        return
+    }
+    let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
+    let base = "$xdg/hypr/$sig"
+    let s1 = "$base/.socket.sock"
+    let s2 = "$base/.socket2.sock"
+    if std.sys.Fs.exists(s1) ?? false {
+        hc.sock_cmd = move s1
+        hc.sock_evt = move s2
+        hc.available = true
+    } else {
+        let fb = "/tmp/hypr/$sig/.socket.sock"
+        if std.sys.Fs.exists(fb) ?? false {
+            hc.sock_cmd = move fb
+            hc.sock_evt = "/tmp/hypr/$sig/.socket2.sock"
+            hc.available = true
+        }
+    }
+}
+
+/// Opens the non-blocking `.socket2.sock` event stream if available.
+pub fn HyprClient.connect_events(mut hc: HyprClient) needs { std.sys.Unix, std.sys.Net } {
+    if !hc.available || hc.sock_evt.is_empty() || hc.evt_fd is .Some(_) { return }
+    try {
+        let fd = std.sys.Unix.connect(hc.sock_evt)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let prev = std.mem.replace(mut hc.evt_fd, Option.Some(move fd))
+        if move prev is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+    } catch {
+        _ => {}
+    }
+}
+
+/// Sends a raw query or command (e.g., `"j/workspaces"`, `"dispatch workspace 2"`) to `.socket.sock`.
+pub fn HyprClient.request(hc: HyprClient, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    if !hc.available || hc.sock_cmd.is_empty() { return .None }
+    try {
+        let fd = std.sys.Unix.connect(hc.sock_cmd)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes: [u8] = payload
+        std.sys.Net.send(fd, bytes)?
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = std.sys.Net.recv_upto(fd, mut buf, 262144u64)?
+        Option.Some(buf.to_str()?)
+    } catch {
+        _ => Option.None
+    }
+}
+
+/// Dispatches a Hyprland command (`Hyprland.dispatch(cmd)` -> `"dispatch <cmd>"`).
+pub fn HyprClient.dispatch(hc: HyprClient, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net } {
+    if !hc.available || cmd.is_empty() { return false }
+    let wire = if cmd.starts_with("dispatch ") || cmd.starts_with("keyword ") || cmd.starts_with("reload") {
+        cmd.clone()
+    } else {
+        "dispatch ${cmd}"
+    }
+    hc.request(wire) is .Some(_)
+}
+
+/// Parses a single Hyprland `.socket2.sock` event line (`EVENT>>DATA`).
+pub fn parse_event_line(line: str) -> Option<HyprEvent> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let sep_opt: Option<u64> = try trimmed.find(">>")
+    let .Some(idx) = sep_opt else { return .None }
+    let name = trimmed[0u64..idx].clone()
+    let data = trimmed[(idx + 2u64)..trimmed.len()].clone()
+    .Some(HyprEvent { name: move name, data: move data })
+}
+
+/// Non-blocking drain of pending events from `.socket2.sock`.
+pub fn HyprClient.poll_events(mut hc: HyprClient) -> Vec<HyprEvent> needs { std.sys.Net } {
+    let out: Vec<HyprEvent> = Vec.new()
+    if hc.evt_fd is .Some(fd) {
+        let tmp = std.bytes.Bytes.with_capacity(2048u64)
+        let got: Option<u64> = try std.sys.Net.recv_upto(fd, mut tmp, 16384u64)
+        if got is .Some(n) && n > 0u64 {
+            let chunk = tmp.to_str() ?? ""
+            hc.evt_buf.push(chunk)
+        }
+        // Extract complete newline-delimited events
+        while true {
+            let nl_opt: Option<u64> = try hc.evt_buf.find("\n")
+            let .Some(nl) = nl_opt else { break }
+            let ln = hc.evt_buf[0u64..nl].clone()
+            hc.evt_buf = hc.evt_buf[(nl + 1u64)..hc.evt_buf.len()].clone()
+            if parse_event_line(ln) is .Some(ev) {
+                out.push(move ev)
+            }
+        }
+    }
+    out
+}
+
+test "Hyprland event line parser decodes real socket2.sock events cleanly" {
+    let e1 = parse_event_line("workspace>>3")
+    assert e1 is .Some(_)
+    if e1 is .Some(ev) {
+        assert ev.name == "workspace"
+        assert ev.data == "3"
+    }
+    let e2 = parse_event_line("activewindow>>firefox,OSmund Docs — Mozilla Firefox")
+    assert e2 is .Some(_)
+    if e2 is .Some(ev) {
+        assert ev.name == "activewindow"
+        assert ev.data == "firefox,OSmund Docs — Mozilla Firefox"
+    }
+    let e3 = parse_event_line("focusedmon>>DP-1,2")
+    assert e3 is .Some(_)
+    if e3 is .Some(ev) {
+        assert ev.name == "focusedmon"
+        assert ev.data == "DP-1,2"
+    }
+}

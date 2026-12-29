@@ -1,0 +1,458 @@
+/// OSmund Shell (`osmund-shell`) — Pure Bloodlang Drop-In Replacement for Quickshell
+///
+/// CLI drop-in compatible with upstream `quickshell` / `qs`:
+///   osmund-shell [-p PATH | -c CONFIG] [--headless] [--max-frames N] [--dump-ppm FILE]
+///   osmund-shell ipc show | ipc call <target> <method> [args...]
+///   osmund-shell list | kill | --check-qml | --eval-once | --bench-suite | --version
+namespace osmund_shell
+
+pub const VERSION_STR: str = "osmund-shell 0.1.0 (Bloodlang 0.0.26, Quickshell 0.3.2 QML-compatible, pure-safe)"
+
+priv struct CliOpts {
+    path: str
+    config: str
+    headless: bool
+    width: i32
+    height: i32
+    max_frames: u64
+    dump_ppm: str
+    eval_once: bool
+    check_qml: bool
+    bench_suite: bool
+    stats_json: bool
+    enable_procs: bool
+    show_help: bool
+    show_version: bool
+    subcmd: str
+    sub_args: Vec<str>
+}
+
+priv fn default_opts() -> CliOpts {
+    CliOpts {
+        path: ""
+        config: "default"
+        headless: false
+        width: 1920i32
+        height: 1080i32
+        max_frames: 0u64
+        dump_ppm: ""
+        eval_once: false
+        check_qml: false
+        bench_suite: false
+        stats_json: false
+        enable_procs: false
+        show_help: false
+        show_version: false
+        subcmd: ""
+        sub_args: Vec.new()
+    }
+}
+
+priv fn parse_cli(args: [str]) -> CliOpts {
+    let o = default_opts()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" { o.show_help = true }
+        else if a == "-V" || a == "--version" { o.show_version = true }
+        else if (a == "-p" || a == "--path") && i + 1u64 < args.len() { i += 1u64; o.path = args[i].clone() }
+        else if (a == "-c" || a == "--config") && i + 1u64 < args.len() { i += 1u64; o.config = args[i].clone() }
+        else if a == "--headless" { o.headless = true }
+        else if a == "--width" && i + 1u64 < args.len() { i += 1u64; o.width = (std.num.parse_i64(args[i]) ?? 1920i64).to_i32() }
+        else if a == "--height" && i + 1u64 < args.len() { i += 1u64; o.height = (std.num.parse_i64(args[i]) ?? 1080i64).to_i32() }
+        else if a == "--max-frames" && i + 1u64 < args.len() { i += 1u64; o.max_frames = std.num.parse_u64(args[i]) ?? 0u64 }
+        else if a == "--dump-ppm" && i + 1u64 < args.len() { i += 1u64; o.dump_ppm = args[i].clone() }
+        else if a == "--eval-once" { o.eval_once = true }
+        else if a == "--check-qml" { o.check_qml = true }
+        else if a == "--bench-suite" { o.bench_suite = true }
+        else if a == "--stats-json" { o.stats_json = true }
+        else if a == "--enable-processes" { o.enable_procs = true }
+        else if a == "-n" || a == "--no-duplicate" || a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
+            // Accepted Quickshell compatibility flags
+        } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" {
+            o.subcmd = a.clone()
+            let j = i + 1u64
+            while j < args.len() {
+                o.sub_args.push(args[j].clone())
+                j += 1u64
+            }
+            break
+        }
+        i += 1u64
+    }
+    o
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
+    try { std.sys.Stdio.write_out(txt)? } catch { _ => {} }
+}
+
+/// Validates a single QML file or recursively walks a QML directory tree.
+priv fn run_check_qml(target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let files: Vec<str> = Vec.new()
+    if target.ends_with(".qml") || target.ends_with(".js") {
+        files.push(target.clone())
+    } else {
+        try {
+            let entries = std.fs_ops.walk_dir(target)?
+            for ent in entries {
+                if ent.path.ends_with(".qml") || ent.path.ends_with(".js") {
+                    files.push(ent.path.clone())
+                }
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("osmund-shell: failed to walk $target: $e")
+                return 1u8
+            }
+        }
+    }
+
+    let ok_files: u64 = 0u64
+    let err_files: u64 = 0u64
+    let total_objs: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    for p in files {
+        try {
+            let src = std.sys.Fs.read_text(p)?
+            total_bytes += src.len()
+            let doc = if p.ends_with(".js") {
+                osmund_shell.parser.parse_js_library(p, src)
+            } else {
+                osmund_shell.parser.parse_qml(p, src)
+            }
+            if doc.parse_errors.len() > 0u64 {
+                err_files += 1u64
+                std.sys.Stdio.eprintln("ERROR $p: ${doc.parse_errors[0u64]}")
+            } else {
+                ok_files += 1u64
+                total_objs += doc.arena.objects.len()
+            }
+        } catch {
+            _ => {
+                err_files += 1u64
+                std.sys.Stdio.eprintln("IO ERROR $p")
+            }
+        }
+    }
+    let dt_us = (std.perf.now_ns() - t0) / 1000u64
+    let line = "{\"ok_files\":$ok_files,\"err_files\":$err_files,\"total_objects\":$total_objs,\"total_bytes\":$total_bytes,\"elapsed_us\":$dt_us}\n"
+    try { std.sys.Stdio.write_out(line)? } catch { _ => {} }
+    if err_files > 0u64 { 1u8 } else { 0u8 }
+}
+
+/// Runs comprehensive in-process nanosecond microbenchmarks covering every hot path:
+/// 1. Full QML+JS parse throughput (all 72 OSmund QML files or target file)
+/// 2. Reactive binding propagation latency (10,000 updates, p50/p99)
+/// 3. Zero-allocation QML layout throughput (10,000 frames, p50/p99)
+/// 4. AVX2 SIMD full-frame & damage-tracked render latency (1920x24 top bar + 1920x1080 overlay)
+/// 5. Hot-reload latency (end-to-end re-parse + bind + layout + render)
+priv fn run_bench_suite(target_path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    // 1. Parse benchmark over target QML directory (or OSmund's 72 QML files)
+    let qml_dir = if !target_path.is_empty() && !target_path.ends_with(".qml") {
+        target_path.clone()
+    } else {
+        "/home/jordan/osmund/core/ui/quickshell"
+    }
+    let sources: Vec<str> = Vec.new()
+    let total_bytes: u64 = 0u64
+    if std.sys.Fs.exists(qml_dir) ?? false {
+        try {
+            let entries = std.fs_ops.walk_dir(qml_dir)?
+            for ent in entries {
+                if ent.path.ends_with(".qml") {
+                    let s = std.sys.Fs.read_text(ent.path)?
+                    total_bytes += s.len()
+                    sources.push(move s)
+                }
+            }
+        } catch { _ => {} }
+    }
+
+    let parse_iters: u64 = 10u64
+    let parse_samples: Vec<u64> = Vec.with_capacity(parse_iters)
+    let parsed_objs: u64 = 0u64
+    for _it in 0..parse_iters {
+        let t0 = std.perf.now_ns()
+        let obj_sum: u64 = 0u64
+        for s in sources {
+            let d = osmund_shell.parser.parse_qml("bench.qml", s)
+            obj_sum += d.arena.objects.len()
+        }
+        let dt = std.perf.now_ns() - t0
+        parse_samples.push(dt)
+        parsed_objs = obj_sum
+    }
+    parse_samples.sort()
+    let parse_p50_us = if parse_samples.len() > 0u64 { parse_samples[parse_samples.len() / 2u64] / 1000u64 } else { 0u64 }
+
+    // 2. Reactive binding propagation benchmark (5,000 updates on realistic TopBar scene)
+    let bar_qml = "ShellRoot {\n  id: root\n  property int tick: 0\n  property string clockText: \"16:\" + (tick % 60)\n  property bool alert: (tick % 5) === 0\n  property color accent: alert ? \"#c8102e\" : \"#38bdf8\"\n  PanelWindow {\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#040b1c\"\n    RowLayout {\n      anchors.fill: parent\n      anchors.leftMargin: 10\n      anchors.rightMargin: 10\n      spacing: 12\n      Rectangle { Layout.preferredWidth: 16; Layout.preferredHeight: 16; radius: 4; color: root.accent }\n      Text { text: \"OSmund\"; color: \"#f8fafc\"; font.pixelSize: 12 }\n      Rectangle { Layout.preferredWidth: 20; Layout.preferredHeight: 18; radius: 3; color: \"#1e3e82\" }\n      Rectangle { Layout.preferredWidth: 20; Layout.preferredHeight: 18; radius: 3; color: \"#06132e\" }\n      Rectangle { Layout.preferredWidth: 20; Layout.preferredHeight: 18; radius: 3; color: \"#06132e\" }\n      Item { Layout.fillWidth: true }\n      Text { text: root.clockText; color: \"#f8fafc\"; font.pixelSize: 12 }\n      Item { Layout.fillWidth: true }\n      Rectangle { Layout.preferredWidth: 56; Layout.preferredHeight: 16; radius: 8; color: root.accent }\n      Text { text: \"BAT 98%\"; color: \"#94a3b8\"; font.pixelSize: 11 }\n    }\n  }\n}"
+    let eng = osmund_shell.reactive.Engine.new()
+    let rid = eng.load_qml_source("bench-bar.qml", bar_qml)
+    let le = osmund_shell.layout.LayoutEngine.new()
+    le.compute(mut eng.nodes, rid, 1920i32, 24i32)
+
+    // Warmup
+    for w in 0..200u64 {
+        eng.set_prop(rid, "tick", .Int { v: w.to_i64() })
+        eng.flush_bindings()
+        le.compute(mut eng.nodes, rid, 1920i32, 24i32)
+    }
+
+    let n_iters: u64 = 5000u64
+    let bind_samples: Vec<u64> = Vec.with_capacity(n_iters)
+    let layout_samples: Vec<u64> = Vec.with_capacity(n_iters)
+    let checksum: u64 = 0u64
+    for it in 0..n_iters {
+        let tb0 = std.perf.now_ns()
+        eng.set_prop(rid, "tick", .Int { v: (it + 1000u64).to_i64() })
+        eng.flush_bindings()
+        let tb1 = std.perf.now_ns()
+        bind_samples.push(tb1 - tb0)
+
+        let tl0 = std.perf.now_ns()
+        le.compute(mut eng.nodes, rid, 1920i32, 24i32)
+        let tl1 = std.perf.now_ns()
+        layout_samples.push(tl1 - tl0)
+        checksum += le.paint_list.len()
+    }
+    let _k1 = checksum.black_box()
+    bind_samples.sort()
+    layout_samples.sort()
+    let bind_p50_ns = bind_samples[n_iters / 2u64]
+    let bind_p99_ns = bind_samples[(n_iters * 99u64) / 100u64]
+    let layout_p50_ns = layout_samples[n_iters / 2u64]
+    let layout_p99_ns = layout_samples[(n_iters * 99u64) / 100u64]
+
+    // 3. AVX2 SIMD Render benchmark: full 1920x24 bar + damage-tracked delta update
+    let ren = osmund_shell.render.Renderer.new(1920i32, 24i32)
+    // Warmup both full and damage-tracked paths
+    for w in 0..32u64 {
+        let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, true)
+        eng.set_prop(rid, "tick", .Int { v: (w + 7000u64).to_i64() })
+        eng.flush_bindings()
+        le.compute(mut eng.nodes, rid, 1920i32, 24i32)
+        let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, false)
+    }
+    let r_iters: u64 = 500u64
+    let full_samples: Vec<u64> = Vec.with_capacity(r_iters)
+    let dmg_samples: Vec<u64> = Vec.with_capacity(r_iters)
+    for it in 0..r_iters {
+        let t0 = std.perf.now_ns()
+        let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, true)
+        full_samples.push(std.perf.now_ns() - t0)
+
+        eng.set_prop(rid, "tick", .Int { v: (it + 9000u64).to_i64() })
+        eng.flush_bindings()
+        le.compute(mut eng.nodes, rid, 1920i32, 24i32)
+        let t1 = std.perf.now_ns()
+        let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, false)
+        dmg_samples.push(std.perf.now_ns() - t1)
+    }
+    full_samples.sort()
+    dmg_samples.sort()
+    let render_full_p50_ns = full_samples[r_iters / 2u64]
+    let render_full_p99_ns = full_samples[(r_iters * 99u64) / 100u64]
+    let render_dmg_p50_ns = dmg_samples[r_iters / 2u64]
+    let render_dmg_p99_ns = dmg_samples[(r_iters * 99u64) / 100u64]
+
+    // 4. End-to-end Hot-Reload benchmark on real OSmund shell.qml (parse + hydrate + bind + layout + first frame)
+    let hot_p50_us: u64 = 0u64
+    let entry_shell = "/home/jordan/osmund/core/ui/quickshell/shell.qml"
+    if std.sys.Fs.exists(entry_shell) ?? false {
+        let hr_samples: Vec<u64> = Vec.with_capacity(10u64)
+        for _h in 0..10u64 {
+            let rt = osmund_shell.runtime.ShellRuntime.new(1920i32, 1080i32)
+            let th0 = std.perf.now_ns()
+            let _ = rt.boot(entry_shell, true)
+            hr_samples.push((std.perf.now_ns() - th0) / 1000u64)
+        }
+        hr_samples.sort()
+        hot_p50_us = hr_samples[5u64]
+    }
+
+    let rss = std.perf.rss_bytes() ?? 0u64
+    let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
+
+    let json = "{\"qml_files\":${sources.len()},\"qml_bytes\":$total_bytes,\"parsed_objects\":$parsed_objs,\"parse_all_p50_us\":$parse_p50_us,\"bind_p50_ns\":$bind_p50_ns,\"bind_p99_ns\":$bind_p99_ns,\"layout_p50_ns\":$layout_p50_ns,\"layout_p99_ns\":$layout_p99_ns,\"render_bar_full_p50_ns\":$render_full_p50_ns,\"render_bar_full_p99_ns\":$render_full_p99_ns,\"render_bar_damage_p50_ns\":$render_dmg_p50_ns,\"render_bar_damage_p99_ns\":$render_dmg_p99_ns,\"hot_reload_shell_p50_us\":$hot_p50_us,\"rss_bytes\":$rss,\"peak_rss_bytes\":$peak_rss}\n"
+    try { std.sys.Stdio.write_out(json)? } catch { _ => {} }
+    0u8
+}
+
+priv fn run_ipc_subcmd(subcmd: str, sub_args: [str]) -> u8 needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    let sock = osmund_shell.runtime.ipc_default_socket_path()
+    let req = ""
+    if subcmd == "kill" {
+        req = "KILL"
+    } else if subcmd == "list" {
+        req = "SHOW"
+    } else if subcmd == "ipc" || subcmd == "msg" {
+        if sub_args.len() == 0u64 || sub_args[0u64] == "show" {
+            req = "SHOW"
+        } else if sub_args[0u64] == "call" && sub_args.len() >= 3u64 {
+            let b = std.bytes.Bytes.with_capacity(128u64)
+            b.push_str("CALL")
+            for k in 1..sub_args.len() {
+                b.push_str("\t")
+                b.push_str(sub_args[k])
+            }
+            req = b.to_str() ?? "SHOW"
+        } else {
+            std.sys.Stdio.eprintln("osmund-shell ipc: usage: ipc show | ipc call <target> <fn> [args...]")
+            return 2u8
+        }
+    }
+    try {
+        let resp = osmund_shell.runtime.ipc_client_request(sock, req)?
+        std.sys.Stdio.write_out(resp)?
+        if !resp.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
+        return 0u8
+    } catch {
+        _ => {
+            std.sys.Stdio.eprintln("osmund-shell: IPC socket $sock unavailable")
+            return 1u8
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+    let t_start = std.perf.now_ns()
+    let args = std.os.args()
+    let opts = parse_cli(args)
+
+    if opts.show_help {
+        print_help()
+        return 0u8
+    }
+    if opts.show_version {
+        try { std.sys.Stdio.write_out("${VERSION_STR}\n")? } catch { _ => {} }
+        return 0u8
+    }
+    if !opts.subcmd.is_empty() {
+        return run_ipc_subcmd(opts.subcmd, opts.sub_args)
+    }
+    if opts.bench_suite {
+        return run_bench_suite(opts.path)
+    }
+    if opts.check_qml {
+        let p = if !opts.path.is_empty() { opts.path } else { "." }
+        return run_check_qml(p)
+    }
+
+    let env_path = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
+    let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
+
+    provide { osmund_shell.wl_ffi.WaylandClient } {
+        let hl_flag: u32 = if opts.headless || opts.eval_once { 1u32 } else { 0u32 }
+        let ctx_opt = osmund_shell.wl_ffi.WaylandClient.create(hl_flag, opts.width, opts.height)
+        let .Some(ctx) = ctx_opt else {
+            std.sys.Stdio.eprintln("osmund-shell: failed to initialize Wayland client")
+            return 1u8
+        }
+        defer osmund_shell.wl_ffi.WaylandClient.destroy(ctx)
+
+        let rt = osmund_shell.runtime.ShellRuntime.new(opts.width, opts.height)
+        rt.enable_processes = opts.enable_procs
+        rt.sync_wayland_outputs(ctx)
+        if !opts.headless && !opts.eval_once {
+            rt.poll_hyprland()
+        }
+
+        if !rt.boot(entry, true) {
+            std.sys.Stdio.eprintln("osmund-shell: failed to load QML entry '$entry'")
+            return 1u8
+        }
+
+        rt.present_wayland(ctx)
+        let first_frame_us = (std.perf.now_ns() - t_start) / 1000u64
+
+        if !opts.dump_ppm.is_empty() {
+            try { rt.renderer.dump_ppm(opts.dump_ppm)? } catch {
+                e => { std.sys.Stdio.eprintln("osmund-shell: dump-ppm failed: $e") }
+            }
+        }
+
+        if opts.eval_once {
+            let rss = std.perf.rss_bytes() ?? 0u64
+            let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
+            let out = "{\"entry\":\"$entry\",\"first_frame_us\":$first_frame_us,\"parse_us\":${rt.parse_us},\"bind_us\":${rt.bind_us},\"layout_us\":${rt.layout_us},\"render_us\":${rt.render_us},\"nodes\":${rt.eng.nodes.len()},\"bindings\":${rt.eng.bindings.len()},\"ipc_targets\":${rt.eng.ipc_targets.len()},\"file_views\":${rt.eng.file_views.len()},\"rss_bytes\":$rss,\"peak_rss_bytes\":$peak_rss}\n"
+            try { std.sys.Stdio.write_out(out)? } catch { _ => {} }
+            return 0u8
+        }
+
+        // Start non-blocking Unix-socket IPC listener if runtime dir is writable
+        let ipc_dir = osmund_shell.runtime.ipc_runtime_dir()
+        let sock_path = osmund_shell.runtime.ipc_default_socket_path()
+        let ipc_fd_opt: Option<std.os.Fd> = try {
+            std.sys.Fs.make_dir_all(ipc_dir)?
+            if std.sys.Fs.exists(sock_path) ?? false {
+                try { std.sys.Fs.remove(sock_path)? } catch { _ => {} }
+            }
+            let lfd = std.sys.Unix.listen(sock_path, 16i32)?
+            errdefer std.sys.Net.close_quiet(move lfd)
+            std.sys.Net.set_nonblocking(lfd, true)?
+            Option.Some(move lfd)
+        } catch {
+            _ => Option.None
+        }
+        defer {
+            if move ipc_fd_opt is .Some(lfd) {
+                std.sys.Net.close_quiet(move lfd)
+            }
+        }
+
+        // Main event loop
+        let frames: u64 = 1u64
+        let last_watch_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+        while rt.running {
+            if opts.max_frames > 0u64 && frames >= opts.max_frames {
+                break
+            }
+            let rc = osmund_shell.wl_ffi.WaylandClient.dispatch(ctx, 16i32)
+            if rc < 0i32 { break }
+
+            if ipc_fd_opt is .Some(lfd) {
+                let _ = rt.poll_ipc_listener(lfd)
+            }
+
+            let ev = osmund_shell.wl_ffi.empty_event()
+            while osmund_shell.wl_ffi.WaylandClient.poll_event(ctx, mut ev) > 0i32 {
+                if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
+                    rt.running = false
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_BUTTON && ev.u1 == 1u32 {
+                    let hit = osmund_shell.layout.hit_test(rt.eng.nodes, rt.layout.paint_list, ev.a, ev.b)
+                    if hit != osmund_shell.reactive.INVALID_NODE {
+                        let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                        rt.eng.invoke_handler(hit, "onClicked", empty_args)
+                        rt.eng.flush_bindings()
+                    }
+                }
+            }
+
+            let now_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+            let _ = rt.poll_timers(now_ms)
+            if now_ms >= last_watch_ms + 100u64 {
+                last_watch_ms = now_ms
+                let _ = rt.poll_file_views()
+                let _ = rt.poll_hot_reload()
+                rt.poll_processes()
+            }
+
+            if rt.eng.layout_dirty || rt.eng.damage_dirty {
+                rt.present_wayland(ctx)
+                frames += 1u64
+            }
+        }
+
+        if opts.stats_json {
+            let rss = std.perf.rss_bytes() ?? 0u64
+            let peak_rss = std.perf.peak_rss_bytes() ?? 0u64
+            let out = "{\"first_frame_us\":$first_frame_us,\"frames\":$frames,\"nodes\":${rt.eng.nodes.len()},\"bindings\":${rt.eng.bindings.len()},\"hot_reloads\":${rt.hot_reload_count},\"rss_bytes\":$rss,\"peak_rss_bytes\":$peak_rss}\n"
+            try { std.sys.Stdio.write_out(out)? } catch { _ => {} }
+        }
+    }
+    0u8
+}

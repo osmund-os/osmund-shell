@@ -1,0 +1,7 @@
+build/
+csrc/gen/
+.blood/
+*.ppm
+*.profraw
+*.profdata
+__pycache__/

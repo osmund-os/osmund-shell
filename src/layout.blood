@@ -1,0 +1,433 @@
+/// OSmund Shell — Zero-Allocation QML Layout Engine
+///
+/// Computes absolute pixel geometry for `PanelWindow`, `PopupWindow`, `FloatingWindow`,
+/// `RowLayout`, `ColumnLayout`, `GridLayout`, `Row`, `Column`, `Flow`, and QML `anchors`.
+/// Uses pre-allocated scratch stacks and inline `SceneNode` fields so steady-state layout
+/// recomputation performs ZERO heap allocations (compiler-verified via `@budget`).
+namespace osmund_shell.layout
+
+@derive(Copy, Eq, Show)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn Rect.empty() -> Rect {
+    Rect { x: 0i32, y: 0i32, w: 0i32, h: 0i32 }
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.w <= 0i32 || r.h <= 0i32
+}
+
+pub fn Rect.contains(r: Rect, px: i32, py: i32) -> bool {
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    if a.is_empty() || b.is_empty() { return false }
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+pub fn Rect.union_rect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = std.num.min(a.x, b.x)
+    let y0 = std.num.min(a.y, b.y)
+    let x1 = std.num.max(a.x + a.w, b.x + b.w)
+    let y1 = std.num.max(a.y + a.h, b.y + b.h)
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+@derive(Copy, Eq)
+priv struct WalkEntry {
+    node_id: u32
+    parent_x: i32
+    parent_y: i32
+    parent_w: i32
+    parent_h: i32
+    parent_vis: bool
+    assigned_pos: bool
+}
+
+pub struct LayoutEngine {
+    pub paint_list: Vec<u32>
+    priv stack: Vec<WalkEntry>
+    pub runs: u64
+    pub total_ns: u64
+    pub max_ns: u64
+}
+
+pub fn LayoutEngine.new() -> LayoutEngine {
+    LayoutEngine {
+        paint_list: Vec.with_capacity(512u64)
+        stack: Vec.with_capacity(512u64)
+        runs: 0u64
+        total_ns: 0u64
+        max_ns: 0u64
+    }
+}
+
+@inline
+priv fn node_intrinsic_w(n: osmund_shell.reactive.SceneNode) -> i32 {
+    if n.layout_pref_w >= 0.0 { return n.layout_pref_w.to_i32() }
+    if n.has_explicit_w { return n.w.to_i32() }
+    if n.implicit_w > 0.0 { return n.implicit_w.to_i32() }
+    if n.kind == .Text {
+        let px = if n.font_px > 0i32 { n.font_px } else { 13i32 }
+        return ((n.text.len().to_i32() * px * 62i32) / 100i32)
+    }
+    0i32
+}
+
+@inline
+priv fn node_intrinsic_h(n: osmund_shell.reactive.SceneNode) -> i32 {
+    if n.layout_pref_h >= 0.0 { return n.layout_pref_h.to_i32() }
+    if n.has_explicit_h { return n.h.to_i32() }
+    if n.implicit_h > 0.0 { return n.implicit_h.to_i32() }
+    if n.kind == .Text {
+        let px = if n.font_px > 0i32 { n.font_px } else { 13i32 }
+        return (px * 135i32) / 100i32
+    }
+    0i32
+}
+
+@inline
+priv fn is_visual_kind(k: osmund_shell.reactive.NodeKind) -> bool {
+    match k {
+        .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle | .Text | .Image | .Canvas | .TextInput => true
+        _ => false
+    }
+}
+
+@inline
+priv fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
+    match k {
+        .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
+        | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation => true
+        _ => false
+    }
+}
+
+/// Computes layout geometry for the entire tree rooted at `root_id` inside `(vp_w, vp_h)`.
+/// Zero heap allocations once `paint_list` and `stack` have capacity!
+pub fn LayoutEngine.compute(
+    mut le: LayoutEngine,
+    mut nodes: [osmund_shell.reactive.SceneNode],
+    root_id: u32,
+    vp_w: i32,
+    vp_h: i32,
+) {
+    let t0 = std.perf.now_ns()
+    le.paint_list.clear()
+    le.stack.clear()
+    if root_id == osmund_shell.reactive.INVALID_NODE || root_id.to_u64() >= nodes.len() {
+        return
+    }
+
+    le.stack.push(WalkEntry {
+        node_id: root_id
+        parent_x: 0i32
+        parent_y: 0i32
+        parent_w: vp_w
+        parent_h: vp_h
+        parent_vis: true
+        assigned_pos: false
+    })
+
+    while le.stack.len() > 0u64 {
+        let entry = le.stack.pop() ?? WalkEntry {
+            node_id: osmund_shell.reactive.INVALID_NODE
+            parent_x: 0i32, parent_y: 0i32, parent_w: 0i32, parent_h: 0i32
+            parent_vis: false, assigned_pos: false
+        }
+        let ni = entry.node_id.to_u64()
+        if ni >= nodes.len() { continue }
+
+        let kind = nodes[ni].kind
+        if is_non_layout_item(kind) {
+            nodes[ni].computed_visible = false
+            continue
+        }
+
+        let vis = entry.parent_vis && nodes[ni].visible
+        nodes[ni].computed_visible = vis
+        if !vis { continue }
+
+        // Resolve node box (unless already placed by parent RowLayout/ColumnLayout/Row/Column)
+        if !entry.assigned_pos {
+            let m_all = nodes[ni].anchor_margin.to_i32()
+            let m_l = if nodes[ni].anchor_left_m != 0.0 { nodes[ni].anchor_left_m.to_i32() } else { m_all }
+            let m_r = if nodes[ni].anchor_right_m != 0.0 { nodes[ni].anchor_right_m.to_i32() } else { m_all }
+            let m_t = if nodes[ni].anchor_top_m != 0.0 { nodes[ni].anchor_top_m.to_i32() } else { m_all }
+            let m_b = if nodes[ni].anchor_bottom_m != 0.0 { nodes[ni].anchor_bottom_m.to_i32() } else { m_all }
+            let anc = nodes[ni].anchors_mask
+
+            let x = entry.parent_x + nodes[ni].x.to_i32()
+            let y = entry.parent_y + nodes[ni].y.to_i32()
+            let w = node_intrinsic_w(nodes[ni])
+            let h = node_intrinsic_h(nodes[ni])
+
+            if kind == .ShellRoot || kind == .Scope || kind == .Variants {
+                x = entry.parent_x
+                y = entry.parent_y
+                w = entry.parent_w
+                h = entry.parent_h
+            } else if kind == .PanelWindow {
+                let has_l = (anc & osmund_shell.reactive.ANC_LEFT) != 0u32
+                let has_r = (anc & osmund_shell.reactive.ANC_RIGHT) != 0u32
+                let has_t = (anc & osmund_shell.reactive.ANC_TOP) != 0u32
+                let has_b = (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32
+                if has_l && has_r {
+                    x = m_l
+                    w = std.num.max(vp_w - m_l - m_r, 1i32)
+                } else if has_r {
+                    if w <= 0i32 { w = 340i32 }
+                    x = vp_w - w - m_r
+                } else if has_l {
+                    if w <= 0i32 { w = 340i32 }
+                    x = m_l
+                } else {
+                    if w <= 0i32 { w = vp_w }
+                    x = (vp_w - w) / 2i32
+                }
+                if has_t && has_b {
+                    y = m_t
+                    h = std.num.max(vp_h - m_t - m_b, 1i32)
+                } else if has_b {
+                    if h <= 0i32 { h = 48i32 }
+                    y = vp_h - h - m_b
+                } else if has_t {
+                    if h <= 0i32 { h = 24i32 }
+                    y = m_t
+                } else {
+                    if h <= 0i32 { h = vp_h }
+                    y = (vp_h - h) / 2i32
+                }
+            } else if (anc & osmund_shell.reactive.ANC_FILL) != 0u32 {
+                x = entry.parent_x + m_l
+                y = entry.parent_y + m_t
+                w = std.num.max(entry.parent_w - m_l - m_r, 0i32)
+                h = std.num.max(entry.parent_h - m_t - m_b, 0i32)
+            } else if (anc & osmund_shell.reactive.ANC_CENTER_IN) != 0u32 {
+                x = entry.parent_x + (entry.parent_w - w) / 2i32
+                y = entry.parent_y + (entry.parent_h - h) / 2i32
+            } else {
+                let has_l = (anc & osmund_shell.reactive.ANC_LEFT) != 0u32
+                let has_r = (anc & osmund_shell.reactive.ANC_RIGHT) != 0u32
+                let has_t = (anc & osmund_shell.reactive.ANC_TOP) != 0u32
+                let has_b = (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32
+                if has_l && has_r {
+                    x = entry.parent_x + m_l
+                    w = std.num.max(entry.parent_w - m_l - m_r, 0i32)
+                } else if has_l {
+                    x = entry.parent_x + m_l
+                } else if has_r {
+                    x = entry.parent_x + entry.parent_w - w - m_r
+                } else if (anc & osmund_shell.reactive.ANC_HCENTER) != 0u32 {
+                    x = entry.parent_x + (entry.parent_w - w) / 2i32
+                }
+                if has_t && has_b {
+                    y = entry.parent_y + m_t
+                    h = std.num.max(entry.parent_h - m_t - m_b, 0i32)
+                } else if has_t {
+                    y = entry.parent_y + m_t
+                } else if has_b {
+                    y = entry.parent_y + entry.parent_h - h - m_b
+                } else if (anc & osmund_shell.reactive.ANC_VCENTER) != 0u32 {
+                    y = entry.parent_y + (entry.parent_h - h) / 2i32
+                }
+            }
+
+            nodes[ni].abs_x = x
+            nodes[ni].abs_y = y
+            nodes[ni].comp_w = std.num.max(w, 0i32)
+            nodes[ni].comp_h = std.num.max(h, 0i32)
+        }
+
+        let cur_x = nodes[ni].abs_x
+        let cur_y = nodes[ni].abs_y
+        let cur_w = nodes[ni].comp_w
+        let cur_h = nodes[ni].comp_h
+
+        if is_visual_kind(kind) && cur_w > 0i32 && cur_h > 0i32 {
+            le.paint_list.push(entry.node_id)
+        }
+
+        let n_ch = nodes[ni].children.len()
+        if n_ch == 0u64 { continue }
+
+        // Container-specific child layout: RowLayout / Row / ColumnLayout / Column / Flow
+        if kind == .RowLayout || kind == .Row {
+            let sp = nodes[ni].spacing.to_i32()
+            let fixed_sum: i32 = 0i32
+            let fill_cnt: i32 = 0i32
+            let vis_cnt: i32 = 0i32
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || is_non_layout_item(nodes[cid].kind) { continue }
+                vis_cnt += 1i32
+                if kind == .RowLayout && nodes[cid].layout_fill_w {
+                    fill_cnt += 1i32
+                } else {
+                    let cw = node_intrinsic_w(nodes[cid])
+                    let max_w = nodes[cid].layout_max_w.to_i32()
+                    fixed_sum += std.num.min(cw, max_w)
+                }
+            }
+            let total_gaps = if vis_cnt > 1i32 { (vis_cnt - 1i32) * sp } else { 0i32 }
+            let rem_w = std.num.max(cur_w - fixed_sum - total_gaps, 0i32)
+            let fill_each = if fill_cnt > 0i32 { rem_w / fill_cnt } else { 0i32 }
+
+            let cursor_x = cur_x
+            // Assign positions in forward order, then push onto walk stack in reverse for DFS paint order
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || is_non_layout_item(nodes[cid].kind) { continue }
+                let cw = if kind == .RowLayout && nodes[cid].layout_fill_w {
+                    fill_each
+                } else {
+                    std.num.min(node_intrinsic_w(nodes[cid]), nodes[cid].layout_max_w.to_i32())
+                }
+                let ch = if kind == .RowLayout && nodes[cid].layout_fill_h {
+                    cur_h
+                } else {
+                    let ih = node_intrinsic_h(nodes[cid])
+                    if ih > 0i32 { ih } else { cur_h }
+                }
+                let cy = cur_y + (cur_h - ch) / 2i32
+                nodes[cid].abs_x = cursor_x
+                nodes[cid].abs_y = cy
+                nodes[cid].comp_w = std.num.max(cw, 0i32)
+                nodes[cid].comp_h = std.num.max(ch, 0i32)
+                cursor_x += cw + sp
+            }
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: true
+                })
+            }
+        } else if kind == .ColumnLayout || kind == .Column {
+            let sp = nodes[ni].spacing.to_i32()
+            let fixed_sum: i32 = 0i32
+            let fill_cnt: i32 = 0i32
+            let vis_cnt: i32 = 0i32
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || is_non_layout_item(nodes[cid].kind) { continue }
+                vis_cnt += 1i32
+                if kind == .ColumnLayout && nodes[cid].layout_fill_h {
+                    fill_cnt += 1i32
+                } else {
+                    fixed_sum += node_intrinsic_h(nodes[cid])
+                }
+            }
+            let total_gaps = if vis_cnt > 1i32 { (vis_cnt - 1i32) * sp } else { 0i32 }
+            let rem_h = std.num.max(cur_h - fixed_sum - total_gaps, 0i32)
+            let fill_each = if fill_cnt > 0i32 { rem_h / fill_cnt } else { 0i32 }
+
+            let cursor_y = cur_y
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || is_non_layout_item(nodes[cid].kind) { continue }
+                let ch = if kind == .ColumnLayout && nodes[cid].layout_fill_h {
+                    fill_each
+                } else {
+                    node_intrinsic_h(nodes[cid])
+                }
+                let cw = if kind == .ColumnLayout && nodes[cid].layout_fill_w {
+                    cur_w
+                } else {
+                    let iw = node_intrinsic_w(nodes[cid])
+                    if iw > 0i32 { iw } else { cur_w }
+                }
+                nodes[cid].abs_x = cur_x
+                nodes[cid].abs_y = cursor_y
+                nodes[cid].comp_w = std.num.max(cw, 0i32)
+                nodes[cid].comp_h = std.num.max(ch, 0i32)
+                cursor_y += ch + sp
+            }
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: true
+                })
+            }
+        } else {
+            // Free / anchored children (push reverse so child 0 paints first)
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: false
+                })
+            }
+        }
+    }
+
+    let dt = std.perf.now_ns() - t0
+    le.runs += 1u64
+    le.total_ns += dt
+    if dt > le.max_ns { le.max_ns = dt }
+}
+
+/// Topmost visual hit-test (reverse paint order).
+pub fn hit_test(nodes: [osmund_shell.reactive.SceneNode], paint_list: [u32], px: i32, py: i32) -> u32 {
+    let i = paint_list.len()
+    while i > 0u64 {
+        i -= 1u64
+        let nid = paint_list[i]
+        let ni = nid.to_u64()
+        if ni < nodes.len() {
+            let r = Rect { x: nodes[ni].abs_x, y: nodes[ni].abs_y, w: nodes[ni].comp_w, h: nodes[ni].comp_h }
+            if r.contains(px, py) { return nid }
+        }
+    }
+    osmund_shell.reactive.INVALID_NODE
+}
+
+// =========================================================================
+// Unit & Compiler-Enforced Zero-Allocation Budget Tests
+// =========================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn layout_zero_alloc_probe(
+    mut le: LayoutEngine,
+    mut nodes: [osmund_shell.reactive.SceneNode],
+    root_id: u32,
+) {
+    le.compute(mut nodes, root_id, 1920i32, 1080i32)
+}
+
+test "QML layout engine positions PanelWindow, RowLayout flex fill, and performs ZERO heap allocations" {
+    let src = "ShellRoot {\n  PanelWindow {\n    id: bar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#040b1c\"\n    RowLayout {\n      anchors.fill: parent\n      anchors.leftMargin: 10\n      anchors.rightMargin: 10\n      spacing: 12\n      Rectangle { Layout.preferredWidth: 16; Layout.preferredHeight: 16; color: \"#c8102e\" }\n      Text { text: \"OSmund\"; color: \"#f8fafc\"; font.pixelSize: 12 }\n      Item { Layout.fillWidth: true }\n      Text { text: \"16:30\"; color: \"#f8fafc\"; font.pixelSize: 12 }\n    }\n  }\n}"
+    let eng = osmund_shell.reactive.Engine.new()
+    let rid = eng.load_qml_source("bar.qml", src)
+    let le = LayoutEngine.new()
+    // Warm once
+    le.compute(mut eng.nodes, rid, 1920i32, 1080i32)
+    assert le.paint_list.len() >= 4u64
+    // Check PanelWindow geometry (top edge, full 1920px width, 24px height)
+    let bar_id = eng.nodes[rid.to_u64()].children[0u64]
+    assert eng.nodes[bar_id.to_u64()].comp_w == 1920i32
+    assert eng.nodes[bar_id.to_u64()].comp_h == 24i32
+    assert eng.nodes[bar_id.to_u64()].abs_y == 0i32
+
+    // Compiler-enforced @budget(max_heap_allocs: 0) check!
+    layout_zero_alloc_probe(mut le, mut eng.nodes, rid)
+    assert le.runs == 2u64
+}

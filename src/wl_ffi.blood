@@ -1,0 +1,118 @@
+/// OSmund Shell — Safe Wayland Client FFI Bridge (`zwlr_layer_shell_v1` + `xdg_wm_base` + `wl_shm`)
+/// Pure safe Bloodlang FFI: opaque `@repr(transparent)` handles and flat `@repr(C)` records.
+namespace osmund_shell.wl_ffi
+
+pub const EVT_NONE: u32 = 0u32
+pub const EVT_CONFIGURE: u32 = 1u32
+pub const EVT_CLOSED: u32 = 2u32
+pub const EVT_POINTER_ENTER: u32 = 3u32
+pub const EVT_POINTER_LEAVE: u32 = 4u32
+pub const EVT_POINTER_MOTION: u32 = 5u32
+pub const EVT_POINTER_BUTTON: u32 = 6u32
+pub const EVT_KEY: u32 = 7u32
+pub const EVT_OUTPUT_ADDED: u32 = 8u32
+pub const EVT_OUTPUT_REMOVED: u32 = 9u32
+
+pub const LAYER_BACKGROUND: u32 = 0u32
+pub const LAYER_BOTTOM: u32 = 1u32
+pub const LAYER_TOP: u32 = 2u32
+pub const LAYER_OVERLAY: u32 = 3u32
+
+pub const ANCHOR_TOP: u32 = 1u32
+pub const ANCHOR_BOTTOM: u32 = 2u32
+pub const ANCHOR_LEFT: u32 = 4u32
+pub const ANCHOR_RIGHT: u32 = 8u32
+
+pub const KB_NONE: u32 = 0u32
+pub const KB_EXCLUSIVE: u32 = 1u32
+pub const KB_ON_DEMAND: u32 = 2u32
+
+@repr(transparent) @derive(Copy)
+pub struct OssCtx {
+    priv raw: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct OssEvent {
+    pub kind: u32
+    pub surface_id: u32
+    pub a: i32
+    pub b: i32
+    pub u0: u32
+    pub u1: u32
+    pub time_ms: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct OssOutputInfo {
+    pub id: u32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale: i32
+    pub name_len: u32
+}
+
+pub fn empty_event() -> OssEvent {
+    OssEvent { kind: 0u32, surface_id: 0u32, a: 0i32, b: 0i32, u0: 0u32, u1: 0u32, time_ms: 0u64 }
+}
+
+pub fn empty_output_info() -> OssOutputInfo {
+    OssOutputInfo { id: 0u32, x: 0i32, y: 0i32, width: 1920i32, height: 1080i32, scale: 1i32, name_len: 0u32 }
+}
+
+pub extern service WaylandClient {
+    fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> = "oss_create"
+    fn destroy(ctx: OssCtx) = "oss_destroy"
+    fn output_count(ctx: OssCtx) -> u32 = "oss_output_count"
+    fn output_info(ctx: OssCtx, index: u32, mut info: OssOutputInfo, mut name_buf: [u8]) -> i32 = "oss_output_info"
+    fn create_layer_surface(
+        ctx: OssCtx,
+        output_id: u32,
+        layer: u32,
+        anchors: u32,
+        width: i32,
+        height: i32,
+        exclusive_zone: i32,
+        m_top: i32,
+        m_right: i32,
+        m_bottom: i32,
+        m_left: i32,
+        kb_interactivity: u32,
+        ns: [u8],
+    ) -> u32 = "oss_create_layer_surface"
+    fn create_toplevel_surface(
+        ctx: OssCtx,
+        width: i32,
+        height: i32,
+        title: [u8],
+        app_id: [u8],
+    ) -> u32 = "oss_create_toplevel_surface"
+    fn destroy_surface(ctx: OssCtx, surface_id: u32) = "oss_destroy_surface"
+    fn update_layer_props(
+        ctx: OssCtx,
+        surface_id: u32,
+        layer: u32,
+        anchors: u32,
+        width: i32,
+        height: i32,
+        exclusive_zone: i32,
+        kb_interactivity: u32,
+    ) = "oss_update_layer_props"
+    fn set_input_region(ctx: OssCtx, surface_id: u32, passthrough: u32, rects_xywh: [i32]) = "oss_set_input_region"
+    fn commit_frame(
+        ctx: OssCtx,
+        surface_id: u32,
+        pixels: [u32],
+        width: i32,
+        height: i32,
+        dmg_x: i32,
+        dmg_y: i32,
+        dmg_w: i32,
+        dmg_h: i32,
+    ) -> i32 = "oss_commit_frame"
+    fn dispatch(ctx: OssCtx, timeout_ms: i32) -> i32 = "oss_dispatch"
+    fn poll_event(ctx: OssCtx, mut out_evt: OssEvent) -> i32 = "oss_poll_event"
+    fn monotonic_ms() -> u64 = "oss_monotonic_ms"
+}

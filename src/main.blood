@@ -84,7 +84,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
+    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop TARGET PROP      Read a property from an IpcHandler target\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
     try { std.sys.Stdio.write_out(txt)? } catch { _ => {} }
 }
 
@@ -267,7 +267,7 @@ priv fn run_bench_suite(target_path: str) -> u8 needs { std.sys.Fs, std.sys.Env,
         for _h in 0..10u64 {
             let rt = osmund_shell.runtime.ShellRuntime.new(1920i32, 1080i32)
             let th0 = std.perf.now_ns()
-            let _ = rt.boot(entry_shell, true)
+            let _ = rt.boot(entry_shell, false)
             hr_samples.push((std.perf.now_ns() - th0) / 1000u64)
         }
         hr_samples.sort()
@@ -300,8 +300,10 @@ priv fn run_ipc_subcmd(subcmd: str, sub_args: [str]) -> u8 needs { std.sys.Env, 
                 b.push_str(sub_args[k])
             }
             req = b.to_str() ?? "SHOW"
+        } else if sub_args[0u64] == "prop" && sub_args.len() >= 3u64 {
+            req = "PROP\t${sub_args[1u64]}\t${sub_args[2u64]}"
         } else {
-            std.sys.Stdio.eprintln("osmund-shell ipc: usage: ipc show | ipc call <target> <fn> [args...]")
+            std.sys.Stdio.eprintln("osmund-shell ipc: usage: ipc show | ipc call <target> <fn> [args...] | ipc prop <target> <prop>")
             return 2u8
         }
     }
@@ -361,7 +363,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             rt.poll_hyprland()
         }
 
-        if !rt.boot(entry, true) {
+        if !rt.boot(entry, false) {
             std.sys.Stdio.eprintln("osmund-shell: failed to load QML entry '$entry'")
             return 1u8
         }
@@ -422,6 +424,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             while osmund_shell.wl_ffi.WaylandClient.poll_event(ctx, mut ev) > 0i32 {
                 if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
                     rt.running = false
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
+                    rt.eng.dispatch_pointer_hover(ev.a, ev.b)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_BUTTON && ev.u1 == 1u32 {
                     let hit = osmund_shell.layout.hit_test(rt.eng.nodes, rt.layout.paint_list, ev.a, ev.b)
                     if hit != osmund_shell.reactive.INVALID_NODE {
@@ -429,11 +433,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                         rt.eng.invoke_handler(hit, "onClicked", empty_args)
                         rt.eng.flush_bindings()
                     }
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
+                    rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
                 }
+            }
+            if rt.eng.exit_requested {
+                rt.running = false
             }
 
             let now_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
             let _ = rt.poll_timers(now_ms)
+            let _ = rt.poll_lazy_loaders()
             if now_ms >= last_watch_ms + 100u64 {
                 last_watch_ms = now_ms
                 let _ = rt.poll_file_views()

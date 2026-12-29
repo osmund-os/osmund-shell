@@ -22,6 +22,7 @@ pub enum QmlVal {
         body_stmt: u32
         params: Vec<str>
         owner_node: u32
+        module_oid: u32
     }
 }
 

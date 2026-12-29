@@ -8,7 +8,10 @@ BUILD_DIR := build
 BIN := $(BUILD_DIR)/osmund-shell
 BIN_OPTZ := $(BUILD_DIR)/osmund-shell-optz
 
-.PHONY: all proto check lint check-unsafe test build build-optz bench clean
+PREFIX ?= /usr/local
+BINDIR := $(PREFIX)/bin
+
+.PHONY: all proto check lint check-unsafe test build build-optz bench install install-dropin clean
 
 all: build
 
@@ -58,6 +61,13 @@ build-optz: proto check-unsafe
 
 bench: build build-optz
 	python3 bench/run_benchmark.py
+
+install: build
+	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/osmund-shell
+
+install-dropin: install
+	ln -sf osmund-shell $(DESTDIR)$(BINDIR)/quickshell
+	ln -sf osmund-shell $(DESTDIR)$(BINDIR)/qs
 
 clean:
 	rm -rf $(BUILD_DIR) $(GEN_DIR)

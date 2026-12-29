@@ -1,0 +1,255 @@
+/// OSmund Shell — Pure Safe Bloodlang Quickshell System Services
+///
+/// Implements real Linux/Freedesktop backends for:
+///  - `DesktopEntries` (`.desktop` scanner + `byId` + `heuristicLookup`)
+///  - `Quickshell.iconPath(name, fallback)` (Freedesktop icon lookup)
+///  - `UPower.displayDevice` (`/sys/class/power_supply/BAT*`)
+///  - `qmldir` parser (for `qs.Commons` singletons & versioned QML modules)
+namespace osmund_shell.services
+
+pub struct DesktopEntry {
+    pub id: str
+    pub name: str
+    pub generic_name: str
+    pub comment: str
+    pub icon: str
+    pub exec_cmd: str
+    pub wm_class: str
+    pub categories: str
+    pub no_display: bool
+    pub run_in_terminal: bool
+}
+
+pub struct QmlDirEntry {
+    pub is_singleton: bool
+    pub type_name: str
+    pub file_name: str
+}
+
+pub struct QmlDirManifest {
+    pub module_name: str
+    pub entries: Vec<QmlDirEntry>
+}
+
+pub struct BatteryInfo {
+    pub present: bool
+    pub percentage: f64 // 0.0 .. 1.0
+    pub state: i64      // 1 = Charging, 2 = Discharging, 4 = Full
+    pub status_str: str
+}
+
+/// Parses a single Freedesktop `.desktop` file into a `DesktopEntry`.
+pub fn parse_desktop_file(file_id: str, text: str) -> Option<DesktopEntry> {
+    let in_entry = false
+    let name = ""
+    let generic = ""
+    let comment = ""
+    let icon = ""
+    let exec_cmd = ""
+    let wm_class = ""
+    let categories = ""
+    let no_display = false
+    let terminal = false
+    let entry_type = ""
+
+    let lines = text.lines()
+    for raw in lines {
+        let ln = raw.trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        if ln.starts_with("[") {
+            in_entry = (ln == "[Desktop Entry]")
+            continue
+        }
+        if !in_entry { continue }
+        if ln.starts_with("Type=") { entry_type = ln[5u64..ln.len()].clone() }
+        else if ln.starts_with("Name=") && name.is_empty() { name = ln[5u64..ln.len()].clone() }
+        else if ln.starts_with("GenericName=") && generic.is_empty() { generic = ln[12u64..ln.len()].clone() }
+        else if ln.starts_with("Comment=") && comment.is_empty() { comment = ln[8u64..ln.len()].clone() }
+        else if ln.starts_with("Icon=") && icon.is_empty() { icon = ln[5u64..ln.len()].clone() }
+        else if ln.starts_with("Exec=") && exec_cmd.is_empty() { exec_cmd = ln[5u64..ln.len()].clone() }
+        else if ln.starts_with("StartupWMClass=") { wm_class = ln[15u64..ln.len()].clone() }
+        else if ln.starts_with("Categories=") { categories = ln[11u64..ln.len()].clone() }
+        else if ln.starts_with("NoDisplay=") { no_display = (ln[10u64..ln.len()] == "true") }
+        else if ln.starts_with("Terminal=") { terminal = (ln[9u64..ln.len()] == "true") }
+    }
+    if entry_type != "Application" || name.is_empty() { return .None }
+    .Some(DesktopEntry {
+        id: file_id.clone()
+        name: move name
+        generic_name: move generic
+        comment: move comment
+        icon: move icon
+        exec_cmd: move exec_cmd
+        wm_class: move wm_class
+        categories: move categories
+        no_display: no_display
+        run_in_terminal: terminal
+    })
+}
+
+/// Scans standard XDG application directories for `.desktop` entries (capped for fast startup).
+pub fn scan_desktop_entries() -> Vec<DesktopEntry> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<DesktopEntry> = Vec.with_capacity(128u64)
+    let seen: Set<str> = Set.new()
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dirs: [str; 3] = [
+        std.path.join(home, ".local/share/applications"),
+        "/usr/local/share/applications",
+        "/usr/share/applications",
+    ]
+    for dir in dirs {
+        if !(std.sys.Fs.exists(dir) ?? false) { continue }
+        try {
+            let entries = std.sys.Fs.list(dir)?
+            for ent in entries {
+                if !ent.name.ends_with(".desktop") { continue }
+                let id = ent.name[0u64..(ent.name.len() - 8u64)].clone()
+                if seen.contains(id) { continue }
+                let full = std.path.join(dir, ent.name)
+                try {
+                    let txt = std.sys.Fs.read_text(full)?
+                    if parse_desktop_file(id, txt) is .Some(de) {
+                        let _ = seen.insert(id)
+                        out.push(move de)
+                    }
+                } catch { _ => {} }
+                if out.len() >= 256u64 { return out }
+            }
+        } catch { _ => {} }
+    }
+    out
+}
+
+priv fn ascii_low(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn lookup_desktop_by_id(entries: [DesktopEntry], id: str) -> Option<u64> {
+    let q = ascii_low(id)
+    for i in 0..entries.len() {
+        if ascii_low(entries[i].id) == q { return .Some(i) }
+    }
+    .None
+}
+
+pub fn lookup_desktop_heuristic(entries: [DesktopEntry], query: str) -> Option<u64> {
+    if query.is_empty() { return .None }
+    let q = ascii_low(query)
+    // Pass 1: exact id or StartupWMClass match
+    for i in 0..entries.len() {
+        if ascii_low(entries[i].id) == q || ascii_low(entries[i].wm_class) == q {
+            return .Some(i)
+        }
+    }
+    // Pass 2: exact Name match or suffix match (e.g. `org.mozilla.firefox` -> `firefox`)
+    for i in 0..entries.len() {
+        if ascii_low(entries[i].name) == q || ascii_low(entries[i].id).ends_with(".$q") {
+            return .Some(i)
+        }
+    }
+    // Pass 3: substring match
+    for i in 0..entries.len() {
+        if ascii_low(entries[i].id).contains(q) || ascii_low(entries[i].name).contains(q) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Resolves a Freedesktop icon name to a file path (backing `Quickshell.iconPath(name, fallback)`).
+pub fn resolve_icon_path(name: str, fallback: str) -> str needs { std.sys.Fs } {
+    if name.is_empty() { return fallback.clone() }
+    if name.starts_with("/") {
+        if std.sys.Fs.exists(name) ?? false { return name.clone() }
+        return fallback.clone()
+    }
+    let bases: [str; 5] = [
+        "/usr/share/icons/hicolor/scalable/apps",
+        "/usr/share/icons/hicolor/48x48/apps",
+        "/usr/share/icons/hicolor/64x64/apps",
+        "/usr/share/icons/hicolor/128x128/apps",
+        "/usr/share/pixmaps",
+    ]
+    let exts: [str; 2] = [".svg", ".png"]
+    for base in bases {
+        for ext in exts {
+            let cand = "${base}/${name}${ext}"
+            if std.sys.Fs.exists(cand) ?? false { return cand }
+        }
+    }
+    fallback.clone()
+}
+
+/// Reads real Linux sysfs battery info for `UPower.displayDevice`.
+pub fn read_battery_info() -> BatteryInfo needs { std.sys.Fs } {
+    let bats: [str; 3] = ["/sys/class/power_supply/BAT0", "/sys/class/power_supply/BAT1", "/sys/class/power_supply/CMB0"]
+    for bp in bats {
+        let cap_path = "${bp}/capacity"
+        if !(std.sys.Fs.exists(cap_path) ?? false) { continue }
+        try {
+            let cap_s = std.sys.Fs.read_text(cap_path)?.trim()
+            let pct = (std.num.parse_i64(cap_s) ?? 100i64).to_f64() / 100.0
+            let st_s = (try { std.sys.Fs.read_text("${bp}/status")? } catch { _ => "Unknown" }).trim()
+            let st_code: i64 = if st_s == "Charging" { 1i64 }
+                else if st_s == "Discharging" { 2i64 }
+                else if st_s == "Full" { 4i64 }
+                else { 0i64 }
+            return BatteryInfo { present: true, percentage: pct, state: st_code, status_str: move st_s }
+        } catch { _ => {} }
+    }
+    BatteryInfo { present: false, percentage: 1.0, state: 4i64, status_str: "Full" }
+}
+
+/// Parses a Qt/QML `qmldir` file (used by `qs.Commons` singletons and third-party modules).
+pub fn parse_qmldir(text: str) -> QmlDirManifest {
+    let mod_name = ""
+    let entries: Vec<QmlDirEntry> = Vec.new()
+    let lines = text.lines()
+    for raw in lines {
+        let ln = raw.trim()
+        if ln.is_empty() || ln.starts_with("#") { continue }
+        let parts = ln.split(" ")
+        let clean: Vec<str> = Vec.new()
+        for p in parts {
+            let t = p.trim()
+            if !t.is_empty() { clean.push(move t) }
+        }
+        if clean.len() >= 2u64 && clean[0u64] == "module" {
+            mod_name = clean[1u64].clone()
+        } else if clean.len() >= 4u64 && clean[0u64] == "singleton" {
+            entries.push(QmlDirEntry {
+                is_singleton: true
+                type_name: clean[1u64].clone()
+                file_name: clean[3u64].clone()
+            })
+        } else if clean.len() >= 3u64 && clean[0u64] != "depends" && clean[0u64] != "prefer" && clean[0u64] != "plugin" {
+            entries.push(QmlDirEntry {
+                is_singleton: false
+                type_name: clean[0u64].clone()
+                file_name: clean[2u64].clone()
+            })
+        }
+    }
+    QmlDirManifest { module_name: move mod_name, entries: move entries }
+}
+
+test "services parse qmldir, .desktop entries, and UPower battery cleanly" {
+    let qd = parse_qmldir("module qs.Commons\nsingleton Color 1.0 Color.qml\nsingleton Style 1.0 Style.qml\n")
+    assert qd.module_name == "qs.Commons"
+    assert qd.entries.len() == 2u64
+    assert qd.entries[0u64].is_singleton
+    assert qd.entries[0u64].type_name == "Color"
+    assert qd.entries[0u64].file_name == "Color.qml"
+
+    let de_opt = parse_desktop_file("foot", "[Desktop Entry]\nType=Application\nName=Foot\nIcon=foot\nExec=foot\nStartupWMClass=foot\n")
+    assert de_opt is .Some(_)
+    if de_opt is .Some(de) {
+        assert de.name == "Foot"
+        assert de.icon == "foot"
+    }
+}

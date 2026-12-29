@@ -16,11 +16,17 @@ priv struct Parser {
 
 priv fn Parser.new(src: str) -> Parser {
     let toks = osmund_shell.lexer.lex(src)
+    let nt = toks.len()
+    let arena = osmund_shell.ast.AstArena {
+        exprs: Vec.with_capacity(nt / 2u64 + 32u64)
+        stmts: Vec.with_capacity(nt / 6u64 + 16u64)
+        objects: Vec.with_capacity(nt / 16u64 + 8u64)
+    }
     Parser {
         src: src.clone()
         toks: move toks
         pos: 0u64
-        arena: osmund_shell.ast.AstArena.new()
+        arena: move arena
         errors: Vec.new()
     }
 }
@@ -155,6 +161,29 @@ priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
 priv fn is_upper_ident(s: str) -> bool {
     let bytes: [u8] = s
     bytes.len() > 0u64 && bytes[0u64] >= 65u8 && bytes[0u64] <= 90u8
+}
+
+// Single-pass member-start classifier: 0=other, 1=binding(`a.b:`), 2=grouped_prop(`a.b {`), 3=qml_object(`Ns.Type {`)
+priv fn Parser.classify_member_start(p: Parser) -> u8 {
+    if p.kind() != .Ident { return 0u8 }
+    let off: u64 = 0u64
+    let last_tok = p.peek_at(0u64)
+    while p.peek_at(off).kind == .Ident {
+        last_tok = p.peek_at(off)
+        off += 1u64
+        if p.peek_at(off).kind == .Dot {
+            off += 1u64
+            continue
+        }
+        break
+    }
+    let after = p.peek_at(off).kind
+    if after == .Colon { return 1u8 }
+    if after == .LBrace {
+        if is_upper_ident(p.text_of(last_tok)) { return 3u8 }
+        return 2u8
+    }
+    0u8
 }
 
 /// Checks if the current position starts a QML object instantiation: `TypeName {` or `Ns.TypeName {`.
@@ -1173,8 +1202,9 @@ priv fn Parser.parse_qml_object(mut p: Parser) -> u32 {
             continue
         }
 
-        // Property binding / signal handler: `foo: ...` or `anchors.fill: parent`
-        if p.looks_like_binding() {
+        // Single-pass classification for binding / grouped property / child QML object
+        let mkind = p.classify_member_start()
+        if mkind == 1u8 {
             let bname = p.parse_dotted_name()
             let _ = p.eat(.Colon)
             if bname == "id" && p.at(.Ident) {
@@ -1188,9 +1218,7 @@ priv fn Parser.parse_qml_object(mut p: Parser) -> u32 {
             bindings.push(move binding)
             continue
         }
-
-        // Grouped property: `anchors { top: true; left: true }` or `font { bold: true }`
-        if p.looks_like_grouped_prop() {
+        if mkind == 2u8 {
             let prefix = p.parse_dotted_name()
             let _ = p.eat(.LBrace)
             while !p.at(.RBrace) && !p.at(.Eof) {
@@ -1212,9 +1240,7 @@ priv fn Parser.parse_qml_object(mut p: Parser) -> u32 {
             let _ = p.eat(.RBrace)
             continue
         }
-
-        // Child QML object: `Rectangle { ... }` or `QtQuick.Text { ... }`
-        if p.looks_like_qml_object() {
+        if mkind == 3u8 {
             let child_id = p.parse_qml_object()
             children.push(child_id)
             continue

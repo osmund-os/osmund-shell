@@ -207,6 +207,8 @@ pub struct SceneNode {
     pub font_px: i32
     pub font_bold: bool
     pub text: str
+    pub text_hash: u64
+    pub has_changed_handlers: bool
 
     // Hot inline anchors & Layout attached properties
     pub anchors_mask: u32
@@ -277,6 +279,8 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         font_px: 13i32
         font_bold: false
         text: ""
+        text_hash: 14695981039346656037u64
+        has_changed_handlers: false
         anchors_mask: 0u32
         anchor_margin: 0.0
         anchor_left_m: 0.0
@@ -486,7 +490,12 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
     else if sym == osmund_shell.intern.SYM_SPACING { n.spacing = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_TEXT {
         n.text = osmund_shell.value.to_string(val)
-        // Fast intrinsic text sizing (60% of pixelSize average advance + 1.35x line height)
+        // Inline FNV-1a text hash cached once on write (zero per-frame hashing in renderer!)
+        let tb: [u8] = n.text
+        let th: u64 = 14695981039346656037u64
+        for b in tb { th = (th ^ b.to_u64()).wrapping_mul(1099511628211u64) }
+        n.text_hash = th
+        // Fast intrinsic text sizing (62% of pixelSize average advance + 1.35x line height)
         let char_count = n.text.len().to_f64()
         let px = n.font_px.to_f64()
         n.implicit_w = char_count * (px * 0.62)
@@ -543,13 +552,15 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     e.layout_dirty = true
     e.damage_dirty = true
 
-    // Fire `on<Prop>Changed` handler if registered
-    let pname = e.intern.resolve(sym).to_owned()
-    if pname.len() > 0u64 {
-        let hname = make_changed_handler_name(pname)
-        if e.nodes[ni].handlers.contains(hname) {
-            let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
-            e.invoke_handler(node_id, hname, empty_args)
+    // Fire `on<Prop>Changed` handler ONLY if this node actually has any Changed handlers
+    if e.nodes[ni].has_changed_handlers {
+        let pname = e.intern.resolve(sym).to_owned()
+        if pname.len() > 0u64 {
+            let hname = make_changed_handler_name(pname)
+            if e.nodes[ni].handlers.contains(hname) {
+                let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                e.invoke_handler(node_id, hname, empty_args)
+            }
         }
     }
 }
@@ -838,6 +849,9 @@ priv fn Engine.instantiate_object(
         let bobj = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].obj
 
         if is_h {
+            if bname.ends_with("Changed") {
+                e.nodes[nid.to_u64()].has_changed_handlers = true
+            }
             e.nodes[nid.to_u64()].handlers.insert(bname, HandlerRec {
                 doc_id: doc_id
                 expr_id: bexpr
@@ -1245,16 +1259,33 @@ priv fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, a
 }
 
 priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name: str) -> osmund_shell.value.QmlVal {
-    // 1. Local JS lexical scope
-    if e.lookup_local(name) is .Some(v) { return v }
-    // 2. Well-known QML / Quickshell globals
-    if name == "Quickshell" || name == "Hyprland" || name == "Qt" || name == "JSON"
-        || name == "Math" || name == "Object" || name == "Array" || name == "String"
-        || name == "Number" || name == "Date" || name == "WlrLayer"
-        || name == "WlrKeyboardFocus" || name == "ExclusionMode" || name == "Easing"
-        || name == "Font" || name == "Text" || name == "Accessible" || name == "DesktopEntries"
-        || name == "console" {
-        return .Str { v: "__GLOBAL__$name" }
+    // 1. Local JS lexical scope (skip loop when scope stack is empty during pure binding eval!)
+    if e.scopes.len() > 0u64 {
+        if e.lookup_local(name) is .Some(v) { return v }
+    }
+    // 2. Well-known QML / Quickshell globals (fast 1-byte guard: skip 19 comparisons for lowercase idents!)
+    let nb: [u8] = name
+    if nb.len() > 0u64 {
+        let b0 = nb[0u64]
+        if b0 >= 65u8 && b0 <= 90u8 {
+            if name == "Quickshell" || name == "Hyprland" || name == "Qt" || name == "JSON"
+                || name == "Math" || name == "Object" || name == "Array" || name == "String"
+                || name == "Number" || name == "Date" || name == "WlrLayer"
+                || name == "WlrKeyboardFocus" || name == "ExclusionMode" || name == "Easing"
+                || name == "Font" || name == "Text" || name == "Accessible" || name == "DesktopEntries" {
+                return .Str { v: "__GLOBAL__$name" }
+            }
+            // Singletons (`Theme`, `FocusGuard`, etc.) are always capitalized in QML
+            if e.singletons.get_view(name) is .Some(snid) {
+                return .NodeRef { id: snid }
+            }
+            // Imported JS libraries (`BatteryHelper`, `RT`, `Spot`)
+            if e.js_libs.get_view(name) is .Some(oid) {
+                return .Object { id: oid }
+            }
+        } else if b0 == 99u8 && name == "console" {
+            return .Str { v: "__GLOBAL__console" }
+        }
     }
     if name == "parent" && node_id != INVALID_NODE && node_id.to_u64() < e.nodes.len() {
         let pid = e.nodes[node_id.to_u64()].parent
@@ -1278,8 +1309,10 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
                 return e.get_prop_by_sym(node_id, sym)
             }
         }
-        if e.nodes[node_id.to_u64()].methods.get_view(name) is .Some(m) {
-            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id }
+        if e.nodes[node_id.to_u64()].methods.len() > 0u64 {
+            if e.nodes[node_id.to_u64()].methods.get_view(name) is .Some(m) {
+                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id }
+            }
         }
     }
     // 5. Scope root property / method
@@ -1288,15 +1321,16 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
         if sym != osmund_shell.intern.SYM_INVALID && e.nodes[scope_root.to_u64()].props.contains(sym) {
             return e.get_prop_by_sym(scope_root, sym)
         }
-        if e.nodes[scope_root.to_u64()].methods.get_view(name) is .Some(m) {
-            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root }
+        if e.nodes[scope_root.to_u64()].methods.len() > 0u64 {
+            if e.nodes[scope_root.to_u64()].methods.get_view(name) is .Some(m) {
+                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root }
+            }
         }
     }
-    // 6. Singletons (`Theme`, `FocusGuard`, etc.)
+    // 6. Fallback singleton / lowercase JS library alias
     if e.singletons.get_view(name) is .Some(snid) {
         return .NodeRef { id: snid }
     }
-    // 7. Imported JS libraries (`BatteryHelper`, `RT`, `Spot`)
     if e.js_libs.get_view(name) is .Some(oid) {
         return .Object { id: oid }
     }
@@ -1307,12 +1341,16 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
     match base {
         .Undefined | .Null => .Undefined
         .NodeRef { id } => {
-            if id.to_u64() < e.nodes.len() {
+            if id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].methods.len() > 0u64 {
                 if e.nodes[id.to_u64()].methods.get_view(prop) is .Some(m) {
                     return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id }
                 }
             }
-            e.get_prop(id, prop)
+            let sym = e.intern.lookup(prop)
+            if sym != osmund_shell.intern.SYM_INVALID {
+                return e.get_prop_by_sym(id, sym)
+            }
+            .Undefined
         }
         .Object { id } => e.heap.obj_get(id, prop)
         .Array { id } => {
@@ -1757,6 +1795,109 @@ priv fn Engine.eval_expr(
     if di >= e.docs.len() || expr_id.to_u64() >= e.docs[di].arena.exprs.len() { return .Undefined }
     e.eval_depth += 1u32
     defer { e.eval_depth -= 1u32 }
+
+    // Zero-clone fast path for the hot expression variants (eliminates Expr cloning on every eval!)
+    match e.docs[di].arena.exprs[expr_id.to_u64()] {
+        .Null => { return .Null }
+        .Undefined => { return .Undefined }
+        .Bool { val } => { return .Bool { v: val } }
+        .Number { val, is_int, int_val } => { return if is_int { .Int { v: int_val } } else { .Num { v: val } } }
+        .This => { return if node_id != INVALID_NODE { .NodeRef { id: node_id } } else { .Undefined } }
+        .Ident { name } => {
+            let id_copy = name.clone()
+            return e.resolve_ident(node_id, scope_root, id_copy)
+        }
+        .Str { val } => { return .Str { v: val.clone() } }
+        .Member { obj, prop, .. } => {
+            let obj_id = obj
+            let prop_name = prop.clone()
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj_id)
+            return e.eval_member(base, prop_name)
+        }
+        .Index { obj, idx, .. } => {
+            let obj_id = obj
+            let idx_id = idx
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj_id)
+            let iv = e.eval_expr(doc_id, node_id, scope_root, idx_id)
+            return match base {
+                .Array { id } => {
+                    let k = osmund_shell.value.to_i64(iv)
+                    if k >= 0i64 { e.heap.arr_get(id, k.to_u64()) } else { .Undefined }
+                }
+                .Object { id } => e.heap.obj_get(id, osmund_shell.value.to_string(iv))
+                .NodeRef { id } => e.get_prop(id, osmund_shell.value.to_string(iv))
+                _ => .Undefined
+            }
+        }
+        .Ternary { cond, then_e, else_e } => {
+            let c_id = cond
+            let t_id = then_e
+            let f_id = else_e
+            let cv = e.eval_expr(doc_id, node_id, scope_root, c_id)
+            return if osmund_shell.value.to_bool(cv) {
+                e.eval_expr(doc_id, node_id, scope_root, t_id)
+            } else {
+                e.eval_expr(doc_id, node_id, scope_root, f_id)
+            }
+        }
+        .Unary { op, arg } => {
+            let u_op = op
+            let a_id = arg
+            let av = e.eval_expr(doc_id, node_id, scope_root, a_id)
+            return match u_op {
+                .Not => .Bool { v: !osmund_shell.value.to_bool(av) }
+                .Neg => .Num { v: -osmund_shell.value.to_f64(av) }
+                .Pos => .Num { v: osmund_shell.value.to_f64(av) }
+                .BitNot => .Int { v: osmund_shell.value.to_i64(av) ^ -1i64 }
+                .TypeOf => .Str { v: osmund_shell.value.typeof_str(av) }
+                .Void => .Undefined
+                .PreInc | .PostInc => {
+                    let nv = osmund_shell.value.to_i64(av) + 1i64
+                    e.eval_assign_target(doc_id, node_id, scope_root, a_id, .Int { v: nv })
+                    if u_op == .PreInc { .Int { v: nv } } else { av }
+                }
+                .PreDec | .PostDec => {
+                    let nv = osmund_shell.value.to_i64(av) - 1i64
+                    e.eval_assign_target(doc_id, node_id, scope_root, a_id, .Int { v: nv })
+                    if u_op == .PreDec { .Int { v: nv } } else { av }
+                }
+                _ => av
+            }
+        }
+        .Binary { op, left, right } => {
+            let b_op = op
+            let l_id = left
+            let r_id = right
+            if b_op == .And {
+                let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
+                if !osmund_shell.value.to_bool(lv) { return lv }
+                return e.eval_expr(doc_id, node_id, scope_root, r_id)
+            }
+            if b_op == .Or {
+                let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
+                if osmund_shell.value.to_bool(lv) { return lv }
+                return e.eval_expr(doc_id, node_id, scope_root, r_id)
+            }
+            if b_op == .Nullish {
+                let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
+                if !(lv is .Null | .Undefined) { return lv }
+                return e.eval_expr(doc_id, node_id, scope_root, r_id)
+            }
+            if b_op == .Assign {
+                let rv = e.eval_expr(doc_id, node_id, scope_root, r_id)
+                e.eval_assign_target(doc_id, node_id, scope_root, l_id, rv.clone())
+                return rv
+            }
+            let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
+            let rv = e.eval_expr(doc_id, node_id, scope_root, r_id)
+            let out = eval_binop_values(b_op, lv, rv)
+            if b_op == .AddAssign || b_op == .SubAssign || b_op == .MulAssign || b_op == .DivAssign || b_op == .ModAssign || b_op == .BitOrAssign || b_op == .BitAndAssign {
+                e.eval_assign_target(doc_id, node_id, scope_root, l_id, out.clone())
+            }
+            return out
+        }
+        _ => {}
+    }
 
     let expr = e.docs[di].arena.exprs[expr_id.to_u64()].clone()
     match expr {
@@ -2203,17 +2344,42 @@ priv fn Engine.eval_stmt(
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn reactive_zero_alloc_probe(mut eng: Engine, rid: u32, count_sym: u32, v: i64) {
+    eng.set_prop_by_sym(rid, count_sym, .Int { v: v })
+    eng.flush_bindings()
+}
+
 test "reactive binding engine tracks dependencies, propagates updates, and executes IPC + Repeater" {
-    let src = "ShellRoot {\n  id: root\n  property int count: 2\n  property int doubled: count * 2\n  property string label: \"items=\" + doubled\n  IpcHandler {\n    target: \"counter\"\n    function bump(n: int): int { root.count = root.count + n; return root.count; }\n  }\n  PanelWindow {\n    id: bar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#040b1c\"\n    Text { id: txt; text: root.label; color: \"#f8fafc\" }\n  }\n}"
+    let src = "ShellRoot {\n  id: root\n  property int count: 2\n  property int doubled: count * 2\n  property int quad: doubled * 2\n  property string label: \"items=\" + doubled\n  IpcHandler {\n    target: \"counter\"\n    function bump(n: int): int { root.count = root.count + n; return root.count; }\n  }\n  PanelWindow {\n    id: bar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#040b1c\"\n    Text { id: txt; text: root.label; color: \"#f8fafc\" }\n  }\n}"
     let eng = Engine.new()
     let rid = eng.load_qml_source("inline.qml", src)
     assert rid != INVALID_NODE
     assert osmund_shell.value.to_i64(eng.get_prop(rid, "doubled")) == 4i64
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "quad")) == 8i64
     assert osmund_shell.value.to_string(eng.get_prop(rid, "label")) == "items=4"
 
     // Mutate via IPC handler and verify reactive dependency propagation!
     let res = eng.call_ipc("counter", "bump", ["5"])
     assert res == .Some("7")
     assert osmund_shell.value.to_i64(eng.get_prop(rid, "doubled")) == 14i64
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "quad")) == 28i64
     assert osmund_shell.value.to_string(eng.get_prop(rid, "label")) == "items=14"
+}
+
+test "steady-state integer reactive binding propagation performs ZERO heap allocations" {
+    let src = "ShellRoot {\n  id: root\n  property int a: 1\n  property int b: a * 3\n  property int c: b + 10\n  property bool big: c > 20\n}"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("zero-alloc-bind.qml", src)
+    let sym_a = eng.intern.intern("a")
+    // Warm dependency graph
+    eng.set_prop_by_sym(rid, sym_a, .Int { v: 2i64 })
+    eng.flush_bindings()
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "c")) == 16i64
+
+    // Compiler-enforced @budget(max_heap_allocs: 0) on full reactive DAG propagation!
+    reactive_zero_alloc_probe(mut eng, rid, sym_a, 10i64)
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "b")) == 30i64
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "c")) == 40i64
+    assert osmund_shell.value.to_bool(eng.get_prop(rid, "big")) == true
 }

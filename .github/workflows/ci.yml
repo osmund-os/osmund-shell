@@ -23,7 +23,8 @@ jobs:
         run: |
           curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz -o /tmp/blood.tar.gz
           mkdir -p "$HOME/.local/opt/blood-0.0.26"
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/opt/blood-0.0.26" --strip-components=1
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.local/opt/blood-0.0.26"
+          chmod +x "$HOME/.local/opt/blood-0.0.26/blood"
           echo "$HOME/.local/opt/blood-0.0.26" >> "$GITHUB_PATH"
 
       - name: Typecheck, test, and build release binary
@@ -32,3 +33,4 @@ jobs:
           make test
           make build
           ./build/osmund-shell --version
+          ./build/osmund-shell --bench-suite

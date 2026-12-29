@@ -229,7 +229,14 @@ priv fn run_bench_suite(target_path: str) -> u8 needs { std.sys.Fs, std.sys.Env,
 
     // 3. AVX2 SIMD Render benchmark: full 1920x24 bar + damage-tracked delta update
     let ren = osmund_shell.render.Renderer.new(1920i32, 24i32)
-    let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, true)
+    // Warmup both full and damage-tracked paths
+    for w in 0..32u64 {
+        let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, true)
+        eng.set_prop(rid, "tick", .Int { v: (w + 7000u64).to_i64() })
+        eng.flush_bindings()
+        le.compute(mut eng.nodes, rid, 1920i32, 24i32)
+        let _ = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, false)
+    }
     let r_iters: u64 = 500u64
     let full_samples: Vec<u64> = Vec.with_capacity(r_iters)
     let dmg_samples: Vec<u64> = Vec.with_capacity(r_iters)

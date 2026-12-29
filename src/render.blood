@@ -118,7 +118,7 @@ priv fn blend_pixel(dst: u32, src: u32, alpha: u32) -> u32 {
     (oa_c << 24u32) | (or_ << 16u32) | (og << 8u32) | ob
 }
 
-/// AVX2 256-bit SIMD horizontal solid span fill (8 pixels per vector store!).
+/// AVX2 256-bit SIMD horizontal solid span fill (4x unrolled = 32 pixels / 128 bytes per iteration!).
 @inline
 pub fn fill_span_simd(mut fb: [u32], row_off: u64, x0: u64, x1: u64, argb: u32) {
     let a = (argb >> 24u32) & 0xFFu32
@@ -127,6 +127,13 @@ pub fn fill_span_simd(mut fb: [u32], row_off: u64, x0: u64, x1: u64, argb: u32) 
         let vec_c = std.simd.u32x8.splat(argb)
         let cur = row_off + x0
         let end = row_off + x1
+        while cur + 32u64 <= end {
+            std.simd.u32x8.store_slice(vec_c, mut fb, cur)
+            std.simd.u32x8.store_slice(vec_c, mut fb, cur + 8u64)
+            std.simd.u32x8.store_slice(vec_c, mut fb, cur + 16u64)
+            std.simd.u32x8.store_slice(vec_c, mut fb, cur + 24u64)
+            cur += 32u64
+        }
         while cur + 8u64 <= end {
             std.simd.u32x8.store_slice(vec_c, mut fb, cur)
             cur += 8u64
@@ -422,7 +429,7 @@ priv fn Renderer.compute_damage(
                 color: n.color, border_color: n.border_color
                 border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
                 opacity_u8: std.num.clamp((n.opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
-                text_hash: fnv1a_str(n.text)
+                text_hash: n.text_hash
             })
         }
         return full
@@ -438,7 +445,7 @@ priv fn Renderer.compute_damage(
             color: n.color, border_color: n.border_color
             border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
             opacity_u8: std.num.clamp((n.opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
-            text_hash: fnv1a_str(n.text)
+            text_hash: n.text_hash
         }
         let prev = r.prev_snaps[i]
         if cur != prev {
@@ -471,7 +478,23 @@ pub fn Renderer.render_frame(
         return dmg
     }
 
-    clear_rect_simd(mut r.fb, r.width, r.height, dmg, bg_argb)
+    // Skip redundant clear_rect_simd when paint_list[0] is an opaque, unrounded backdrop covering all of `dmg`!
+    let skip_clear = false
+    if paint_list.len() > 0u64 {
+        let bni = paint_list[0u64].to_u64()
+        if bni < nodes.len() {
+            let bn = nodes[bni]
+            let is_rect = bn.kind == .PanelWindow || bn.kind == .PopupWindow || bn.kind == .FloatingWindow || bn.kind == .Rectangle
+            let opaque = ((bn.color >> 24u32) & 0xFFu32) == 255u32 && bn.opacity >= 1.0 && bn.radius.to_i32() <= 0i32
+            let covers = bn.abs_x <= dmg.x && bn.abs_y <= dmg.y && (bn.abs_x + bn.comp_w) >= (dmg.x + dmg.w) && (bn.abs_y + bn.comp_h) >= (dmg.y + dmg.h)
+            if is_rect && opaque && covers {
+                skip_clear = true
+            }
+        }
+    }
+    if !skip_clear {
+        clear_rect_simd(mut r.fb, r.width, r.height, dmg, bg_argb)
+    }
 
     let px_count: u64 = 0u64
     for i in 0..paint_list.len() {
@@ -531,7 +554,17 @@ pub fn Renderer.dump_ppm(r: Renderer, path: str) needs { std.sys.Fs } fails { st
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
 }
 
-test "SIMD renderer paints OSmund bar + rounded pill + text and tracks minimal dirty damage" {
+@budget(max_heap_allocs: 0)
+priv fn render_zero_alloc_probe(
+    mut ren: Renderer,
+    nodes: [osmund_shell.reactive.SceneNode],
+    paint_list: [u32],
+    force_full: bool,
+) -> osmund_shell.layout.Rect {
+    ren.render_frame(nodes, paint_list, 0xFF040B1Cu32, force_full)
+}
+
+test "SIMD renderer paints OSmund bar + rounded pill + text, tracks damage, and allocates ZERO heap bytes" {
     let src = "ShellRoot {\n  id: root\n  property string clock: \"16:30\"\n  PanelWindow {\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#040b1c\"\n    Rectangle { x: 10; y: 4; width: 16; height: 16; radius: 4; color: \"#c8102e\" }\n    Text { x: 40; y: 5; text: root.clock; color: \"#f8fafc\"; font.pixelSize: 12 }\n  }\n}"
     let eng = osmund_shell.reactive.Engine.new()
     let rid = eng.load_qml_source("bar.qml", src)
@@ -545,15 +578,17 @@ test "SIMD renderer paints OSmund bar + rounded pill + text and tracks minimal d
     assert ren.fb[0u64] == 0xFF040B1Cu32
     assert ren.fb[10u64 * 320u64 + 18u64] == 0xFFC8102Eu32
 
-    // Identical second frame produces EMPTY damage (zero work!)
-    let dmg2 = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, false)
+    // Compiler-enforced @budget(max_heap_allocs: 0) check on steady-state render!
+    let dmg2 = render_zero_alloc_probe(mut ren, eng.nodes, le.paint_list, false)
     assert dmg2.is_empty()
+    let dmg_full = render_zero_alloc_probe(mut ren, eng.nodes, le.paint_list, true)
+    assert dmg_full.w == 320i32
 
-    // Mutate only `clock` -> reactive update -> minimal dirty damage rect around Text only!
+    // Mutate only `clock` -> reactive update -> minimal dirty damage rect with ZERO heap allocations!
     eng.set_prop(rid, "clock", .Str { v: "16:31" })
     eng.flush_bindings()
     le.compute(mut eng.nodes, rid, 320i32, 24i32)
-    let dmg3 = ren.render_frame(eng.nodes, le.paint_list, 0xFF040B1Cu32, false)
+    let dmg3 = render_zero_alloc_probe(mut ren, eng.nodes, le.paint_list, false)
     assert !dmg3.is_empty()
     assert dmg3.w < 100i32
 }

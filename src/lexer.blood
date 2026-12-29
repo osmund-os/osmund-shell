@@ -129,6 +129,26 @@ priv fn skip_hspace_simd(bytes: [u8], pos: u64) -> u64 {
     i
 }
 
+/// Fast SIMD scan to next newline (`\n`) using 32-byte AVX2 vectors (for `//` comments).
+@inline
+priv fn scan_to_newline_simd(bytes: [u8], pos: u64) -> u64 {
+    let n = bytes.len()
+    let i = pos
+    let nl = std.simd.u8x32.splat(10u8)
+    while i + 32u64 <= n {
+        let v = std.simd.u8x32.load_slice(bytes, i)
+        let mask = (v == nl).bitmask()
+        if mask != 0u32 {
+            return i + mask.trailing_zeros().to_u64()
+        }
+        i += 32u64
+    }
+    while i < n && bytes[i] != 10u8 {
+        i += 1u64
+    }
+    i
+}
+
 /// Whether `/` after `prev` begins a regex literal rather than division.
 priv fn allows_regex_after(prev: TokKind, prev_text: str) -> bool {
     match prev {
@@ -152,7 +172,7 @@ priv fn allows_regex_after(prev: TokKind, prev_text: str) -> bool {
 pub fn lex(src: str) -> Vec<Token> {
     let bytes: [u8] = src
     let n = bytes.len()
-    let out: Vec<Token> = Vec.with_capacity(n / 4u64 + 32u64)
+    let out: Vec<Token> = Vec.with_capacity(n / 3u64 + 32u64)
     let i: u64 = 0u64
     let line: u32 = 1u32
     let prev_kind = TokKind.Eof
@@ -181,10 +201,7 @@ pub fn lex(src: str) -> Vec<Token> {
             let nxt = bytes[i + 1u64]
             if nxt == 47u8 {
                 let start = i
-                i += 2u64
-                while i < n && bytes[i] != 10u8 {
-                    i += 1u64
-                }
+                i = scan_to_newline_simd(bytes, i + 2u64)
                 // Check for //@ pragma
                 if i - start >= 3u64 && bytes[start + 2u64] == 64u8 {
                     out.push(Token { kind: .PragmaComment, start: start.to_u32(), len: (i - start).to_u32(), line: line })

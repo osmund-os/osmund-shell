@@ -10,15 +10,16 @@ Pure-Bloodlang, **zero-`unsafe`** drop-in replacement for **Quickshell** with na
 
 | Metric | `osmund-shell` (Bloodlang) | Upstream `quickshell 0.3.2` | Improvement |
 |---|---:|---:|---:|
-| Binary size (`--opt z` / `--opt 3`) | **755 KB** / **1.15 MB** | **10.82 MB** | **9.4× – 14.7× smaller** |
+| Binary size (`--opt z` / `--opt 3`) | **767 KB** / **1.15 MB** | **10.82 MB** | **9.4× – 14.4× smaller** |
 | Dynamic shared libs (`ldd`) | **7** | **97** | **13.9× fewer** |
 | OS threads at runtime | **1** | **3 – 29** | **3× – 29× fewer** |
-| Cold startup (`reactive.qml`, wall median) | **6.78 ms** (0.67 ms internal) | **180.99 ms** | **26.7× faster** |
-| Memory (`reactive.qml` RSS) | **3.56 MB** | **50.17 MB** | **14.1× less RAM** |
-| Memory (`shell.qml` idle RSS / PrivDirty) | **4.20 MB** / **0.83 MB** | **204.20 MB** / **164.37 MB** | **48.6× less RSS** |
-| Zero-alloc QML layout (`@budget(max_heap_allocs: 0)`) | **1.03 µs** p50 / **1.24 µs** p99 | — | ~973k frames/sec |
-| AVX2 SIMD TopBar render (full / dirty-region) | **70 µs** / **4.8 µs** p50 | — | ~170k+ delta fps |
-| Hot-reload (`shell.qml`) | **3.6 – 10.5 ms** | **18.03 ms** (tiny config) | **1.7× – 5.1× faster** |
+| Cold startup (`reactive.qml`, wall median) | **6.8 – 8.0 ms** (0.63 ms internal) | **130.6 – 181.0 ms** | **16.2× – 26.7× faster** |
+| Memory (`reactive.qml` RSS) | **3.52 MB** | **49.17 MB** | **14.0× less RAM** |
+| Memory (`shell.qml` idle RSS / PrivDirty) | **4.21 MB** / **0.85 MB** | **197.56 MB** / **165.93 MB** | **46.9× less RSS** (**195× less PrivDirty**) |
+| Zero-alloc reactive binding propagation (`@budget`) | **1.28 – 1.79 µs** p50 / **2.76 µs** p99 | — | ~557k – 779k updates/sec |
+| Zero-alloc QML layout (`@budget`) | **0.75 – 1.00 µs** p50 / **0.98 µs** p99 | — | ~1.0M – 1.33M frames/sec |
+| Zero-alloc AVX2 SIMD TopBar render (`@budget`) | **34.4 µs** full / **2.87 µs** delta p50 | — | ~29k full / ~348k delta fps |
+| Hot-reload (`shell.qml`) | **3.56 – 6.33 ms** | **11.58 – 18.03 ms** (18-line file) | **1.8× – 3.2× faster** |
 
 See [BENCHMARK.md](BENCHMARK.md) for the full methodology, hardware details, and fairness notes.
 

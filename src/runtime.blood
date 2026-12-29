@@ -688,3 +688,50 @@ test "runtime Unix-domain socket IPC listener serves live ipc call requests" {
         assert resp.trim() == "42"
     }
 }
+
+test "runtime evaluates real OSmund Theme.qml WCAG contrast, onColor, and alpha helpers" {
+    provide { std.sys.Host } {
+        let theme_qml = "/home/jordan/osmund/core/ui/quickshell/theme/Theme.qml"
+        if !(std.sys.Fs.exists(theme_qml) ?? false) { return }
+        let rt = ShellRuntime.new(1920i32, 1080i32)
+        let ok = rt.boot(theme_qml, false)
+        assert ok
+        let rid = rt.eng.root_node
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "dark")) == true
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "fast")) == 110i64
+        // Verify real WCAG contrast calculation between white and black (~21.0)
+        let cargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        cargs.push(.Str { v: "#ffffff" })
+        cargs.push(.Str { v: "#000000" })
+        let ratio = osmund_shell.value.to_f64(rt.eng.invoke_method(rid, "contrast", cargs))
+        assert ratio > 20.0 && ratio < 22.0
+        // Verify reduced motion snaps durations to 0
+        rt.eng.set_prop(rid, "reduceMotion", .Bool { v: true })
+        rt.eng.flush_bindings()
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "fast")) == 0i64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "normal")) == 0i64
+    }
+}
+
+test "runtime evaluates ComputerOverlay.qml confirm, access, and secret card transitions" {
+    provide { std.sys.Host } {
+        let hud_qml = "/home/jordan/osmund/core/ui/quickshell/overlays/ComputerOverlay.qml"
+        if !(std.sys.Fs.exists(hud_qml) ?? false) { return }
+
+        let tmp = std.r#test.TempDir.with_prefix("osmund-shell-cards")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let comp_dir = std.path.join(tmp.path(), "obuntu/computer")
+        std.sys.Fs.make_dir_all(comp_dir)?
+        let hud_json = std.path.join(comp_dir, "hud.json")
+        std.sys.write_text(hud_json, "{\"active\":true,\"status\":\"confirm\",\"owner\":\"mcp\",\"owner_label\":\"Claude\",\"confirm\":{\"nonce\":\"abc123\",\"kind\":\"access\",\"deadline\":9999999999,\"pid\":1,\"scopes\":[{\"id\":\"screen\",\"checked\":true}]}}")?
+
+        let rt = ShellRuntime.new(1920i32, 1080i32)
+        rt.eng.env_cache.insert("XDG_RUNTIME_DIR", tmp.path())
+        assert rt.boot(hud_qml, false)
+        let rid = rt.eng.root_node
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "isAccess")) == true
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "isSecret")) == false
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "ownerName")) == "Claude"
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "statusWord")) == "Claude needs your OK"
+    }
+}

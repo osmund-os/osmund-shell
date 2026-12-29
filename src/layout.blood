@@ -206,6 +206,11 @@ pub fn LayoutEngine.compute(
                     if h <= 0i32 { h = vp_h }
                     y = (vp_h - h) / 2i32
                 }
+            } else if kind == .FloatingWindow || kind == .PopupWindow {
+                if w <= 0i32 { w = if kind == .FloatingWindow { 760i32 } else { 260i32 } }
+                if h <= 0i32 { h = if kind == .FloatingWindow { 520i32 } else { 140i32 } }
+                x = std.num.max((vp_w - w) / 2i32, 0i32)
+                y = std.num.max((vp_h - h) / 2i32, 0i32)
             } else if (anc & osmund_shell.reactive.ANC_FILL) != 0u32 {
                 x = entry.parent_x + m_l
                 y = entry.parent_y + m_t
@@ -353,6 +358,75 @@ pub fn LayoutEngine.compute(
                 nodes[cid].comp_w = std.num.max(cw, 0i32)
                 nodes[cid].comp_h = std.num.max(ch, 0i32)
                 cursor_y += ch + sp
+            }
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: true
+                })
+            }
+        } else if kind == .Flow {
+            let sp = nodes[ni].spacing.to_i32()
+            let cx = cur_x
+            let cy = cur_y
+            let row_h: i32 = 0i32
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || is_non_layout_item(nodes[cid].kind) { continue }
+                let cw = std.num.max(node_intrinsic_w(nodes[cid]), 1i32)
+                let ch = std.num.max(node_intrinsic_h(nodes[cid]), 1i32)
+                if cx > cur_x && (cx + cw) > (cur_x + cur_w) {
+                    cx = cur_x
+                    cy += row_h + sp
+                    row_h = 0i32
+                }
+                nodes[cid].abs_x = cx
+                nodes[cid].abs_y = cy
+                nodes[cid].comp_w = cw
+                nodes[cid].comp_h = ch
+                cx += cw + sp
+                if ch > row_h { row_h = ch }
+            }
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: true
+                })
+            }
+        } else if kind == .GridLayout {
+            let sp = nodes[ni].spacing.to_i32()
+            let cols = std.num.max(nodes[ni].grid_columns, 1i32)
+            let cell_w = std.num.max((cur_w - (cols - 1i32) * sp) / cols, 1i32)
+            let vis_idx: i32 = 0i32
+            let cy = cur_y
+            let row_h: i32 = 0i32
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || is_non_layout_item(nodes[cid].kind) { continue }
+                let col = vis_idx % cols
+                if col == 0i32 && vis_idx > 0i32 {
+                    cy += row_h + sp
+                    row_h = 0i32
+                }
+                let ch = std.num.max(node_intrinsic_h(nodes[cid]), 24i32)
+                let cw = if nodes[cid].layout_fill_w { cell_w } else {
+                    let iw = node_intrinsic_w(nodes[cid])
+                    if iw > 0i32 { std.num.min(iw, cell_w) } else { cell_w }
+                }
+                nodes[cid].abs_x = cur_x + col * (cell_w + sp)
+                nodes[cid].abs_y = cy
+                nodes[cid].comp_w = cw
+                nodes[cid].comp_h = ch
+                if ch > row_h { row_h = ch }
+                vis_idx += 1i32
             }
             let rev = n_ch
             while rev > 0u64 {

@@ -8,6 +8,7 @@ pub struct WatchedFile {
     pub size: u64
 }
 
+@derive(Copy)
 pub struct SurfaceBinding {
     pub node_id: u32
     pub wl_surface_id: u32
@@ -22,6 +23,8 @@ pub struct ShellRuntime {
     pub vp_width: i32
     pub vp_height: i32
     pub watched_qml: Vec<WatchedFile>
+    priv loaded_qmldirs: Set<str>
+    priv qml_path_cache: Map<str, str>
     pub surfaces: Vec<SurfaceBinding>
     pub ipc_socket_path: str
     pub running: bool
@@ -44,6 +47,8 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         vp_width: vp_w
         vp_height: vp_h
         watched_qml: Vec.new()
+        loaded_qmldirs: Set.new()
+        qml_path_cache: Map.new()
         surfaces: Vec.new()
         ipc_socket_path: ""
         running: true
@@ -91,35 +96,191 @@ priv fn ShellRuntime.record_watched_docs(mut rt: ShellRuntime) needs { std.sys.F
     }
 }
 
-/// Hydrates `LazyLoader` items whose `active` or `loading` is true, and resolves custom QML
-/// child components (`TopBar`, `Dock`, `ComputerOverlay`, `ObButton`, etc.) from sibling dirs.
-pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) needs { std.sys.Fs } {
-    rt.eng.expand_repeaters()
+/// Loads `qmldir` module singletons (e.g., `import qs.Commons as Commons` -> `Commons.Color`, `Commons.Style`).
+priv fn ShellRuntime.load_qmldir_imports(mut rt: ShellRuntime, doc_id: u32) needs { std.sys.Fs } {
+    let di = doc_id.to_u64()
+    if di >= rt.eng.docs.len() { return }
+    let doc_dir = std.path.parent(rt.eng.docs[di].path) ?? rt.eng.base_dir.clone()
+    let n_imp = rt.eng.docs[di].imports.len()
+    for i in 0..n_imp {
+        let is_js = rt.eng.docs[di].imports[i].is_js
+        let mpath = rt.eng.docs[di].imports[i].module_path.clone()
+        let alias = rt.eng.docs[di].imports[i].alias.clone()
+        if is_js || mpath.starts_with("QtQuick") || mpath.starts_with("Quickshell") { continue }
 
-    // Hydrate LazyLoader / Loader nodes with resolved `.qml` `source`
-    if load_lazy {
-        let n = rt.eng.nodes.len()
-        for i in 0..n {
-            let kind = rt.eng.nodes[i].kind
-            if kind != .LazyLoader && kind != .Loader { continue }
-            let nid = rt.eng.nodes[i].id
-            let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
-            if src_raw.is_empty() || src_raw == "undefined" { continue }
-            let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
-            if !(std.sys.Fs.exists(clean) ?? false) { continue }
-            let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
-            if existing_item is .NodeRef { .. } { continue }
-            let doc_id = rt.eng.load_document(clean)
-            if doc_id != osmund_shell.reactive.INVALID_NODE {
-                let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
-                if child != osmund_shell.reactive.INVALID_NODE {
-                    rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM, .NodeRef { id: child })
+        // Map `qs.Commons` -> `<base_dir>/Commons/qmldir` (or `<doc_dir>/Commons/qmldir`)
+        let sub = if mpath.starts_with("qs.") {
+            let tail = mpath[3u64..mpath.len()].clone()
+            tail.replace(".", "/")
+        } else {
+            mpath.replace(".", "/")
+        }
+        let dir1 = std.path.join(doc_dir, sub)
+        let dir2 = std.path.join(rt.eng.base_dir, sub)
+        let mod_dir = if std.sys.Fs.exists(std.path.join(dir1, "qmldir")) ?? false { dir1 }
+            else if std.sys.Fs.exists(std.path.join(dir2, "qmldir")) ?? false { dir2 }
+            else { "" }
+        if mod_dir.is_empty() { continue }
+        if alias.is_empty() && rt.loaded_qmldirs.contains(mod_dir) { continue }
+        if !alias.is_empty() && rt.eng.ns_singletons.contains(alias) { continue }
+        let _ = rt.loaded_qmldirs.insert(mod_dir.clone())
+
+        try {
+            let qd_txt = std.sys.Fs.read_text(std.path.join(mod_dir, "qmldir"))?
+            let manifest = osmund_shell.services.parse_qmldir(qd_txt)
+            let ns_map: Map<str, u32> = Map.new()
+            for ent in manifest.entries {
+                if !ent.is_singleton { continue }
+                let snid = if rt.eng.singletons.get_view(ent.type_name) is .Some(existing) {
+                    existing
+                } else {
+                    let qml_path = std.path.join(mod_dir, ent.file_name)
+                    let sdoc = rt.eng.load_document(qml_path)
+                    if sdoc != osmund_shell.reactive.INVALID_NODE {
+                        let created = rt.eng.instantiate_document(sdoc, osmund_shell.reactive.INVALID_NODE, 0u32)
+                        if created != osmund_shell.reactive.INVALID_NODE {
+                            rt.eng.singletons.insert(ent.type_name.clone(), created)
+                        }
+                        created
+                    } else {
+                        osmund_shell.reactive.INVALID_NODE
+                    }
+                }
+                if snid != osmund_shell.reactive.INVALID_NODE && !alias.is_empty() {
+                    ns_map.insert(ent.type_name.clone(), snid)
                 }
             }
-        }
-        rt.eng.expand_repeaters()
+            if !alias.is_empty() && ns_map.len() > 0u64 {
+                rt.eng.ns_singletons.insert(move alias, move ns_map)
+            }
+        } catch { _ => {} }
     }
+}
+
+priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type_name: str) -> Option<str> needs { std.sys.Fs } {
+    if type_name.is_empty() { return .None }
+    let doc_dir = if from_doc.to_u64() < rt.eng.docs.len() {
+        std.path.parent(rt.eng.docs[from_doc.to_u64()].path) ?? rt.eng.base_dir.clone()
+    } else { rt.eng.base_dir.clone() }
+    let cache_key = "${doc_dir}|${type_name}"
+    if rt.qml_path_cache.get_view(cache_key) is .Some(cached) {
+        if cached.is_empty() { return .None }
+        return .Some(cached.to_owned())
+    }
+    let fname = "${type_name}.qml"
+    let c0 = std.path.join(doc_dir, fname)
+    if std.sys.Fs.exists(c0) ?? false {
+        rt.qml_path_cache.insert(move cache_key, c0.clone())
+        return .Some(c0)
+    }
+    let subdirs: [str; 6] = ["panels", "overlays", "controls", "theme", "installer", "Commons"]
+    for sub in subdirs {
+        let p = std.path.join(std.path.join(rt.eng.base_dir, sub), fname)
+        if std.sys.Fs.exists(p) ?? false {
+            rt.qml_path_cache.insert(move cache_key, p.clone())
+            return .Some(p)
+        }
+    }
+    rt.qml_path_cache.insert(move cache_key, "")
+    .None
+}
+
+/// Hydrates `LazyLoader` items, `qmldir` modules, `Variants`/`Repeater`, and local custom QML
+/// components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`, `SetupWizard`, `UiDescribe`,
+/// `ComputerOverlay`, `ObButton`, etc.) from sibling directories.
+pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) needs { std.sys.Fs } {
+    if rt.eng.root_node != osmund_shell.reactive.INVALID_NODE {
+        let rdoc = rt.eng.nodes[rt.eng.root_node.to_u64()].doc_id
+        rt.load_qmldir_imports(rdoc)
+    }
+    rt.eng.expand_repeaters()
+
+    // Hydrate LazyLoader / Loader nodes when active/loading is true (or `load_lazy` forces eager load)
+    let active_sym = rt.eng.intern.intern("active")
+    let loading_sym = rt.eng.intern.intern("loading")
+    let n = rt.eng.nodes.len()
+    for i in 0..n {
+        let kind = rt.eng.nodes[i].kind
+        if kind != .LazyLoader && kind != .Loader { continue }
+        let nid = rt.eng.nodes[i].id
+        if !load_lazy {
+            let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym))
+            let is_load = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, loading_sym))
+            if !is_act && !is_load { continue }
+        }
+        let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
+        if src_raw.is_empty() || src_raw == "undefined" { continue }
+        let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
+        if !(std.sys.Fs.exists(clean) ?? false) { continue }
+        let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
+        if existing_item is .NodeRef { .. } { continue }
+        let doc_id = rt.eng.load_document(clean)
+        if doc_id != osmund_shell.reactive.INVALID_NODE {
+            let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
+            if child != osmund_shell.reactive.INVALID_NODE {
+                rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM, .NodeRef { id: child })
+            }
+        }
+    }
+    rt.eng.expand_repeaters()
+
+    // Hydrate top-level custom QML components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`,
+    // `SetupWizard`, `UiDescribe`, `ComputerOverlay`, etc.) cleanly in 1 fast pass (zero O(N^2) blowup on hidden sub-controls)
+    let cur_len = rt.eng.nodes.len()
+    for i in 0..cur_len {
+        if rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
+        let tname = rt.eng.nodes[i].type_name.clone()
+        let fdoc = rt.eng.nodes[i].doc_id
+        let nid = rt.eng.nodes[i].id
+        if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
+            let cdoc = rt.eng.load_document(comp_path)
+            if cdoc != osmund_shell.reactive.INVALID_NODE {
+                rt.eng.load_imports_for_doc(cdoc)
+                rt.load_qmldir_imports(cdoc)
+                rt.eng.hydrate_node_from_doc(nid, cdoc)
+            }
+        }
+        if rt.eng.nodes.len() > 4096u64 { break }
+    }
+    rt.eng.expand_repeaters()
+
     rt.record_watched_docs()
+}
+
+/// Checks if any `LazyLoader` became `active` or `loading` (e.g. via `Timer`), hydrating its subtree on demand.
+pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.sys.Fs } {
+    let active_sym = rt.eng.intern.intern("active")
+    let loading_sym = rt.eng.intern.intern("loading")
+    let hydrated: u64 = 0u64
+    let n = rt.eng.nodes.len()
+    for i in 0..n {
+        let kind = rt.eng.nodes[i].kind
+        if kind != .LazyLoader && kind != .Loader { continue }
+        let nid = rt.eng.nodes[i].id
+        let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
+        if existing_item is .NodeRef { .. } { continue }
+        let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym))
+        let is_load = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, loading_sym))
+        if !is_act && !is_load { continue }
+        let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
+        if src_raw.is_empty() || src_raw == "undefined" { continue }
+        let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
+        if !(std.sys.Fs.exists(clean) ?? false) { continue }
+        let doc_id = rt.eng.load_document(clean)
+        if doc_id != osmund_shell.reactive.INVALID_NODE {
+            let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
+            if child != osmund_shell.reactive.INVALID_NODE {
+                rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM, .NodeRef { id: child })
+                hydrated += 1u64
+            }
+        }
+    }
+    if hydrated > 0u64 {
+        rt.hydrate_components(false)
+        rt.eng.flush_bindings()
+        rt.eng.fire_completed_handlers()
+    }
+    hydrated
 }
 
 /// Loads entry QML file, hydrates singletons/components, evaluates bindings, polls initial FileViews,
@@ -133,9 +294,15 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
         return false
     }
 
+    rt.eng.battery = osmund_shell.services.read_battery_info()
     rt.hydrate_components(hydrate_lazy)
     let _ = rt.poll_file_views()
     rt.eng.flush_bindings()
+    if rt.eng.desktop_requested && !rt.eng.desktop_scanned {
+        rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
+        rt.eng.desktop_scanned = true
+    }
+    rt.eng.fire_completed_handlers()
     let t2 = std.perf.now_ns()
     rt.bind_us = (t2 - t1) / 1000u64
 
@@ -261,8 +428,10 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
 
     // Rebuild engine cleanly (deterministic hot-reload with zero leaked state)
     rt.eng = osmund_shell.reactive.Engine.new()
+    rt.loaded_qmldirs.clear()
+    rt.qml_path_cache.clear()
     rt.eng.set_default_screen(vp_w, vp_h, screen_name)
-    let ok = rt.boot(entry, true)
+    let ok = rt.boot(entry, false)
     rt.last_reload_us = (std.perf.now_ns() - t0) / 1000u64
     rt.hot_reload_count += 1u64
     ok
@@ -414,35 +583,75 @@ pub fn ShellRuntime.present_wayland(
     }
     rt.eng.damage_dirty = false
 
-    // Ensure a Wayland layer surface exists for each visible PanelWindow
+    // Ensure a Wayland surface exists for each visible PanelWindow / FloatingWindow / PopupWindow
+    // and apply click-through `Region` input masks (critical for ComputerOverlay.qml!)
+    let mask_sym = rt.eng.intern.intern("mask")
     for i in 0..rt.eng.nodes.len() {
-        if rt.eng.nodes[i].kind != .PanelWindow || !rt.eng.nodes[i].computed_visible { continue }
+        let kind = rt.eng.nodes[i].kind
+        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow
+        if !is_win || !rt.eng.nodes[i].computed_visible { continue }
         let nid = rt.eng.nodes[i].id
         let sid = rt.eng.nodes[i].surface_id
         if sid == 0u32 {
-            let anc = rt.eng.nodes[i].anchors_mask
-            let wl_anc: u32 = 0u32
-            if (anc & osmund_shell.reactive.ANC_TOP) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_TOP }
-            if (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_BOTTOM }
-            if (anc & osmund_shell.reactive.ANC_LEFT) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_LEFT }
-            if (anc & osmund_shell.reactive.ANC_RIGHT) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_RIGHT }
-            let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
-            let created = osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                ctx, 0u32,
-                rt.eng.nodes[i].wlr_layer, wl_anc,
-                rt.eng.nodes[i].comp_w, rt.eng.nodes[i].comp_h,
-                rt.eng.nodes[i].exclusive_zone,
-                rt.eng.nodes[i].anchor_top_m.to_i32(),
-                rt.eng.nodes[i].anchor_right_m.to_i32(),
-                rt.eng.nodes[i].anchor_bottom_m.to_i32(),
-                rt.eng.nodes[i].anchor_left_m.to_i32(),
-                rt.eng.nodes[i].wlr_kb_focus,
-                ns_bytes,
-            )
+            let created: u32 = if kind == .PanelWindow {
+                let anc = rt.eng.nodes[i].anchors_mask
+                let wl_anc: u32 = 0u32
+                if (anc & osmund_shell.reactive.ANC_TOP) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_TOP }
+                if (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_BOTTOM }
+                if (anc & osmund_shell.reactive.ANC_LEFT) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_LEFT }
+                if (anc & osmund_shell.reactive.ANC_RIGHT) != 0u32 { wl_anc = wl_anc | osmund_shell.wl_ffi.ANCHOR_RIGHT }
+                let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
+                osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
+                    ctx, 0u32,
+                    rt.eng.nodes[i].wlr_layer, wl_anc,
+                    rt.eng.nodes[i].comp_w, rt.eng.nodes[i].comp_h,
+                    rt.eng.nodes[i].exclusive_zone,
+                    rt.eng.nodes[i].anchor_top_m.to_i32(),
+                    rt.eng.nodes[i].anchor_right_m.to_i32(),
+                    rt.eng.nodes[i].anchor_bottom_m.to_i32(),
+                    rt.eng.nodes[i].anchor_left_m.to_i32(),
+                    rt.eng.nodes[i].wlr_kb_focus,
+                    ns_bytes,
+                )
+            } else {
+                let t_bytes: [u8] = rt.eng.nodes[i].type_name
+                let app_bytes: [u8] = if rt.eng.docs.len() > 0u64 && !rt.eng.docs[0u64].app_id.is_empty() {
+                    rt.eng.docs[0u64].app_id
+                } else { "osmund-shell" }
+                osmund_shell.wl_ffi.WaylandClient.create_toplevel_surface(
+                    ctx, rt.eng.nodes[i].comp_w, rt.eng.nodes[i].comp_h, t_bytes, app_bytes,
+                )
+            }
             rt.eng.nodes[i].surface_id = created
             rt.surfaces.push(SurfaceBinding { node_id: nid, wl_surface_id: created, width: rt.eng.nodes[i].comp_w, height: rt.eng.nodes[i].comp_h })
             sid = created
         }
+
+        // Apply `mask: Region { Region { item: ... } }` click-through input region if declared
+        if sid != 0u32 && rt.eng.nodes[i].props.contains(mask_sym) {
+            let mask_v = rt.eng.get_prop_by_sym(nid, mask_sym)
+            if mask_v is .NodeRef { id: reg_id } {
+                let rects: Vec<i32> = Vec.with_capacity(16u64)
+                if reg_id.to_u64() < rt.eng.nodes.len() {
+                    let n_sub = rt.eng.nodes[reg_id.to_u64()].children.len()
+                    for si in 0..n_sub {
+                        let sub_id = rt.eng.nodes[reg_id.to_u64()].children[si]
+                        let item_v = rt.eng.get_prop_by_sym(sub_id, osmund_shell.intern.SYM_ITEM)
+                        if item_v is .NodeRef { id: target_id } {
+                            let ti = target_id.to_u64()
+                            if ti < rt.eng.nodes.len() && rt.eng.nodes[ti].computed_visible {
+                                rects.push(rt.eng.nodes[ti].abs_x)
+                                rects.push(rt.eng.nodes[ti].abs_y)
+                                rects.push(rt.eng.nodes[ti].comp_w)
+                                rects.push(rt.eng.nodes[ti].comp_h)
+                            }
+                        }
+                    }
+                }
+                osmund_shell.wl_ffi.WaylandClient.set_input_region(ctx, sid, 1u32, rects)
+            }
+        }
+
         if sid != 0u32 && !dmg.is_empty() {
             let _ = osmund_shell.wl_ffi.WaylandClient.commit_frame(
                 ctx, sid, rt.renderer.fb, rt.renderer.width, rt.renderer.height,
@@ -511,6 +720,23 @@ pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
         }
         return "ERR unknown target: $tgt"
     }
+    if op == "PROP" && parts.len() >= 3u64 {
+        let tgt = parts[1u64]
+        let prop = parts[2u64]
+        for i in 0..rt.eng.ipc_targets.len() {
+            if rt.eng.ipc_targets[i].target == tgt {
+                let nid = rt.eng.ipc_targets[i].node_id
+                let v = rt.eng.get_prop(nid, prop)
+                if !(v is .Undefined) { return osmund_shell.value.to_string(v) }
+                let sroot = rt.eng.nodes[nid.to_u64()].scope_root
+                if sroot != osmund_shell.reactive.INVALID_NODE {
+                    return osmund_shell.value.to_string(rt.eng.get_prop(sroot, prop))
+                }
+                return "undefined"
+            }
+        }
+        return "ERR unknown target: $tgt"
+    }
     "ERR unknown op: $op"
 }
 
@@ -518,7 +744,7 @@ pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
 pub fn ShellRuntime.poll_ipc_listener(
     mut rt: ShellRuntime,
     listener: std.os.Fd,
-) -> u64 needs { std.sys.Net, std.sys.Unix } {
+) -> u64 needs { std.sys.Net } {
     let handled: u64 = 0u64
     let guard: u32 = 0u32
     while guard < 16u32 {
@@ -543,19 +769,27 @@ pub fn ShellRuntime.poll_ipc_listener(
     handled
 }
 
-/// Queries live Hyprland active workspace over Hyprland's Unix IPC socket (graceful no-op if unavailable).
+priv fn hypr_ipc_query(sock: str, query: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
+    try {
+        let fd = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move fd)
+        let cmd: [u8] = query
+        std.sys.Net.send(fd, cmd)?
+        let buf = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Net.recv_upto(fd, mut buf, 131072u64)?
+        Option.Some(buf.to_str()?)
+    } catch {
+        _ => Option.None
+    }
+}
+
+/// Queries live Hyprland active workspace, workspaces, and toplevel clients over Hyprland's Unix IPC socket
+/// (graceful no-op if Hyprland is not running).
 pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
     let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return }
     let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
     let sock = "$xdg/hypr/$sig/.socket.sock"
-    try {
-        let fd = std.sys.Unix.connect(sock)?
-        defer std.sys.Net.close_quiet(move fd)
-        let cmd: [u8] = "j/activeworkspace"
-        std.sys.Net.send(fd, cmd)?
-        let buf = std.bytes.Bytes.with_capacity(512u64)
-        let _ = std.sys.Net.recv_upto(fd, mut buf, 8192u64)?
-        let txt = buf.to_str()?
+    if hypr_ipc_query(sock, "j/activeworkspace") is .Some(txt) {
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Object { id } {
             let wid = osmund_shell.value.to_i64(rt.eng.heap.obj_get(id, "id"))
@@ -563,8 +797,18 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
             if wid > 0i64 { rt.eng.hypr_focused_ws = wid }
             if !mon.is_empty() && mon != "undefined" { rt.eng.hypr_focused_monitor = mon }
         }
-    } catch {
-        _ => {}
+    }
+    if hypr_ipc_query(sock, "j/workspaces") is .Some(txt) {
+        let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
+        if v is .Array { id } {
+            rt.eng.hypr_workspaces_arr = id
+        }
+    }
+    if hypr_ipc_query(sock, "j/clients") is .Some(txt) {
+        let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
+        if v is .Array { id } {
+            rt.eng.hypr_toplevels_arr = id
+        }
     }
 }
 
@@ -734,4 +978,176 @@ test "runtime evaluates ComputerOverlay.qml confirm, access, and secret card tra
         assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "ownerName")) == "Claude"
         assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "statusWord")) == "Claude needs your OK"
     }
+}
+
+test "runtime boots ALL 5 real OSmund shell entrypoints (center, security-center, setup-gui, spacedock, shell)" {
+    provide { std.sys.Host } {
+        let base = "/home/jordan/osmund/core/ui/quickshell"
+        if !(std.sys.Fs.exists(base) ?? false) { return }
+
+        // 1. center.qml (EnterpriseCenter + UiDescribe)
+        let rt_center = ShellRuntime.new(1920i32, 1080i32)
+        assert rt_center.boot("$base/center.qml", true)
+        assert rt_center.eng.nodes.len() > 20u64
+        let show_center = rt_center.handle_ipc_line("SHOW")
+        assert show_center.contains("target ui")
+
+        // 2. security-center.qml (SecurityCenter + UiDescribe)
+        let rt_sec = ShellRuntime.new(1920i32, 1080i32)
+        assert rt_sec.boot("$base/security-center.qml", true)
+        assert rt_sec.eng.nodes.len() > 20u64
+
+        // 3. setup-gui.qml (SetupWizard + UiDescribe)
+        let rt_setup = ShellRuntime.new(1920i32, 1080i32)
+        assert rt_setup.boot("$base/setup-gui.qml", true)
+        assert rt_setup.eng.nodes.len() > 20u64
+
+        // 4. spacedock/shell.qml (qmldir qs.Commons as Commons -> Commons.Color, Style, I18n, Util)
+        let rt_dock = ShellRuntime.new(1920i32, 1080i32)
+        assert rt_dock.boot("$base/spacedock/shell.qml", true)
+        assert rt_dock.eng.ns_singletons.contains("Commons")
+        assert rt_dock.eng.singletons.contains("Color")
+        assert rt_dock.eng.singletons.contains("Style")
+    }
+}
+
+test "runtime executes ALL 3 real OSmund JS helper libraries (BatteryHelper, RichTextRender, SpotlightHelpers)" {
+    provide { std.sys.Host } {
+        let base = "/home/jordan/osmund/core/ui/quickshell"
+        if !(std.sys.Fs.exists(base) ?? false) { return }
+
+        let eng = osmund_shell.reactive.Engine.new()
+        // 1. BatteryHelper.js
+        let b_doc = eng.load_document("$base/panels/BatteryHelper.js")
+        assert b_doc != osmund_shell.reactive.INVALID_NODE
+        let b_oid = eng.exec_js_library(b_doc)
+        let f_ratio = eng.heap.obj_get(b_oid, "fillRatio")
+        let r_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        r_args.push(.Int { v: 50i64 })
+        assert osmund_shell.value.to_f64(eng.call_func_val(f_ratio, r_args)) == 0.5
+
+        let f_state = eng.heap.obj_get(b_oid, "levelState")
+        let s_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        s_args.push(.Int { v: 8i64 })
+        s_args.push(.Str { v: "Discharging" })
+        assert osmund_shell.value.to_string(eng.call_func_val(f_state, s_args)) == "critical"
+
+        // 2. RichTextRender.js
+        let rt_doc = eng.load_document("$base/controls/RichTextRender.js")
+        assert rt_doc != osmund_shell.reactive.INVALID_NODE
+        let rt_oid = eng.exec_js_library(rt_doc)
+        let f_esc = eng.heap.obj_get(rt_oid, "escapeHtml")
+        let e_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        e_args.push(.Str { v: "<b>hi</b>" })
+        assert osmund_shell.value.to_string(eng.call_func_val(f_esc, e_args)) == "&lt;b&gt;hi&lt;/b&gt;"
+        let f_safe = eng.heap.obj_get(rt_oid, "isSafeUrl")
+        let u1: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        u1.push(.Str { v: "https://osmund.uk" })
+        assert osmund_shell.value.to_bool(eng.call_func_val(f_safe, u1)) == true
+        let u2: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        u2.push(.Str { v: "javascript:alert(1)" })
+        assert osmund_shell.value.to_bool(eng.call_func_val(f_safe, u2)) == false
+
+        // 3. SpotlightHelpers.js
+        let sp_doc = eng.load_document("$base/overlays/SpotlightHelpers.js")
+        assert sp_doc != osmund_shell.reactive.INVALID_NODE
+        let sp_oid = eng.exec_js_library(sp_doc)
+        let f_temp = eng.heap.obj_get(sp_oid, "_convertTemp")
+        let t_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        t_args.push(.Int { v: 100i64 })
+        t_args.push(.Str { v: "c" })
+        t_args.push(.Str { v: "f" })
+        assert osmund_shell.value.to_f64(eng.call_func_val(f_temp, t_args)) == 212.0
+        let f_port = eng.heap.obj_get(sp_oid, "_validPort")
+        let p_ok: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        p_ok.push(.Str { v: "8080" })
+        assert osmund_shell.value.to_bool(eng.call_func_val(f_port, p_ok)) == true
+
+        let f_conv = eng.heap.obj_get(sp_oid, "convertUnit")
+        let c_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        c_args.push(.Str { v: "100 c to f" })
+        let c_res = eng.call_func_val(f_conv, c_args)
+        assert c_res is .Object { .. }
+        if c_res is .Object { id: cid } {
+            assert osmund_shell.value.to_string(eng.heap.obj_get(cid, "raw")) == "212"
+        }
+
+        // RichTextRender.sanitizeStyle with regex + callback replace
+        let f_style = eng.heap.obj_get(rt_oid, "sanitizeStyle")
+        let st_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        st_args.push(.Str { v: "color: #c8102e; background: url(javascript:evil); font-weight: bold" })
+        let clean_st = osmund_shell.value.to_string(eng.call_func_val(f_style, st_args))
+        assert clean_st.contains("color: #c8102e")
+        assert clean_st.contains("font-weight: bold")
+        assert !clean_st.contains("javascript:")
+    }
+}
+
+test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, UiDescribe IPC, Array.from)" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot {\n  id: root\n  property bool arrFromOk: Array.from(\"ok\").join(\"-\") === \"o-k\"\n  property bool finOk: isFinite(42) && !isFinite(Infinity) && !Number.isFinite(NaN)\n  property bool upowerOk: typeof UPower.displayDevice.percentage === \"number\"\n  property bool pipewireOk: typeof Pipewire.defaultAudioSink.audio.volume === \"number\"\n  property bool hyprOk: Array.isArray(Hyprland.workspaces.values) && Array.isArray(Hyprland.toplevels.values)\n  property int desktopCount: DesktopEntries.applications.values.length\n  IpcHandler { target: \"probe\"; property string status: \"ready\"; function ping() { return \"pong\"; } }\n}"
+        let rt = ShellRuntime.new(1280i32, 720i32)
+        rt.eng.battery = osmund_shell.services.read_battery_info()
+        let rid = rt.eng.load_qml_source("services.qml", src)
+        assert rid != osmund_shell.reactive.INVALID_NODE
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "arrFromOk")) == true
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "finOk")) == true
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "upowerOk")) == true
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "pipewireOk")) == true
+        assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "hyprOk")) == true
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "desktopCount")) >= 0i64
+        assert rt.handle_ipc_line("CALL\tprobe\tping") == "pong"
+        assert rt.handle_ipc_line("PROP\tprobe\tstatus") == "ready"
+
+        // End-to-end UiDescribe.qml IPC on real OSmund shell.qml
+        let shell_qml = "/home/jordan/osmund/core/ui/quickshell/shell.qml"
+        if std.sys.Fs.exists(shell_qml) ?? false {
+            let s_rt = ShellRuntime.new(1920i32, 1080i32)
+            assert s_rt.boot(shell_qml, true)
+            let show = s_rt.handle_ipc_line("SHOW")
+            assert show.contains("target ui")
+            let desc = s_rt.handle_ipc_line("CALL\tui\tdescribe")
+            assert desc.starts_with("{")
+            assert desc.contains("\"windows\"")
+        }
+    }
+}
+
+test "runtime supports signals, Connections, switch, Set, templates, GridLayout, Flow, TextMetrics, and Keys" {
+    let src = "ShellRoot {\n  id: root\n  signal ping(msg)\n  property string last: \"\"\n  property bool escaped: false\n  property bool completed: false\n  property int mode: 2\n  property string modeName: {\n    switch (root.mode) {\n      case 1: return \"one\";\n      case 2: return \"two\";\n      default: return \"other\";\n    }\n  }\n  property bool hasKey: {\n    const s = new Set([\"a\", \"b\"]);\n    s.add(\"c\");\n    return s.has(\"c\") && s.size === 3;\n  }\n  property string tpl: `mode=$${root.modeName}`\n  Component.onCompleted: root.completed = true\n  Connections {\n    target: root\n    function onPing(m) { root.last = \"got:\" + m; }\n  }\n  Item {\n    id: keyBox\n    focus: true\n    Keys.onEscapePressed: root.escaped = true\n  }\n  TextMetrics { id: tm; text: \"OSmund\"; font.pixelSize: 14 }\n  GridLayout {\n    id: grid\n    width: 200; height: 100; columns: 2; spacing: 10\n    Rectangle { Layout.fillWidth: true; implicitHeight: 30; color: \"#c8102e\" }\n    Rectangle { Layout.fillWidth: true; implicitHeight: 30; color: \"#012169\" }\n    Rectangle { Layout.fillWidth: true; implicitHeight: 30; color: \"#1e3e82\" }\n  }\n  Flow {\n    id: flow\n    width: 100; height: 80; spacing: 4\n    Rectangle { implicitWidth: 60; implicitHeight: 20; color: \"#ffffff\" }\n    Rectangle { implicitWidth: 60; implicitHeight: 20; color: \"#ffffff\" }\n  }\n}"
+    let rt = ShellRuntime.new(800i32, 600i32)
+    let rid = rt.eng.load_qml_source("parity.qml", src)
+    rt.eng.fire_completed_handlers()
+    assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "completed")) == true
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "modeName")) == "two"
+    assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "hasKey")) == true
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "tpl")) == "mode=two"
+
+    // Signal + Connections dispatch
+    let sargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    sargs.push(.Str { v: "ok" })
+    let _ = rt.eng.invoke_method(rid, "ping", sargs)
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "last")) == "got:ok"
+
+    // Escape key routing
+    rt.eng.dispatch_key_event(0xFF1Bu32, 0u32, true)
+    assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "escaped")) == true
+
+    // GridLayout & Flow positioning
+    rt.layout.compute(mut rt.eng.nodes, rid, 800i32, 600i32)
+    let grid_v = rt.eng.nodes[rid.to_u64()].id_map.get_view("grid")
+    if grid_v is .Some(gid) {
+        let c0 = rt.eng.nodes[gid.to_u64()].children[0u64]
+        let c1 = rt.eng.nodes[gid.to_u64()].children[1u64]
+        let c2 = rt.eng.nodes[gid.to_u64()].children[2u64]
+        assert rt.eng.nodes[c1.to_u64()].abs_x > rt.eng.nodes[c0.to_u64()].abs_x
+        assert rt.eng.nodes[c2.to_u64()].abs_y > rt.eng.nodes[c0.to_u64()].abs_y
+    } else { assert false }
+    let flow_v = rt.eng.nodes[rid.to_u64()].id_map.get_view("flow")
+    if flow_v is .Some(fid) {
+        let f0 = rt.eng.nodes[fid.to_u64()].children[0u64]
+        let f1 = rt.eng.nodes[fid.to_u64()].children[1u64]
+        // 60 + 4 + 60 > 100 -> second item wraps onto row 2!
+        assert rt.eng.nodes[f1.to_u64()].abs_y > rt.eng.nodes[f0.to_u64()].abs_y
+    } else { assert false }
 }

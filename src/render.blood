@@ -548,6 +548,131 @@ pub fn Renderer.render_frame(
     dmg
 }
 
+/// Rich production frame renderer: composites FreeType2 anti-aliased TrueType & Nerd Font glyphs,
+/// decoded PNG/SVG `Image` surfaces, live `Canvas` 2D pixel buffers, and `TextInput` fields with
+/// automatic fallback to the zero-alloc 5x7 font.
+pub fn Renderer.render_frame_rich(
+    mut r: Renderer,
+    nodes: [osmund_shell.reactive.SceneNode],
+    paint_list: [u32],
+    bg_argb: u32,
+    force_full: bool,
+    mut font_eng: osmund_shell.font.FontEngine,
+    canvases: Map<u32, osmund_shell.canvas.Canvas2D>,
+) -> osmund_shell.layout.Rect needs { osmund_shell.font.GfxBridge, std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    let dmg = r.compute_damage(nodes, paint_list, force_full)
+    r.last_damage = dmg
+    if dmg.is_empty() {
+        let dt = std.perf.now_ns() - t0
+        r.frames_rendered += 1u64
+        r.total_ns += dt
+        return dmg
+    }
+
+    let skip_clear = r.fb_zeroed && bg_argb == 0u32
+    if !skip_clear && paint_list.len() > 0u64 {
+        let bni = paint_list[0u64].to_u64()
+        if bni < nodes.len() {
+            let bn = nodes[bni]
+            let is_rect = bn.kind == .PanelWindow || bn.kind == .PopupWindow || bn.kind == .FloatingWindow || bn.kind == .Rectangle
+            let opaque = ((bn.color >> 24u32) & 0xFFu32) == 255u32 && bn.opacity >= 1.0 && bn.radius.to_i32() <= 0i32
+            let covers = bn.abs_x <= dmg.x && bn.abs_y <= dmg.y && (bn.abs_x + bn.comp_w) >= (dmg.x + dmg.w) && (bn.abs_y + bn.comp_h) >= (dmg.y + dmg.h)
+            if is_rect && opaque && covers { skip_clear = true }
+        }
+    }
+    if !skip_clear {
+        clear_rect_simd(mut r.fb, r.width, r.height, dmg, bg_argb)
+    }
+    r.fb_zeroed = false
+
+    let px_count: u64 = 0u64
+    for i in 0..paint_list.len() {
+        let nid = paint_list[i]
+        let ni = nid.to_u64()
+        if ni >= nodes.len() { continue }
+        let n = nodes[ni]
+        let nr = osmund_shell.layout.Rect { x: n.abs_x, y: n.abs_y, w: n.comp_w, h: n.comp_h }
+        if !osmund_shell.layout.Rect.intersects(nr, dmg) { continue }
+
+        let op_f = std.num.clamp((n.opacity * 255.0).to_i64(), 0i64, 255i64).to_u32()
+        if op_f == 0u32 { continue }
+
+        let col = if op_f < 255u32 {
+            let ca = (((n.color >> 24u32) & 0xFFu32) * op_f) >> 8u32
+            (ca << 24u32) | (n.color & 0x00FFFFFFu32)
+        } else { n.color }
+
+        match n.kind {
+            .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle => {
+                px_count += draw_rounded_rect(
+                    mut r.fb, r.width, r.height,
+                    n.abs_x, n.abs_y, n.comp_w, n.comp_h,
+                    n.radius.to_i32(), col, n.border_w.to_i32(), n.border_color, dmg,
+                )
+            }
+            .Text | .TextInput => {
+                let tc = if col == 0u32 { 0xFFF8FAFCu32 } else { col }
+                let aa_px = font_eng.draw_text_aa(
+                    mut r.fb, r.width, r.height,
+                    n.abs_x, n.abs_y, n.comp_w,
+                    "", n.font_px, false, n.text, tc, dmg,
+                )
+                if aa_px > 0u64 {
+                    px_count += aa_px
+                } else {
+                    px_count += draw_text(mut r.fb, r.width, r.height, n.abs_x, n.abs_y, n.text, n.font_px, tc, dmg)
+                }
+            }
+            .Image => {
+                if n.props.get_view(osmund_shell.intern.SYM_SOURCE) is .Some(sv) {
+                    let src_s = osmund_shell.value.to_string(sv)
+                    if !src_s.is_empty() && src_s != "undefined" {
+                        if font_eng.load_image(src_s, n.comp_w, n.comp_h) {
+                            px_count += font_eng.blit_image(
+                                mut r.fb, r.width, r.height, src_s,
+                                n.abs_x, n.abs_y, n.comp_w, n.comp_h, op_f, dmg,
+                            )
+                        }
+                    }
+                }
+            }
+            .Canvas => {
+                if canvases.get_view(nid) is .Some(c2d) {
+                    let cw = c2d.width
+                    let ch = c2d.height
+                    let w_u = r.width.to_u64()
+                    let x0 = std.num.max(std.num.max(n.abs_x, 0i32), dmg.x)
+                    let y0 = std.num.max(std.num.max(n.abs_y, 0i32), dmg.y)
+                    let x1 = std.num.min(std.num.min(n.abs_x + cw, r.width), dmg.x + dmg.w)
+                    let y1 = std.num.min(std.num.min(n.abs_y + ch, r.height), dmg.y + dmg.h)
+                    for py in y0..y1 {
+                        let sy = (py - n.abs_y).to_u64() * cw.to_u64()
+                        let dy = py.to_u64() * w_u
+                        for px in x0..x1 {
+                            let sp = c2d.pixels[sy + (px - n.abs_x).to_u64()]
+                            let sp_a = (sp >> 24u32) & 0xFFu32
+                            let sa = if op_f >= 255u32 { sp_a } else { (sp_a * op_f + 127u32) / 255u32 }
+                            if sa > 0u32 {
+                                r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
+                                px_count += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let dt = std.perf.now_ns() - t0
+    r.frames_rendered += 1u64
+    r.total_ns += dt
+    if dt > r.max_ns { r.max_ns = dt }
+    r.pixels_painted += px_count
+    dmg
+}
+
 /// Dumps the current ARGB8888 framebuffer as a binary P6 PPM image for visual inspection.
 pub fn Renderer.dump_ppm(r: Renderer, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let header = "P6\n${r.width} ${r.height}\n255\n"

@@ -14,10 +14,10 @@ jobs:
       - name: Enforce zero-unsafe discipline across Bloodlang sources
         run: make check-unsafe
 
-      - name: Install Wayland build dependencies
+      - name: Install Wayland & graphics build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev clang
+          sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev libfreetype-dev libfontconfig1-dev libpng-dev clang
 
       - name: Install Bloodlang 0.0.26
         run: |

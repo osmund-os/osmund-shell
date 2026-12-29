@@ -963,6 +963,11 @@ pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
     let parts = trimmed.split("\t")
     if parts.len() == 0u64 { return "ERR empty" }
     let op = parts[0u64]
+    if op.starts_with("AI_") {
+        if osmund_shell.ai_mcp.handle_ai_ipc_command(mut rt, op, parts) is .Some(resp) {
+            return resp
+        }
+    }
     if op == "SHOW" {
         let out = std.bytes.Bytes.with_capacity(256u64)
         for i in 0..rt.eng.ipc_targets.len() {

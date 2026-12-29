@@ -75,7 +75,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "-n" || a == "--no-duplicate" { o.no_duplicate = true }
         else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
             // Accepted Quickshell compatibility flags
-        } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" {
+        } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" || a == "mcp" || a == "ai" {
             o.subcmd = a.clone()
             let j = i + 1u64
             while j < args.len() {
@@ -90,7 +90,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop TARGET PROP      Read a property from an IpcHandler target\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
+    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop TARGET PROP      Read a property from an IpcHandler target\n  mcp                       Run native zero-vision JSON-RPC 2.0 MCP stdio server\n  ai tree|find|click|hover|type|key|scroll|layout  Zero-vision AI semantic controls\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
     try { std.sys.Stdio.write_out(txt)? } catch { _ => {} }
 }
 
@@ -318,7 +318,32 @@ priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: st
         }
     }
     let req = ""
-    if subcmd == "kill" {
+    if subcmd == "mcp" {
+        return osmund_shell.ai_mcp.run_mcp_stdio_server(sock)
+    } else if subcmd == "ai" {
+        if sub_args.len() == 0u64 || sub_args[0u64] == "tree" {
+            req = if sub_args.len() >= 2u64 { "AI_TREE\t${sub_args[1u64]}" } else { "AI_TREE" }
+        } else if sub_args[0u64] == "find" && sub_args.len() >= 2u64 {
+            req = "AI_FIND\t${sub_args[1u64]}"
+        } else if sub_args[0u64] == "click" && sub_args.len() >= 2u64 {
+            let btn = if sub_args.len() >= 3u64 { sub_args[2u64].clone() } else { "left" }
+            req = "AI_CLICK\t${sub_args[1u64]}\t$btn"
+        } else if sub_args[0u64] == "hover" && sub_args.len() >= 2u64 {
+            req = "AI_HOVER\t${sub_args[1u64]}"
+        } else if sub_args[0u64] == "type" && sub_args.len() >= 3u64 {
+            let sub = if sub_args.len() >= 4u64 { sub_args[3u64].clone() } else { "0" }
+            req = "AI_TYPE\t${sub_args[1u64]}\t${sub_args[2u64]}\t$sub"
+        } else if sub_args[0u64] == "key" && sub_args.len() >= 2u64 {
+            req = "AI_KEY\t${sub_args[1u64]}"
+        } else if sub_args[0u64] == "scroll" && sub_args.len() >= 3u64 {
+            req = "AI_SCROLL\t${sub_args[1u64]}\t${sub_args[2u64]}"
+        } else if sub_args[0u64] == "layout" && sub_args.len() >= 2u64 {
+            req = "AI_SET_LAYOUT\t${sub_args[1u64]}"
+        } else {
+            std.sys.Stdio.eprintln("osmund-shell ai: usage: ai tree|find|click|hover|type|key|scroll|layout ...")
+            return 2u8
+        }
+    } else if subcmd == "kill" {
         req = "KILL"
     } else if subcmd == "list" {
         req = "SHOW"

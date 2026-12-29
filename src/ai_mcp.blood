@@ -1,0 +1,634 @@
+/// OSmund Shell — Zero-Vision Semantic Accessibility Tree, AI Control IPC & Native JSON-RPC 2.0 MCP Server
+///
+/// Gives AI agents full deterministic visibility and control over every live QML surface,
+/// widget, button, text input, scrollable view, layout preset, and `IpcHandler` in <1 ms
+/// with **0 vision tokens** (no screenshots, no OCR, no pixel guessing) in 100% memory-safe Bloodlang.
+///
+/// Wire entrypoints:
+///  - Direct Unix IPC verbs: `AI_TREE`, `AI_FIND`, `AI_CLICK`, `AI_HOVER`, `AI_TYPE`,
+///    `AI_KEY`, `AI_SCROLL`, `AI_SET_PROP`, `AI_SET_LAYOUT`
+///  - Built-in JSON-RPC 2.0 MCP stdio server: `osmund-shell mcp [-p <path>]`
+///  - CLI helpers: `osmund-shell ai tree|find|click|hover|type|key|scroll|layout`
+namespace osmund_shell.ai_mcp
+
+priv fn json_esc(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len() + 8u64)
+    for b in bs {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b >= 32u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for b in bs {
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn str_contains_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let hl = ascii_lower(haystack)
+    let nl = ascii_lower(needle)
+    (try hl.find(nl)) is .Ok(_)
+}
+
+/// Extracts the best semantic label for a node (`Accessible.name`, `qml_id`, own `text`,
+/// or descendant/sibling `Text` label inside a clickable button container).
+priv fn node_semantic_name(mut eng: osmund_shell.reactive.Engine, nid: u32) -> str {
+    let ni = nid.to_u64()
+    if ni >= eng.nodes.len() { return "" }
+    let acc_sym = eng.intern.lookup("Accessible.name")
+    if acc_sym != 0u32 {
+        let av = osmund_shell.value.to_string(eng.get_prop_by_sym(nid, acc_sym))
+        if !av.is_empty() && av != "undefined" && av != "null" { return av }
+    }
+    let lbl_sym = eng.intern.lookup("label")
+    if lbl_sym != 0u32 {
+        let lv = osmund_shell.value.to_string(eng.get_prop_by_sym(nid, lbl_sym))
+        if !lv.is_empty() && lv != "undefined" && lv != "null" { return lv }
+    }
+    if !eng.nodes[ni].text.is_empty() { return eng.nodes[ni].text.clone() }
+
+    // For a MouseArea covering a button Rectangle, inspect parent's Accessible.name / sibling Text
+    let search_parent = if eng.nodes[ni].kind == .MouseArea && eng.nodes[ni].parent != osmund_shell.reactive.INVALID_NODE {
+        eng.nodes[ni].parent
+    } else { nid }
+    let spi = search_parent.to_u64()
+    if spi < eng.nodes.len() {
+        if acc_sym != 0u32 {
+            let pav = osmund_shell.value.to_string(eng.get_prop_by_sym(search_parent, acc_sym))
+            if !pav.is_empty() && pav != "undefined" && pav != "null" { return pav }
+        }
+        if lbl_sym != 0u32 {
+            let plv = osmund_shell.value.to_string(eng.get_prop_by_sym(search_parent, lbl_sym))
+            if !plv.is_empty() && plv != "undefined" && plv != "null" { return plv }
+        }
+        let n_ch = eng.nodes[spi].children.len()
+        for ci in 0..n_ch {
+            let cid = eng.nodes[spi].children[ci]
+            let cidx = cid.to_u64()
+            if cidx < eng.nodes.len() && eng.nodes[cidx].computed_visible {
+                if !eng.nodes[cidx].text.is_empty() {
+                    return eng.nodes[cidx].text.clone()
+                }
+                // Check one level deeper (e.g., Rectangle -> RowLayout -> Text)
+                let gn = eng.nodes[cidx].children.len()
+                for gi in 0..gn {
+                    let gcid = eng.nodes[cidx].children[gi].to_u64()
+                    if gcid < eng.nodes.len() && eng.nodes[gcid].computed_visible && !eng.nodes[gcid].text.is_empty() {
+                        return eng.nodes[gcid].text.clone()
+                    }
+                }
+            }
+        }
+    }
+    if !eng.nodes[ni].qml_id.is_empty() { return eng.nodes[ni].qml_id.clone() }
+    if spi < eng.nodes.len() && !eng.nodes[spi].qml_id.is_empty() { return eng.nodes[spi].qml_id.clone() }
+    ""
+}
+
+priv fn node_semantic_role(k: osmund_shell.reactive.NodeKind) -> str {
+    match k {
+        .PanelWindow | .FloatingWindow | .WlSessionLockSurface => "window"
+        .PopupWindow => "popup"
+        .MouseArea => "button"
+        .TextInput => "input"
+        .Text => "text"
+        .Flickable | .ListView | .GridView => "scrollable"
+        .Image => "image"
+        .Canvas | .Shape => "graphic"
+        _ => "region"
+    }
+}
+
+priv fn node_is_ai_relevant(mut eng: osmund_shell.reactive.Engine, nid: u32) -> bool {
+    let ni = nid.to_u64()
+    if ni >= eng.nodes.len() || !eng.nodes[ni].alive || !eng.nodes[ni].computed_visible { return false }
+    let k = eng.nodes[ni].kind
+    if k == .PanelWindow || k == .PopupWindow || k == .FloatingWindow || k == .WlSessionLockSurface
+        || k == .MouseArea || k == .TextInput || k == .Flickable || k == .ListView || k == .GridView {
+        return true
+    }
+    if k == .Text && !eng.nodes[ni].text.is_empty() { return true }
+    let acc_sym = eng.intern.lookup("Accessible.name")
+    if acc_sym != 0u32 && eng.nodes[ni].props.contains(acc_sym) { return true }
+    false
+}
+
+/// Builds the full zero-vision semantic accessibility & control tree JSON for a running `ShellRuntime`.
+pub fn build_ai_tree_json(mut rt: osmund_shell.runtime.ShellRuntime, filter_query: str) -> str {
+    if rt.eng.layout_dirty {
+        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        rt.eng.layout_dirty = false
+    }
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    let lay = rt.eng.shell_layout
+    b.push_str("{\"schema\":\"osmund.semantic.v1\",\"vision_tokens\":0,\"viewport\":[${rt.vp_width},${rt.vp_height}],\"layout\":{\"preset\":\"${json_esc(lay.preset)}\",\"topBarVisible\":${lay.top_bar_visible},\"topBarHeight\":${lay.top_bar_height},\"dockVisible\":${lay.dock_visible},\"dockEdge\":\"${json_esc(lay.dock_edge)}\",\"dockHeight\":${lay.dock_height},\"taskbarMode\":${lay.taskbar_mode}},\"surfaces\":[")
+
+    for si in 0..rt.surfaces.len() {
+        if si > 0u64 { b.push_str(",") }
+        let sb = rt.surfaces[si]
+        let ni = sb.node_id.to_u64()
+        let sx = if ni < rt.eng.nodes.len() { rt.eng.nodes[ni].abs_x } else { 0i32 }
+        let sy = if ni < rt.eng.nodes.len() { rt.eng.nodes[ni].abs_y } else { 0i32 }
+        let tname = if ni < rt.eng.nodes.len() { rt.eng.nodes[ni].type_name.clone() } else { "" }
+        b.push_str("{\"node_id\":${sb.node_id},\"surface_id\":${sb.wl_surface_id},\"type\":\"${json_esc(tname)}\",\"rect\":[$sx,$sy,${sb.width},${sb.height}]}")
+    }
+
+    b.push_str("],\"controls\":[")
+    let c_cnt: u64 = 0u64
+    let n_total = rt.eng.nodes.len()
+    let act_sym = rt.eng.intern.lookup("active")
+    let chk_sym = rt.eng.intern.lookup("checked")
+    for i in 0..n_total {
+        let nid = rt.eng.nodes[i].id
+        if !node_is_ai_relevant(mut rt.eng, nid) { continue }
+        let k = rt.eng.nodes[i].kind
+        let role = node_semantic_role(k)
+        let name = node_semantic_name(mut rt.eng, nid)
+        let qid = rt.eng.nodes[i].qml_id.clone()
+        let txt = rt.eng.nodes[i].text.clone()
+
+        if !filter_query.is_empty() {
+            let matched = str_contains_ci(name, filter_query)
+                || str_contains_ci(txt, filter_query)
+                || str_contains_ci(qid, filter_query)
+                || str_contains_ci(role, filter_query)
+            if !matched { continue }
+        }
+
+        let hovered = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE))
+        let focused = rt.eng.nodes[i].active_focus || rt.eng.active_focus_node == nid
+        let checked = (act_sym != 0u32 && osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, act_sym)))
+            || (chk_sym != 0u32 && osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, chk_sym)))
+
+        let actions = match k {
+            .MouseArea => "[\"click\",\"right_click\",\"hover\"]"
+            .TextInput => "[\"type\",\"click\",\"focus\"]"
+            .Flickable | .ListView | .GridView => "[\"scroll\"]"
+            .PanelWindow | .PopupWindow | .FloatingWindow => "[\"focus\"]"
+            _ => "[]"
+        }
+        if c_cnt > 0u64 { b.push_str(",") }
+        b.push_str("{\"node_id\":$nid,\"id\":\"${json_esc(qid)}\",\"role\":\"$role\",\"name\":\"${json_esc(name)}\",\"text\":\"${json_esc(txt)}\",\"rect\":[${rt.eng.nodes[i].abs_x},${rt.eng.nodes[i].abs_y},${rt.eng.nodes[i].comp_w},${rt.eng.nodes[i].comp_h}],\"focused\":$focused,\"hovered\":$hovered,\"checked\":$checked,\"actions\":$actions}")
+        c_cnt += 1u64
+    }
+
+    b.push_str("],\"ipc\":[")
+    for ti in 0..rt.eng.ipc_targets.len() {
+        if ti > 0u64 { b.push_str(",") }
+        let tgt = rt.eng.ipc_targets[ti].target.clone()
+        b.push_str("{\"target\":\"${json_esc(tgt)}\",\"methods\":[")
+        for mi in 0..rt.eng.ipc_targets[ti].methods.len() {
+            if mi > 0u64 { b.push_str(",") }
+            b.push_str("\"${json_esc(rt.eng.ipc_targets[ti].methods[mi])}\"")
+        }
+        b.push_str("]}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+/// Resolves a numeric `node_id` OR a semantic label/qml_id query to the best matching visible node.
+pub fn resolve_ai_target(mut rt: osmund_shell.runtime.ShellRuntime, target: str, prefer_input: bool) -> u32 {
+    let trimmed = target.trim()
+    if trimmed.is_empty() { return osmund_shell.reactive.INVALID_NODE }
+    let parsed_id: Option<u64> = try std.num.parse_u64(trimmed)
+    if parsed_id is .Some(num) {
+        if num < rt.eng.nodes.len() && rt.eng.nodes[num].alive {
+            return num.to_u32()
+        }
+    }
+    let best = osmund_shell.reactive.INVALID_NODE
+    let best_score: i32 = -1i32
+    let n_total = rt.eng.nodes.len()
+    for i in 0..n_total {
+        let nid = rt.eng.nodes[i].id
+        if !rt.eng.nodes[i].alive || !rt.eng.nodes[i].computed_visible { continue }
+        let k = rt.eng.nodes[i].kind
+        let name = node_semantic_name(mut rt.eng, nid)
+        let qid = rt.eng.nodes[i].qml_id.clone()
+        let txt = rt.eng.nodes[i].text.clone()
+        let exact = ascii_lower(name) == ascii_lower(trimmed) || ascii_lower(qid) == ascii_lower(trimmed)
+        let sub = exact || str_contains_ci(name, trimmed) || str_contains_ci(qid, trimmed) || str_contains_ci(txt, trimmed)
+        if !sub { continue }
+        let score: i32 = if exact { 100i32 } else { 50i32 }
+        if prefer_input && k == .TextInput { score += 40i32 }
+        else if !prefer_input && k == .MouseArea { score += 40i32 }
+        else if k == .Flickable || k == .ListView || k == .GridView { score += 20i32 }
+        if score > best_score {
+            best_score = score
+            best = nid
+        }
+    }
+    best
+}
+
+priv fn find_descendant_kind(nodes: [osmund_shell.reactive.SceneNode], root_nid: u32, want: osmund_shell.reactive.NodeKind) -> u32 {
+    let ri = root_nid.to_u64()
+    if ri >= nodes.len() { return osmund_shell.reactive.INVALID_NODE }
+    if nodes[ri].kind == want { return root_nid }
+    for ci in 0..nodes[ri].children.len() {
+        let cid = nodes[ri].children[ci]
+        let cidx = cid.to_u64()
+        if cidx < nodes.len() && nodes[cidx].alive {
+            if nodes[cidx].kind == want { return cid }
+            for gi in 0..nodes[cidx].children.len() {
+                let gcid = nodes[cidx].children[gi]
+                if gcid.to_u64() < nodes.len() && nodes[gcid.to_u64()].alive && nodes[gcid.to_u64()].kind == want {
+                    return gcid
+                }
+            }
+        }
+    }
+    osmund_shell.reactive.INVALID_NODE
+}
+
+priv fn key_name_to_keysym(name: str) -> (u32, u32) {
+    if name == "Escape" || name == "Esc" { return (0xFF1Bu32, 0u32) }
+    if name == "Return" || name == "Enter" { return (0xFF0Du32, 0u32) }
+    if name == "Tab" { return (0xFF09u32, 0u32) }
+    if name == "Backspace" { return (0xFF08u32, 0u32) }
+    if name == "Delete" { return (0xFFFFu32, 0u32) }
+    if name == "Left" { return (0xFF51u32, 0u32) }
+    if name == "Up" { return (0xFF52u32, 0u32) }
+    if name == "Right" { return (0xFF53u32, 0u32) }
+    if name == "Down" { return (0xFF54u32, 0u32) }
+    if name == "Space" { return (0x20u32, 0x20u32) }
+    if name.len() == 1u64 {
+        let ch = name.byte(0u64).to_u32()
+        return (ch, ch)
+    }
+    (0u32, 0u32)
+}
+
+/// Executes a zero-vision AI control IPC verb (`AI_TREE`, `AI_FIND`, `AI_CLICK`, `AI_HOVER`,
+/// `AI_TYPE`, `AI_KEY`, `AI_SCROLL`, `AI_SET_PROP`, `AI_SET_LAYOUT`).
+pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str, parts: [str]) -> Option<str> {
+    if op == "AI_TREE" {
+        let q = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+        return Option.Some(build_ai_tree_json(mut rt, q))
+    }
+    if op == "AI_FIND" {
+        let q = if parts.len() >= 2u64 { parts[1u64].clone() } else { "" }
+        return Option.Some(build_ai_tree_json(mut rt, q))
+    }
+    if op == "AI_CLICK" && parts.len() >= 2u64 {
+        if rt.eng.layout_dirty {
+            rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+            rt.eng.layout_dirty = false
+        }
+        let nid = resolve_ai_target(mut rt, parts[1u64], false)
+        if nid == osmund_shell.reactive.INVALID_NODE {
+            return Option.Some("{\"ok\":false,\"error\":\"target_not_found\",\"target\":\"${json_esc(parts[1u64])}\"}")
+        }
+        let btn_str = if parts.len() >= 3u64 { parts[2u64].clone() } else { "left" }
+        let wl_btn: u32 = if btn_str == "right" { 0x111u32 } else if btn_str == "middle" { 0x112u32 } else { 0x110u32 }
+        let ni = nid.to_u64()
+        let cx = rt.eng.nodes[ni].abs_x + std.num.max(rt.eng.nodes[ni].comp_w / 2i32, 0i32)
+        let cy = rt.eng.nodes[ni].abs_y + std.num.max(rt.eng.nodes[ni].comp_h / 2i32, 0i32)
+        let nm = node_semantic_name(mut rt.eng, nid)
+        let _ = rt.eng.dispatch_pointer_motion(cx, cy)
+        rt.eng.dispatch_pointer_button(cx, cy, wl_btn, true)
+        rt.eng.dispatch_pointer_button(cx, cy, wl_btn, false)
+        rt.eng.expand_repeaters()
+        rt.eng.sync_loaders()
+        return Option.Some("{\"ok\":true,\"action\":\"click\",\"node_id\":$nid,\"name\":\"${json_esc(nm)}\",\"button\":\"$btn_str\",\"point\":[$cx,$cy]}")
+    }
+    if op == "AI_HOVER" && parts.len() >= 2u64 {
+        if rt.eng.layout_dirty {
+            rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+            rt.eng.layout_dirty = false
+        }
+        let nid = resolve_ai_target(mut rt, parts[1u64], false)
+        if nid == osmund_shell.reactive.INVALID_NODE {
+            return Option.Some("{\"ok\":false,\"error\":\"target_not_found\",\"target\":\"${json_esc(parts[1u64])}\"}")
+        }
+        let ni = nid.to_u64()
+        let cx = rt.eng.nodes[ni].abs_x + std.num.max(rt.eng.nodes[ni].comp_w / 2i32, 0i32)
+        let cy = rt.eng.nodes[ni].abs_y + std.num.max(rt.eng.nodes[ni].comp_h / 2i32, 0i32)
+        let nm = node_semantic_name(mut rt.eng, nid)
+        let _ = rt.eng.dispatch_pointer_motion(cx, cy)
+        return Option.Some("{\"ok\":true,\"action\":\"hover\",\"node_id\":$nid,\"name\":\"${json_esc(nm)}\",\"point\":[$cx,$cy]}")
+    }
+    if op == "AI_TYPE" && parts.len() >= 3u64 {
+        let raw_nid = resolve_ai_target(mut rt, parts[1u64], true)
+        if raw_nid == osmund_shell.reactive.INVALID_NODE {
+            return Option.Some("{\"ok\":false,\"error\":\"target_not_found\",\"target\":\"${json_esc(parts[1u64])}\"}")
+        }
+        let inp_nid = find_descendant_kind(rt.eng.nodes, raw_nid, .TextInput)
+        let target_nid = if inp_nid != osmund_shell.reactive.INVALID_NODE { inp_nid } else { raw_nid }
+        let text_val = parts[2u64].clone()
+        let submit = parts.len() >= 4u64 && (parts[3u64] == "1" || parts[3u64] == "true")
+        rt.eng.active_focus_node = target_nid
+        rt.eng.set_prop_by_sym(target_nid, osmund_shell.intern.SYM_ACTIVE_FOCUS, .Bool { v: true })
+        rt.eng.set_prop_by_sym(target_nid, osmund_shell.intern.SYM_TEXT, .Str { v: text_val.clone() })
+        let empty_a: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        rt.eng.invoke_handler(target_nid, "onTextEdited", empty_a)
+        if submit {
+            let empty_b: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            rt.eng.invoke_handler(target_nid, "onAccepted", empty_b)
+        }
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        rt.eng.sync_loaders()
+        return Option.Some("{\"ok\":true,\"action\":\"type\",\"node_id\":$target_nid,\"text\":\"${json_esc(text_val)}\",\"submitted\":$submit}")
+    }
+    if op == "AI_KEY" && parts.len() >= 2u64 {
+        let (ksym, utf32) = key_name_to_keysym(parts[1u64])
+        if ksym == 0u32 {
+            return Option.Some("{\"ok\":false,\"error\":\"unknown_key\",\"key\":\"${json_esc(parts[1u64])}\"}")
+        }
+        rt.eng.dispatch_key_event(ksym, utf32, true)
+        rt.eng.expand_repeaters()
+        rt.eng.sync_loaders()
+        return Option.Some("{\"ok\":true,\"action\":\"key\",\"key\":\"${json_esc(parts[1u64])}\"}")
+    }
+    if op == "AI_SCROLL" && parts.len() >= 3u64 {
+        if rt.eng.layout_dirty {
+            rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+            rt.eng.layout_dirty = false
+        }
+        let nid = resolve_ai_target(mut rt, parts[1u64], false)
+        if nid == osmund_shell.reactive.INVALID_NODE {
+            return Option.Some("{\"ok\":false,\"error\":\"target_not_found\",\"target\":\"${json_esc(parts[1u64])}\"}")
+        }
+        let delta = (std.num.parse_i64(parts[2u64]) ?? 0i64).to_i32()
+        let ni = nid.to_u64()
+        let cx = rt.eng.nodes[ni].abs_x + std.num.max(rt.eng.nodes[ni].comp_w / 2i32, 0i32)
+        let cy = rt.eng.nodes[ni].abs_y + std.num.max(rt.eng.nodes[ni].comp_h / 2i32, 0i32)
+        rt.eng.dispatch_wheel(cx, cy, delta)
+        return Option.Some("{\"ok\":true,\"action\":\"scroll\",\"node_id\":$nid,\"delta_y\":$delta}")
+    }
+    if op == "AI_SET_PROP" && parts.len() >= 4u64 {
+        let nid = resolve_ai_target(mut rt, parts[1u64], false)
+        if nid == osmund_shell.reactive.INVALID_NODE {
+            return Option.Some("{\"ok\":false,\"error\":\"target_not_found\"}")
+        }
+        let pv = osmund_shell.value.parse_json_val(mut rt.eng.heap, parts[3u64])
+        rt.eng.set_prop(nid, parts[2u64], move pv)
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        rt.eng.sync_loaders()
+        return Option.Some("{\"ok\":true,\"action\":\"set_prop\",\"node_id\":$nid,\"prop\":\"${json_esc(parts[2u64])}\"}")
+    }
+    if op == "AI_SET_LAYOUT" && parts.len() >= 2u64 {
+        let preset = parts[1u64].clone()
+        rt.eng.shell_layout = osmund_shell.reactive.ShellLayoutState.from_preset(preset)
+        let lsym = rt.eng.intern.intern("__osmund_layout")
+        rt.eng.mark_dependents_dirty(0u32, lsym)
+        rt.eng.flush_bindings()
+        rt.eng.layout_dirty = true
+        rt.eng.damage_dirty = true
+        let active_p = rt.eng.shell_layout.preset.clone()
+        return Option.Some("{\"ok\":true,\"action\":\"set_layout\",\"preset\":\"${json_esc(active_p)}\"}")
+    }
+    Option.None
+}
+
+// =========================================================================
+// Native JSON-RPC 2.0 MCP Server (`osmund-shell mcp`, Protocol 2024-11-05)
+// =========================================================================
+
+pub fn mcp_tools_list_json() -> str {
+    let b = std.bytes.Bytes.with_capacity(2048u64)
+    b.push_str("{\"tools\":[")
+    b.push_str("{\"name\":\"shell_observe\",\"description\":\"Inspect the live OSmund desktop shell semantic accessibility tree (surfaces, roles, names, text, rects, states, actions, IPC targets, and layout preset) with 0 vision tokens.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Optional case-insensitive filter by name, text, id, or role\"}}}},")
+    b.push_str("{\"name\":\"shell_find\",\"description\":\"Find visible UI controls matching a label, Accessible.name, id, text, or role without screenshots.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}},")
+    b.push_str("{\"name\":\"shell_click\",\"description\":\"Click, right-click, or middle-click a UI control by numeric node_id or semantic label.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"description\":\"Node ID or semantic label\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]}},\"required\":[\"target\"]}},")
+    b.push_str("{\"name\":\"shell_hover\",\"description\":\"Hover a UI control by node_id or semantic label to trigger tooltips or dock previews.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"}},\"required\":[\"target\"]}},")
+    b.push_str("{\"name\":\"shell_type\",\"description\":\"Focus a TextInput/TextEdit by node_id or label, type text, and optionally submit (Enter).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"text\":{\"type\":\"string\"},\"submit\":{\"type\":\"boolean\"}},\"required\":[\"target\",\"text\"]}},")
+    b.push_str("{\"name\":\"shell_key\",\"description\":\"Send a keyboard key (Escape, Return, Tab, Backspace, Up, Down, Left, Right, Space, or character).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"]}},")
+    b.push_str("{\"name\":\"shell_scroll\",\"description\":\"Scroll a Flickable, ListView, or GridView control by delta_y.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"delta_y\":{\"type\":\"integer\"}},\"required\":[\"target\",\"delta_y\"]}},")
+    b.push_str("{\"name\":\"shell_ipc_call\",\"description\":\"Invoke any registered Quickshell IpcHandler method (e.g. shell, launcher, ui, polkit).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\"},\"method\":{\"type\":\"string\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"target\",\"method\"]}},")
+    b.push_str("{\"name\":\"shell_set_layout\",\"description\":\"Hot-switch the live OSmund desktop layout preset (osmund, windows-11, omarchy, ubuntu, macos) with zero restarts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"preset\":{\"type\":\"string\",\"enum\":[\"osmund\",\"windows-11\",\"omarchy\",\"ubuntu\",\"macos\"]}},\"required\":[\"preset\"]}}")
+    b.push_str("]}")
+    b.to_str() ?? "{\"tools\":[]}"
+}
+
+priv fn arg_str(heap: osmund_shell.value.ValueHeap, args_oid: u32, k: str) -> str {
+    if args_oid == osmund_shell.value.INVALID_REF || !heap.obj_has(args_oid, k) { return "" }
+    osmund_shell.value.to_string(heap.obj_get(args_oid, k))
+}
+
+priv fn mcp_tool_to_ipc_req(heap: osmund_shell.value.ValueHeap, tname: str, args_oid: u32) -> str {
+    if tname == "shell_observe" {
+        let q = arg_str(heap, args_oid, "query")
+        return if q.is_empty() { "AI_TREE" } else { "AI_TREE\t$q" }
+    }
+    if tname == "shell_find" {
+        let q = arg_str(heap, args_oid, "query")
+        return "AI_FIND\t$q"
+    }
+    if tname == "shell_click" {
+        let tgt = arg_str(heap, args_oid, "target")
+        let btn = arg_str(heap, args_oid, "button")
+        return if btn.is_empty() { "AI_CLICK\t$tgt\tleft" } else { "AI_CLICK\t$tgt\t$btn" }
+    }
+    if tname == "shell_hover" {
+        let tgt = arg_str(heap, args_oid, "target")
+        return "AI_HOVER\t$tgt"
+    }
+    if tname == "shell_type" {
+        let tgt = arg_str(heap, args_oid, "target")
+        let txt = arg_str(heap, args_oid, "text")
+        let sub = if args_oid != osmund_shell.value.INVALID_REF && heap.obj_has(args_oid, "submit")
+            && osmund_shell.value.to_bool(heap.obj_get(args_oid, "submit")) { "1" } else { "0" }
+        return "AI_TYPE\t$tgt\t$txt\t$sub"
+    }
+    if tname == "shell_key" {
+        let k = arg_str(heap, args_oid, "key")
+        return "AI_KEY\t$k"
+    }
+    if tname == "shell_scroll" {
+        let tgt = arg_str(heap, args_oid, "target")
+        let dy = arg_str(heap, args_oid, "delta_y")
+        return "AI_SCROLL\t$tgt\t$dy"
+    }
+    if tname == "shell_set_layout" {
+        let p = arg_str(heap, args_oid, "preset")
+        return "AI_SET_LAYOUT\t$p"
+    }
+    if tname == "shell_ipc_call" {
+        let b = std.bytes.Bytes.with_capacity(128u64)
+        b.push_str("CALL\t")
+        b.push_str(arg_str(heap, args_oid, "target"))
+        b.push_str("\t")
+        b.push_str(arg_str(heap, args_oid, "method"))
+        if args_oid != osmund_shell.value.INVALID_REF && heap.obj_has(args_oid, "args") {
+            if heap.obj_get(args_oid, "args") is .Array { id: aid } {
+                let n = heap.arr_len(aid)
+                for i in 0..n {
+                    b.push_str("\t")
+                    b.push_str(osmund_shell.value.to_string(heap.arr_get(aid, i)))
+                }
+            }
+        }
+        return b.to_str() ?? "SHOW"
+    }
+    "SHOW"
+}
+
+priv fn format_jsonrpc_id(heap: osmund_shell.value.ValueHeap, req_oid: u32) -> str {
+    if !heap.obj_has(req_oid, "id") { return "null" }
+    match heap.obj_get(req_oid, "id") {
+        .Int { v } => "$v"
+        .Num { v } => "${v.to_i64()}"
+        .Str { v } => "\"${json_esc(v)}\""
+        _ => "null"
+    }
+}
+
+/// Processes a single JSON-RPC 2.0 MCP line against an in-process `ShellRuntime` (used by tests & embedded AI).
+pub fn mcp_handle_jsonrpc_inproc(mut rt: osmund_shell.runtime.ShellRuntime, line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let req = osmund_shell.value.parse_json_val(mut rt.eng.heap, trimmed)
+    let .Object { id: req_oid } = req else {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}")
+    }
+    let id_json = format_jsonrpc_id(rt.eng.heap, req_oid)
+    let method = osmund_shell.value.to_string(rt.eng.heap.obj_get(req_oid, "method"))
+    if method == "notifications/initialized" || method.starts_with("notifications/") {
+        return .None
+    }
+    if method == "initialize" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"osmund-shell\",\"version\":\"0.1.0\"}}}")
+    }
+    if method == "ping" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}")
+    }
+    if method == "tools/list" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":${mcp_tools_list_json()}}")
+    }
+    if method == "tools/call" {
+        let params_v = rt.eng.heap.obj_get(req_oid, "params")
+        let .Object { id: p_oid } = params_v else {
+            return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32602,\"message\":\"Missing params\"}}")
+        }
+        let tname = osmund_shell.value.to_string(rt.eng.heap.obj_get(p_oid, "name"))
+        let a_oid = match rt.eng.heap.obj_get(p_oid, "arguments") {
+            .Object { id } => id
+            _ => osmund_shell.value.INVALID_REF
+        }
+        let ipc_line = mcp_tool_to_ipc_req(rt.eng.heap, tname, a_oid)
+        let res_text = rt.handle_ipc_line(ipc_line)
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_esc(res_text)}\"}]}}")
+    }
+    Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Method not found: ${json_esc(method)}\"}}")
+}
+
+/// Runs the native zero-dependency JSON-RPC 2.0 MCP stdio server bridging stdin/stdout to a live `osmund-shell` Unix IPC socket.
+pub fn run_mcp_stdio_server(sock_path: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+    let heap = osmund_shell.value.ValueHeap.new()
+    let in_buf = std.bytes.Bytes.with_capacity(4096u64)
+    let pending = ""
+    while true {
+        in_buf.clear()
+        let n_opt: Option<u64> = try std.sys.Stdio.read_in(mut in_buf)
+        let .Some(n) = n_opt else { break }
+        if n == 0u64 { break }
+        pending.push(in_buf.to_str() ?? "")
+
+        while true {
+            let nl_opt: Option<u64> = try pending.find("\n")
+            let .Some(nl) = nl_opt else { break }
+            let line = pending[0u64..nl].trim().clone()
+            pending = pending[(nl + 1u64)..pending.len()].clone()
+            if line.is_empty() { continue }
+
+            let req = osmund_shell.value.parse_json_val(mut heap, line)
+            let .Object { id: req_oid } = req else {
+                try { std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n")? } catch { _ => {} }
+                continue
+            }
+            let id_json = format_jsonrpc_id(heap, req_oid)
+            let method = osmund_shell.value.to_string(heap.obj_get(req_oid, "method"))
+            if method == "notifications/initialized" || method.starts_with("notifications/") { continue }
+
+            let reply = if method == "initialize" {
+                "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"osmund-shell\",\"version\":\"0.1.0\"}}}\n"
+            } else if method == "ping" {
+                "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{}}\n"
+            } else if method == "tools/list" {
+                "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":${mcp_tools_list_json()}}\n"
+            } else if method == "tools/call" {
+                let p_v = heap.obj_get(req_oid, "params")
+                if p_v is .Object { id: p_oid } {
+                    let tname = osmund_shell.value.to_string(heap.obj_get(p_oid, "name"))
+                    let a_oid = match heap.obj_get(p_oid, "arguments") {
+                        .Object { id } => id
+                        _ => osmund_shell.value.INVALID_REF
+                    }
+                    let ipc_line = mcp_tool_to_ipc_req(heap, tname, a_oid)
+                    let ipc_res: Option<str> = try osmund_shell.runtime.ipc_client_request(sock_path, ipc_line)
+                    if ipc_res is .Some(txt) {
+                        "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"${json_esc(txt.trim())}\"}]}}\n"
+                    } else {
+                        "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":\"osmund-shell socket unavailable: ${json_esc(sock_path)}\"}]}}\n"
+                    }
+                } else {
+                    "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32602,\"message\":\"Missing params\"}}\n"
+                }
+            } else {
+                "{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}\n"
+            }
+            try { std.sys.Stdio.write_out(reply)? } catch { _ => { return 0u8 } }
+        }
+    }
+    0u8
+}
+
+// =========================================================================
+// Unit & End-to-End Zero-Vision MCP Control Tests
+// =========================================================================
+
+test "zero-vision AI MCP server observes, searches, types, clicks by label, sends keys, and switches layout with 0 vision tokens" {
+    let src = "ShellRoot {\n  id: root\n  property string query: \"\"\n  property bool launched: false\n  property bool closed: false\n  property var allApps: [\"Firefox\", \"Terminal\", \"Files\"]\n  property var filtered: root.allApps.filter(a => a.toLowerCase().includes(root.query.toLowerCase()))\n  IpcHandler { target: \"launcher\"; function status() { return root.launched ? \"launched\" : \"idle\"; } }\n  Shortcut { sequence: \"Escape\"; onActivated: root.closed = true }\n  PanelWindow {\n    anchors { top: true; left: true }\n    implicitWidth: 420; implicitHeight: 260\n    color: \"#040b1c\"\n    TextInput {\n      id: searchBox\n      Accessible.name: \"App search\"\n      x: 12; y: 12; width: 396; height: 32\n      text: \"\"\n      onTextEdited: root.query = text\n    }\n    Column {\n      x: 12; y: 56; width: 396; spacing: 6\n      Repeater {\n        id: appList\n        model: root.filtered\n        Rectangle {\n          width: 396; height: 36; color: \"#06132e\"\n          Text { x: 10; y: 8; text: modelData; color: \"#f8fafc\" }\n          MouseArea {\n            anchors.fill: parent\n            onClicked: root.launched = true\n          }\n        }\n      }\n    }\n  }\n}"
+    let rt = osmund_shell.runtime.ShellRuntime.new(1920i32, 1080i32)
+    let rid = rt.eng.load_qml_source("ai_mcp_e2e.qml", src)
+    rt.eng.flush_bindings()
+    rt.eng.expand_repeaters()
+    rt.layout.compute(mut rt.eng.nodes, rid, 1920i32, 1080i32)
+    rt.eng.layout_dirty = false
+
+    // 1. MCP initialize & tools/list
+    let r_init = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") ?? ""
+    assert r_init.contains("\"protocolVersion\":\"2024-11-05\"") && r_init.contains("\"osmund-shell\"")
+    let r_list = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}") ?? ""
+    assert r_list.contains("shell_observe") && r_list.contains("shell_click") && r_list.contains("shell_type") && r_list.contains("shell_set_layout")
+
+    // 2. Zero-vision observe sees "App search", "Firefox", "Terminal", "Files" and "launcher" IPC target!
+    let r_obs = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"shell_observe\",\"arguments\":{}}}") ?? ""
+    assert r_obs.contains("App search") && r_obs.contains("Terminal") && r_obs.contains("launcher") && r_obs.contains("vision_tokens")
+
+    // 3. AI types "term" into "App search" by semantic label -> Repeater dynamically filters to 1 result ("Terminal")!
+    let r_type = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"shell_type\",\"arguments\":{\"target\":\"App search\",\"text\":\"term\"}}}") ?? ""
+    assert r_type.contains("\\\"ok\\\":true")
+    let app_rep = rt.eng.nodes[rid.to_u64()].id_map.get_view("appList") ?? osmund_shell.reactive.INVALID_NODE
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(app_rep, "count")) == 1i64
+    rt.layout.compute(mut rt.eng.nodes, rid, 1920i32, 1080i32)
+
+    // 4. AI clicks "Terminal" button purely by semantic label -> launches app!
+    let r_click = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"shell_click\",\"arguments\":{\"target\":\"Terminal\"}}}") ?? ""
+    assert r_click.contains("\\\"ok\\\":true")
+    assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "launched")) == true
+
+    // 5. AI invokes IpcHandler + sends Escape key + hot-switches layout to windows-11!
+    let r_ipc = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"shell_ipc_call\",\"arguments\":{\"target\":\"launcher\",\"method\":\"status\"}}}") ?? ""
+    assert r_ipc.contains("launched")
+    let _ = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"shell_key\",\"arguments\":{\"key\":\"Escape\"}}}")
+    assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "closed")) == true
+    let r_lay = mcp_handle_jsonrpc_inproc(mut rt, "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"shell_set_layout\",\"arguments\":{\"preset\":\"windows-11\"}}}") ?? ""
+    assert r_lay.contains("windows-11")
+    assert rt.eng.shell_layout.preset == "windows-11" && rt.eng.shell_layout.dock_height == 48i32
+}

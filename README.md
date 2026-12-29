@@ -1,53 +1,90 @@
 # OSmund Shell (`osmund-shell`)
 
-Pure-Bloodlang, **zero-`unsafe`** drop-in replacement for **Quickshell** with native **QML & ECMAScript compatibility**, built for [OSmund](https://osmund.uk).
+Pure-Bloodlang, **zero-`unsafe`** drop-in replacement for **Quickshell** with full **QML & ECMAScript compatibility**, **1:1 Hyprland & pure-Bloodlang `osmund-wm` interop**, **native Windows Win32/DWM + GDI ClearType support**, and **0.00% idle CPU / 0% GPU contention** — built as the default desktop shell for [OSmund](https://osmund.uk).
 
-## Highlights
+---
 
-- **100% OSmund QML & JS Parity** — Parses all **75 OSmund files (72 `.qml` + 3 `.js`, 1.88 MB, 4,271 QML objects)** and all **5 `qml-smoke` harness files with 0 errors**, and boots all **5 OSmund entrypoints** (`shell.qml` + deferred `Late.qml`, `center.qml`, `security-center.qml`, `setup-gui.qml`, `spacedock/shell.qml`).
-- **Full Quickshell & QML Runtime Surface** — `ShellRoot`, `PanelWindow` (`zwlr_layer_shell_v1` + `WlrLayershell` + click-through `Region` masks), `PopupWindow` & `FloatingWindow` (`xdg_toplevel`), `FileView` (live `watchChanges` for `hud.json`/`shell.json`), `Process` (`StdioCollector`, `SplitParser`), `Timer`, `IpcHandler` (`ipc show`/`call`/`prop`, including `UiDescribe.qml`), `Variants`, `Repeater`, `LazyLoader` (deferred `active`/`loading`), `Loader`, `Connections`, `signals`, `Component.onCompleted`, inline `component`, `RowLayout`/`ColumnLayout`/`GridLayout`/`Flow`/`anchors`, `TextMetrics`, `Keys` + hover input, `qmldir` module namespaces (`qs.Commons`), `.pragma library` JS modules (`BatteryHelper.js`, `RichTextRender.js`, `SpotlightHelpers.js`), ECMAScript regex engine (backtracking, lookaheads, `\uXXXX`, `\b`, `{m,n}`, callback `replace`), and real Linux backends for `DesktopEntries`, `Quickshell.iconPath`, `UPower`, `Pipewire`, `Bluetooth`, and `Hyprland` (`activeworkspace`, `workspaces`, `toplevels`).
-- **Zero `unsafe` in Bloodlang** — Verified automatically by `make check-unsafe` (0 `unsafe` blocks and 0 `std.Unsafe` references across `src/*.blood`).
-- **Decisively Faster & Lighter than Upstream C++/Qt6 Quickshell `0.3.2`:**
+## Performance & Footprint Benchmarks (vs Upstream C++/Qt6 Quickshell `0.3.2`)
 
-| Metric | `osmund-shell` (Bloodlang) | Upstream `quickshell 0.3.2` | Improvement |
+> **Low footprint never means slow:** `osmund-shell` uses single-syscall kernel `poll()` across Wayland + IPC + compositor events (`0.00%` idle CPU, instant `<1 ms` wakeup), adaptive 120 FPS animation pacing, `@budget(max_heap_allocs: 0)` reactive/layout hot paths, and 4× unrolled AVX2 `u32x8` SIMD software blitting (immune to GPU/OpenGL training contention).
+>
+> Every pull request automatically runs `bench/ci_bench.py` against `main` and posts a live **PR Performance & Footprint Benchmark comment** covering Idle/Active CPU %, Idle/Active RAM, IPC latency, cold startup, SIMD frame times, hot-reload, and binary size.
+
+| Metric | `osmund-shell` (Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Improvement |
 |---|---:|---:|---:|
-| Binary size (`--opt z` / `--opt 3`) | **871 KB** / **1.28 MB** | **10.82 MB** | **8.5× – 12.7× smaller** |
-| Dynamic shared libs (`ldd`) | **7** | **97** | **13.9× fewer** |
-| OS threads at runtime | **1** | **3 – 26** | **3× – 26× fewer** |
-| Cold startup (`reactive.qml`, wall median) | **2.28 ms** (0.38 ms internal) | **48.30 ms** | **21.2× faster** |
-| Memory (`reactive.qml` RSS) | **3.70 MB** | **49.53 MB** | **13.4× less RAM** |
-| Memory (`security-center.qml` RSS) | **4.75 MB** | **36.57 MB** (11 threads) | **7.7× less RAM** |
-| Memory (`shell.qml` frame 0 / full 23-overlay live) | **6.46 MB** / **32.98 MB** | **178.94 MB** (26 threads) | **5.4× – 27.7× less RAM** |
-| Zero-alloc reactive binding (`@budget`) | **351 ns** p50 / **692 ns** p99 | — | **2.85M updates/sec** |
-| Zero-alloc QML layout (`@budget`) | **233 ns** p50 / **280 ns** p99 | — | **4.29M frames/sec** |
-| Zero-alloc AVX2 SIMD TopBar render (`@budget`) | **8.55 µs** full / **664 ns** delta p50 | — | **117k full / 1.51M delta fps** |
-| Full `shell.qml` hot-reload | **4.40 ms** p50 | — | Deterministic rebuild |
+| **Idle CPU %** (settled TopBar) | **0.00%** (adaptive `poll()`) | ~0.2% – 1.5% (Qt timers + EGL) | **0% idle CPU / 0% GPU contention** |
+| **Active CPU %** (60 Hz animation + IPC bursts) | **0.83%** (1 thread) | 4% – 15% (multi-thread Qt/EGL) | **Ultra-light active draw** |
+| **Idle RAM (`TopBar` RSS / PSS / PrivDirty)** | **5.04 MB** / **2.05 MB** / **0.69 MB** | **51.57 MB** (minimal `reactive.qml`) | **10.2× less RAM** |
+| **Active RAM (60 Hz anim + IPC burst)** | **8.89 MB** RSS / **2.87 MB** PSS | **51.57 – 303.10 MB** | **5.8× – 34× less RAM** |
+| **Full 23-overlay `shell.qml` RAM (live)** | **6.46 MB** (frame 0) / **38.49 MB** (all 23 overlays) | **178.9 – 303.1 MB** (26–37 threads) | **4.6× – 7.9× less RAM** |
+| **Cold startup (`reactive.qml`, wall median)** | **2.17 ms** (0.38 ms internal) | **29.28 – 48.30 ms** | **13.5× – 22.3× faster** |
+| **Live compositor E2E (`TopBar.qml` on `osmund-wm-blood`)** | **11.83 ms** first frame / **6.63 MB** RSS | — | Instant native Wayland SHM |
+| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **3.20 ms** median (instant kernel wakeup) | — | Zero 250 ms idle poll stall |
+| **Zero-alloc reactive binding (`@budget`)** | **319 ns** p50 / **692 ns** p99 | — | **3.1M updates/sec** |
+| **Zero-alloc QML layout (`@budget`)** | **202 ns** p50 / **280 ns** p99 | — | **4.9M frames/sec** |
+| **Zero-alloc AVX2 SIMD 1920×24 TopBar render** | **8.55 – 9.21 µs** full / **664 – 803 ns** delta | — | **108k – 117k full / 1.25M+ delta fps** |
+| **Full QML hot-reload (`TopBar` / 23-overlay `shell.qml`)** | **0.82 ms** / **4.40 – 4.96 ms** | — | Deterministic instant reload |
+| **Binary size (`--opt z` / `--opt 3`)** | **983 KB** / **1.46 MB** | **10.82 MB** | **7.4× – 11.3× smaller** |
+| **Dynamic shared libs (`ldd`)** | **15** (with FreeType2 + Fontconfig + libpng) | **97** | **6.5× fewer libs** |
+| **OS threads at runtime** | **1** | **3 – 37** | **3× – 37× fewer threads** |
+| **`unsafe` blocks / `std.Unsafe`** | **0** (CI-enforced via `make check-unsafe`) | C++ codebase | 100% memory-safe Bloodlang |
 
-See [BENCHMARK.md](BENCHMARK.md) for the full methodology, hardware details, all 5 entrypoint profiles, and fairness notes.
+See [BENCHMARK.md](BENCHMARK.md) for the full methodology, hardware details, all 5 OSmund entrypoint profiles, and fairness notes.
+
+---
+
+## Key Capabilities
+
+- **Full Quickshell & QML Parity (Zero Stubs):**
+  - **Windowing & Wayland Protocols:** `ShellRoot`, `PanelWindow` (`zwlr_layer_shell_v1` + automatic `xdg_wm_base` fallback + `WlrLayershell` + click-through `Region` input masks), `PopupWindow` & `FloatingWindow` (`xdg_toplevel`), `WlSessionLock` (`ext-session-lock-v1`), `cursor-shape-v1`, `ext-foreign-toplevel-list-v1`, `wl_pointer` scroll wheel (`Flickable`/`ListView`), and full XKB UTF-32 keyboard input (`TextInput`/`TextField`).
+  - **Typography, Graphics & Animations:** Real FreeType2 + Fontconfig anti-aliased UTF-8 & Nerd Font glyph cache (`TextMetrics`), `libpng` + pure-Bloodlang SVG icon rasterizer, live `Canvas` (`CanvasRenderingContext2D`), `QtQuick.Shapes` (`PathSvg`), and `NumberAnimation` / `ColorAnimation` / `Behavior` with 16 `Easing` curves at 120 FPS active pacing.
+  - **1:1 Hyprland & Pure-Bloodlang `osmund-wm` Interop:** Auto-discovers `$OSMUND_WM_IPC_SOCK` / `$OSMUND_WM_EVENT_SOCK` (Bloodlang `osmund-wm-blood`) and `$HYPRLAND_INSTANCE_SIGNATURE` (`.socket.sock` + `.socket2.sock`), polling compositor events in the same kernel `poll()` as Wayland + IPC for `<1 ms` workspace, monitor, and active-window reactivity (`Hyprland.dispatch`, `monitors`, `monitorFor(screen)`, `focusedMonitor`, `focusedWorkspace`, `workspaces`, `toplevels`, `activeToplevel`, `refreshMonitors/Workspaces/Toplevels`).
+  - **Native Linux Desktop Services:** Live backends for `DesktopEntries`, `Quickshell.iconPath`, `UPower` (multi-device `/sys/class/power_supply`), `Pipewire` (`wpctl`), `Bluetooth` (`bluetoothctl`), `Networking` (`nmcli`), `Mpris` (`playerctl`), `SystemTray`, `Notifications`, `Polkit`, `Pam`, `Greetd` (`$GREETD_SOCK`), `Process` (`StdioCollector`/`SplitParser`), `FileView` (`watchChanges`), `Quickshell.Io.Socket`, and per-config Unix-socket `IpcHandler`.
+  - **Native Windows Win32/DWM & GDI ClearType Backend:** `csrc/win_client_bridge.c` + `csrc/gfx_bridge_win.c` implement the identical `oss_*` / `oss_gfx_*` C ABI via `EnumDisplayMonitors`, `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED`, `SetWindowRgn` click-through masks, 32-bit BGRA `StretchDIBits`, `MsgWaitForMultipleObjects`, and GDI `GetGlyphOutlineW` / `GetTextExtentPoint32W` — continuously compiled and smoke-tested on `windows-latest` CI.
+  - **100% OSmund QML/JS Compatibility:** Parses all **75 OSmund files (72 `.qml` + 3 `.js`, 1.88 MB, 4,271 objects)** and all **5 `qml-smoke` harness files with 0 errors**, booting all **5 OSmund entrypoints** (`shell.qml` + deferred `Late.qml`, `center.qml`, `security-center.qml`, `setup-gui.qml`, `spacedock/shell.qml`) with full `qmldir`, `.pragma library` JS modules, and backtracking ECMAScript regex support.
+
+---
 
 ## Architecture
 
 | Module | Responsibility |
 |---|---|
 | `src/intern.blood` | Dense `u32` `SymId` string interner with pre-interned hot QML/Quickshell property IDs |
-| `src/lexer.blood` | AVX2 `std.simd.u8x32` zero-allocation QML & ECMAScript tokenizer (comments, pragmas, regexes, templates, arrow fns) |
-| `src/ast.blood` & `src/parser.blood` | Flat arena-backed QML + Pratt JS AST & recursive-descent parser (100% pass on all 75 OSmund files + 5 `qml-smoke` files) |
-| `src/regex.blood` | Pure safe ECMAScript regex engine (`^`/`$`, `\b`/`\B`, `\uXXXX`/`\xXX`, character classes, `{m,n}`, lazy quantifiers, lookaheads, continuation-stack backtracking, capture groups, callback `replace`) |
-| `src/services.blood` | Pure safe Linux/Freedesktop service backends (`DesktopEntries` `.desktop` scanner, `Quickshell.iconPath`, `/sys/class/power_supply` `UPower.displayDevice`, `qmldir` manifest parser) |
+| `src/lexer.blood` | AVX2 `std.simd.u8x32` zero-allocation QML & ECMAScript tokenizer |
+| `src/ast.blood` & `src/parser.blood` | Flat arena-backed QML + Pratt JS AST & recursive-descent parser |
+| `src/regex.blood` | Pure safe ECMAScript regex engine (continuation-stack backtracking, lookaheads, `\uXXXX`, `\b`, `{m,n}`, callback `replace`) |
 | `src/value.blood` | Tagged `QmlVal` runtime, `ValueHeap`, CSS/Qt ARGB8888 color engine, `JSON.parse`/`stringify`, `Qt.formatDateTime` |
-| `src/reactive.blood` | Arena-backed `SceneNode` graph with inline hot fields, constant-literal binding elision, dependency-tracked reactive bindings, JS evaluator, recursive component hydration, signals/`Connections`, and Quickshell builtins |
-| `src/layout.blood` | Iterative QML `PanelWindow`/`FloatingWindow`/`PopupWindow`/`anchors`/`RowLayout`/`ColumnLayout`/`GridLayout`/`Flow` engine verified with `@budget(max_heap_allocs: 0)` |
-| `src/render.blood` | AVX2 `std.simd.u32x8` ARGB8888 software renderer, `fb_zeroed` zero-page preservation, compact 5×7 pixel font, per-node dirty-region damage tracker & PPM dumper |
-| `src/runtime.blood` | Multi-file component, `qmldir` singleton & `LazyLoader` hydration, `FileView` watcher, QML hot-reload, `Process` runner, Unix-socket IPC server/client, Hyprland IPC & Wayland presentation |
-| `src/wl_ffi.blood` & `csrc/wl_client_bridge.{h,c}` | Safe `extern service WaylandClient` bridge for `zwlr_layer_shell_v1`, `xdg_wm_base`, click-through `wl_region` input masks, double-buffered `memfd` `wl_shm`, `wl_output`, and `wl_seat` |
-| `src/main.blood` | Drop-in Quickshell CLI (`-p`, `-c`, `ipc show`, `ipc call`, `ipc prop`, `list`, `kill`, `--headless`, `--check-qml`, `--eval-once`, `--bench-suite`, `--dump-ppm`) |
+| `src/reactive.blood` | Arena-backed `SceneNode` graph, constant-literal binding elision, dependency-tracked bindings, JS evaluator, signals/`Connections`, `LazyLoader`, Quickshell/Hyprland builtins |
+| `src/layout.blood` | Iterative QML `PanelWindow`/`FloatingWindow`/`PopupWindow`/`anchors`/`RowLayout`/`ColumnLayout`/`GridLayout`/`Flow` engine (`@budget(max_heap_allocs: 0)`) |
+| `src/font.blood` & `csrc/gfx_bridge*.c` | FreeType2 + Fontconfig + libpng (Linux) and GDI ClearType (Windows) anti-aliased glyph & image caches |
+| `src/canvas.blood` | Live `CanvasRenderingContext2D` rasterizer, `QtQuick.Shapes` (`PathSvg`), and pure-Bloodlang `<svg>` icon rasterizer |
+| `src/animation.blood` | `NumberAnimation`, `ColorAnimation`, `Behavior`, and 16 `Easing` curves |
+| `src/render.blood` | AVX2 `std.simd.u32x8` ARGB8888 software renderer, `fb_zeroed` zero-page preservation, per-node dirty-region damage tracker & PPM dumper |
+| `src/hyprland.blood` | Live `.socket.sock` dispatch & `.socket2.sock` reactive event stream for Bloodlang `osmund-wm` and Hyprland |
+| `src/services.blood` & `src/services_live.blood` | Live Linux desktop service backends (`DesktopEntries`, `UPower`, `Pipewire`, `Bluetooth`, `Networking`, `Mpris`, `SystemTray`, `Notifications`, `Polkit`, `Pam`, `Greetd`, `Socket`) |
+| `src/runtime.blood` | Multi-file hydration, `FileView` watcher, QML hot-reload, adaptive idle/120 FPS wake scheduler, `Process` runner, per-config Unix IPC |
+| `src/wl_ffi.blood` & `csrc/{wl,win}_client_bridge.c` | Safe `extern service WaylandClient` bridge for Wayland (`zwlr_layer_shell_v1`, `xdg_wm_base`, `ext-session-lock-v1`, `cursor-shape-v1`, `ext-foreign-toplevel-list-v1`, multi-FD `poll()`) and Windows Win32/DWM |
+| `src/main.blood` | Drop-in Quickshell CLI (`-p`, `-c`, `-n`, `ipc show/call/prop`, `list`, `kill`, `--headless`, `--check-qml`, `--eval-once`, `--bench-suite`, `--dump-ppm`) |
+
+---
+
+## CI/CD & Automated Performance Tracking
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every push to `main` and every pull request:
+
+1. **Zero-`unsafe` gate** (`make check-unsafe`) — guarantees `0` `unsafe` blocks or `std.Unsafe` imports across `src/*.blood`.
+2. **Typecheck, unit/integration/parity tests, and dual release builds** (`make check && make test && make build && make build-optz` — 29 tests).
+3. **Automated PR Benchmark Comparison & Sticky Comment** — builds both the PR head and `origin/main`, runs `bench/ci_bench.py --compare --enforce-budgets` (measuring Idle CPU %, Idle RAM, Active CPU %, Active RAM, IPC latency, Cold Startup, Reactive/Layout/SIMD microbenchmarks, Hot-Reload, Binary size, `ldd` libs, OS threads), uploads JSON + Markdown artifacts, writes to the GitHub Actions Step Summary, and posts/updates a sticky benchmark diff table directly on the PR.
+4. **Native Windows Win32/DWM & GDI Verification** (`windows-latest`) — compiles `csrc/win_client_bridge.c`, `csrc/gfx_bridge_win.c`, and `csrc/win_bridge_smoke.c` under `cl /W3 /WX /O2` and runs the native Win32 bridge smoke test.
+
+---
 
 ## Build, Test, Install & Benchmark
 
-Requires Bloodlang `0.0.26` (`blood` on `PATH` or `~/.local/opt/blood-0.0.26/blood`), `wayland-scanner`, `libwayland-client`, and `libxkbcommon`.
+Requires Bloodlang `0.0.26` (`blood` on `PATH` or `~/.local/opt/blood-0.0.26/blood`), `wayland-scanner`, `libwayland-client`, `libxkbcommon`, `libfreetype`, `libfontconfig`, and `libpng`.
 
 ```bash
-# Generate Wayland protocol glue, enforce zero-unsafe check, typecheck & run all 22 tests
+# Generate Wayland protocol glue, enforce zero-unsafe check, typecheck & run all 29 tests
 make check
 make test
 
@@ -55,27 +92,32 @@ make test
 make build
 make build-optz
 
+# Run CI performance & resource suite (Idle/Active CPU & RAM, IPC, Cold Start, SIMD, Budgets)
+make ci-bench
+
+# Run head-to-head benchmark vs upstream /usr/bin/quickshell (if installed)
+make bench
+
 # Install osmund-shell (or drop-in symlinks for quickshell / qs)
 make install
 # make install-dropin
-
-# Run reproducible head-to-head benchmark vs upstream /usr/bin/quickshell
-make bench
 ```
 
 ## Drop-In CLI Usage
 
+Canonical config discovery checks `~/.config/osmund/quickshell/shell.qml`, `~/.config/quickshell/shell.qml`, `/usr/share/osmund/quickshell/shell.qml`, and falls back to `/usr/share/obuntu/quickshell/shell.qml`.
+
 ```bash
-# Run an existing Quickshell config directly
-osmund-shell -p /usr/share/obuntu/quickshell/shell.qml
+# Run an existing OSmund / Quickshell config directly
+osmund-shell -p /usr/share/osmund/quickshell/shell.qml
 
 # Validate an entire QML config tree
-osmund-shell --check-qml -p /usr/share/obuntu/quickshell
+osmund-shell --check-qml -p /usr/share/osmund/quickshell
 
 # Cold-boot headless, render 1st frame, dump PPM, and print JSON telemetry
-osmund-shell --eval-once -p /usr/share/obuntu/quickshell/panels/TopBar.qml --dump-ppm /tmp/topbar.ppm
+osmund-shell --eval-once -p /usr/share/osmund/quickshell/panels/TopBar.qml --dump-ppm /tmp/topbar.ppm
 
-# Communicate with a running instance via Unix-domain socket IPC
+# Communicate with a running instance via instant-wakeup Unix-domain socket IPC
 osmund-shell ipc show
 osmund-shell ipc call shell ready
 osmund-shell ipc call ui describe

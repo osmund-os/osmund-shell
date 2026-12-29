@@ -37,6 +37,14 @@ pub fn HyprClient.close(move hc: HyprClient) needs { std.sys.Net } {
     }
 }
 
+pub fn HyprClient.raw_evt_fd(hc: HyprClient) -> i32 {
+    if hc.evt_fd is .Some(fd) {
+        fd.borrow().raw_fd()
+    } else {
+        -1i32
+    }
+}
+
 /// Stateless command/query dispatch over Hyprland's `.socket.sock` (no retained linear FD).
 pub fn hypr_request_sock(sock_cmd: str, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
     if sock_cmd.is_empty() { return .None }
@@ -63,8 +71,20 @@ pub fn hypr_dispatch_sock(sock_cmd: str, cmd: str) -> bool needs { std.sys.Unix,
     hypr_request_sock(sock_cmd, wire) is .Some(_)
 }
 
-/// Discovers Hyprland sockets from `$HYPRLAND_INSTANCE_SIGNATURE` + `$XDG_RUNTIME_DIR`.
+/// Discovers Bloodlang `osmund-wm` or Hyprland IPC sockets (`$OSMUND_WM_IPC_SOCK` or `$HYPRLAND_INSTANCE_SIGNATURE`).
 pub fn HyprClient.init(mut hc: HyprClient) needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(ws) && !ws.is_empty() && (std.sys.Fs.exists(ws) ?? false) {
+        hc.sock_cmd = ws.clone()
+        let ev_env = std.sys.Env.var("OSMUND_WM_EVENT_SOCK") ?? ""
+        if !ev_env.is_empty() && (std.sys.Fs.exists(ev_env) ?? false) {
+            hc.sock_evt = move ev_env
+        } else if ws.ends_with(".socket.sock") {
+            let prefix = ws[0u64..(ws.len() - 12u64)].clone()
+            hc.sock_evt = "${prefix}.socket2.sock"
+        }
+        hc.available = true
+        return
+    }
     let .Some(sig) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else {
         hc.available = false
         return

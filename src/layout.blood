@@ -41,6 +41,16 @@ pub fn Rect.union_rect(a: Rect, b: Rect) -> Rect {
     Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
 
+pub fn Rect.intersect(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() || b.is_empty() { return Rect.empty() }
+    let x0 = std.num.max(a.x, b.x)
+    let y0 = std.num.max(a.y, b.y)
+    let x1 = std.num.min(a.x + a.w, b.x + b.w)
+    let y1 = std.num.min(a.y + a.h, b.y + b.h)
+    if x1 <= x0 || y1 <= y0 { return Rect.empty() }
+    Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
 @derive(Copy, Eq)
 priv struct WalkEntry {
     node_id: u32
@@ -50,6 +60,12 @@ priv struct WalkEntry {
     parent_h: i32
     parent_vis: bool
     assigned_pos: bool
+    parent_opacity: f64
+    has_clip: bool
+    clip_x: i32
+    clip_y: i32
+    clip_w: i32
+    clip_h: i32
 }
 
 pub struct LayoutEngine {
@@ -108,7 +124,8 @@ priv fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
         .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
         | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation
         | .ListModel | .Shortcut | .WheelHandler | .TapHandler | .HoverHandler
-        | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock => true
+        | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock
+        | .HyprlandFocusGrab | .Gradient | .GradientStop => true
         _ => false
     }
 }
@@ -125,6 +142,9 @@ pub fn LayoutEngine.compute(
     let t0 = std.perf.now_ns()
     le.paint_list.clear()
     le.stack.clear()
+    for i in 0..nodes.len() {
+        nodes[i].computed_visible = false
+    }
     if root_id == osmund_shell.reactive.INVALID_NODE || root_id.to_u64() >= nodes.len() {
         return
     }
@@ -137,6 +157,9 @@ pub fn LayoutEngine.compute(
         parent_h: vp_h
         parent_vis: true
         assigned_pos: false
+        parent_opacity: 1.0
+        has_clip: false
+        clip_x: 0i32, clip_y: 0i32, clip_w: vp_w, clip_h: vp_h
     })
 
     while le.stack.len() > 0u64 {
@@ -144,6 +167,8 @@ pub fn LayoutEngine.compute(
             node_id: osmund_shell.reactive.INVALID_NODE
             parent_x: 0i32, parent_y: 0i32, parent_w: 0i32, parent_h: 0i32
             parent_vis: false, assigned_pos: false
+            parent_opacity: 1.0, has_clip: false
+            clip_x: 0i32, clip_y: 0i32, clip_w: 0i32, clip_h: 0i32
         }
         let ni = entry.node_id.to_u64()
         if ni >= nodes.len() { continue }
@@ -154,9 +179,16 @@ pub fn LayoutEngine.compute(
             continue
         }
 
-        let vis = entry.parent_vis && nodes[ni].visible
+        let vis = entry.parent_vis && nodes[ni].visible && nodes[ni].alive
         nodes[ni].computed_visible = vis
         if !vis { continue }
+        let eff_op = entry.parent_opacity * nodes[ni].opacity
+        nodes[ni].eff_opacity = eff_op
+        nodes[ni].has_clip = entry.has_clip
+        nodes[ni].clip_x = entry.clip_x
+        nodes[ni].clip_y = entry.clip_y
+        nodes[ni].clip_w = entry.clip_w
+        nodes[ni].clip_h = entry.clip_h
 
         // Resolve node box (unless already placed by parent RowLayout/ColumnLayout/Row/Column)
         if !entry.assigned_pos {
@@ -211,8 +243,13 @@ pub fn LayoutEngine.compute(
             } else if kind == .FloatingWindow || kind == .PopupWindow {
                 if w <= 0i32 { w = if kind == .FloatingWindow { 760i32 } else { 260i32 } }
                 if h <= 0i32 { h = if kind == .FloatingWindow { 520i32 } else { 140i32 } }
-                x = std.num.max((vp_w - w) / 2i32, 0i32)
-                y = std.num.max((vp_h - h) / 2i32, 0i32)
+                if kind == .PopupWindow && (nodes[ni].x != 0.0 || nodes[ni].y != 0.0) {
+                    x = std.num.clamp(nodes[ni].x.to_i32(), 0i32, std.num.max(vp_w - w, 0i32))
+                    y = std.num.clamp(nodes[ni].y.to_i32(), 0i32, std.num.max(vp_h - h, 0i32))
+                } else {
+                    x = std.num.max((vp_w - w) / 2i32, 0i32)
+                    y = std.num.max((vp_h - h) / 2i32, 0i32)
+                }
             } else if (anc & osmund_shell.reactive.ANC_FILL) != 0u32 {
                 x = entry.parent_x + m_l
                 y = entry.parent_y + m_t
@@ -265,6 +302,25 @@ pub fn LayoutEngine.compute(
 
         let n_ch = nodes[ni].children.len()
         if n_ch == 0u64 { continue }
+
+        // Child clip rect: reset on top-level windows; intersect when `clip: true` or scrollable viewport
+        let ch_has_clip = entry.has_clip
+        let ch_cx = entry.clip_x
+        let ch_cy = entry.clip_y
+        let ch_cw = entry.clip_w
+        let ch_ch = entry.clip_h
+        if kind == .PanelWindow || kind == .PopupWindow || kind == .FloatingWindow || kind == .WlSessionLockSurface {
+            ch_has_clip = false
+            ch_cx = cur_x; ch_cy = cur_y; ch_cw = cur_w; ch_ch = cur_h
+        } else if nodes[ni].clip || kind == .Flickable || kind == .ListView || kind == .GridView {
+            let my_r = Rect { x: cur_x, y: cur_y, w: cur_w, h: cur_h }
+            let clipped = if ch_has_clip {
+                Rect.intersect(Rect { x: ch_cx, y: ch_cy, w: ch_cw, h: ch_ch }, my_r)
+            } else { my_r }
+            ch_has_clip = true
+            ch_cx = clipped.x; ch_cy = clipped.y; ch_cw = clipped.w; ch_ch = clipped.h
+        }
+        let ch_op = if kind == .PanelWindow || kind == .PopupWindow || kind == .FloatingWindow { nodes[ni].opacity } else { eff_op }
 
         // Container-specific child layout: RowLayout / Row / ColumnLayout / Column / Flow
         if kind == .RowLayout || kind == .Row {
@@ -319,6 +375,8 @@ pub fn LayoutEngine.compute(
                     node_id: cid
                     parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
                     parent_vis: true, assigned_pos: true
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
                 })
             }
         } else if kind == .ColumnLayout || kind == .Column {
@@ -369,6 +427,67 @@ pub fn LayoutEngine.compute(
                     node_id: cid
                     parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
                     parent_vis: true, assigned_pos: true
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+                })
+            }
+        } else if kind == .ListView {
+            let sp = nodes[ni].spacing.to_i32()
+            let scroll_y = nodes[ni].content_y.to_i32()
+            let cursor_y = cur_y - scroll_y
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || !nodes[cid].alive || is_non_layout_item(nodes[cid].kind) { continue }
+                let ch = std.num.max(node_intrinsic_h(nodes[cid]), 28i32)
+                let iw = node_intrinsic_w(nodes[cid])
+                let cw = if iw > 0i32 { std.num.min(iw, cur_w) } else { cur_w }
+                nodes[cid].abs_x = cur_x
+                nodes[cid].abs_y = cursor_y
+                nodes[cid].comp_w = std.num.max(cw, 0i32)
+                nodes[cid].comp_h = std.num.max(ch, 0i32)
+                cursor_y += ch + sp
+            }
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y - scroll_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: true
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+                })
+            }
+        } else if kind == .GridView {
+            let cell_w = std.num.max(nodes[ni].cell_w, 32i32)
+            let cell_h = std.num.max(nodes[ni].cell_h, 32i32)
+            let cols = std.num.max(cur_w / cell_w, 1i32)
+            let scroll_y = nodes[ni].content_y.to_i32()
+            let vis_idx: i32 = 0i32
+            for ci in 0..n_ch {
+                let cid = nodes[ni].children[ci].to_u64()
+                if cid >= nodes.len() || !nodes[cid].visible || !nodes[cid].alive || is_non_layout_item(nodes[cid].kind) { continue }
+                let col = vis_idx % cols
+                let row = vis_idx / cols
+                nodes[cid].abs_x = cur_x + col * cell_w
+                nodes[cid].abs_y = cur_y - scroll_y + row * cell_h
+                let iw = node_intrinsic_w(nodes[cid])
+                let ih = node_intrinsic_h(nodes[cid])
+                nodes[cid].comp_w = if iw > 0i32 { std.num.min(iw, cell_w) } else { cell_w }
+                nodes[cid].comp_h = if ih > 0i32 { std.num.min(ih, cell_h) } else { cell_h }
+                vis_idx += 1i32
+            }
+            let rev = n_ch
+            while rev > 0u64 {
+                rev -= 1u64
+                let cid = nodes[ni].children[rev]
+                le.stack.push(WalkEntry {
+                    node_id: cid
+                    parent_x: cur_x, parent_y: cur_y - scroll_y, parent_w: cur_w, parent_h: cur_h
+                    parent_vis: true, assigned_pos: true
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
                 })
             }
         } else if kind == .Flow {
@@ -401,6 +520,8 @@ pub fn LayoutEngine.compute(
                     node_id: cid
                     parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
                     parent_vis: true, assigned_pos: true
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
                 })
             }
         } else if kind == .GridLayout {
@@ -438,18 +559,24 @@ pub fn LayoutEngine.compute(
                     node_id: cid
                     parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
                     parent_vis: true, assigned_pos: true
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
                 })
             }
         } else {
-            // Free / anchored children (push reverse so child 0 paints first)
+            // Free / anchored children (Flickable applies scroll offset `-contentX, -contentY`)
+            let off_x = if kind == .Flickable { -nodes[ni].content_x.to_i32() } else { 0i32 }
+            let off_y = if kind == .Flickable { -nodes[ni].content_y.to_i32() } else { 0i32 }
             let rev = n_ch
             while rev > 0u64 {
                 rev -= 1u64
                 let cid = nodes[ni].children[rev]
                 le.stack.push(WalkEntry {
                     node_id: cid
-                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                    parent_x: cur_x + off_x, parent_y: cur_y + off_y, parent_w: cur_w, parent_h: cur_h
                     parent_vis: true, assigned_pos: false
+                    parent_opacity: ch_op, has_clip: ch_has_clip
+                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
                 })
             }
         }

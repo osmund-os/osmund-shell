@@ -77,6 +77,21 @@ pub const SYM_WLR_KB_FOCUS: u32 = 66u32
 pub const SYM_TRIGGERED_ON_START: u32 = 67u32
 pub const SYM_STATUS: u32 = 68u32
 pub const SYM_DELEGATE: u32 = 69u32
+pub const SYM_COLUMNS: u32 = 70u32
+pub const SYM_H_ALIGN: u32 = 71u32
+pub const SYM_V_ALIGN: u32 = 72u32
+pub const SYM_ECHO_MODE: u32 = 73u32
+pub const SYM_ACTIVE_FOCUS: u32 = 74u32
+pub const SYM_CONTENT_X: u32 = 75u32
+pub const SYM_CONTENT_Y: u32 = 76u32
+pub const SYM_CELL_WIDTH: u32 = 77u32
+pub const SYM_CELL_HEIGHT: u32 = 78u32
+pub const SYM_STROKE_COLOR: u32 = 79u32
+pub const SYM_STROKE_WIDTH: u32 = 80u32
+pub const SYM_FILL_COLOR: u32 = 81u32
+pub const SYM_BLUR_RADIUS: u32 = 82u32
+pub const SYM_BACKDROP_BLUR: u32 = 83u32
+pub const SYM_MAX_HOT: u32 = 83u32
 
 pub struct Interner {
     pub strings: Vec<str>
@@ -158,6 +173,20 @@ pub fn Interner.new() -> Interner {
     let _ = it.intern("triggeredOnStart")
     let _ = it.intern("status")
     let _ = it.intern("delegate")
+    let _ = it.intern("columns")
+    let _ = it.intern("horizontalAlignment")
+    let _ = it.intern("verticalAlignment")
+    let _ = it.intern("echoMode")
+    let _ = it.intern("activeFocus")
+    let _ = it.intern("contentX")
+    let _ = it.intern("contentY")
+    let _ = it.intern("cellWidth")
+    let _ = it.intern("cellHeight")
+    let _ = it.intern("strokeColor")
+    let _ = it.intern("strokeWidth")
+    let _ = it.intern("fillColor")
+    let _ = it.intern("blurRadius")
+    let _ = it.intern("backdropBlur")
     it
 }
 
@@ -195,8 +224,9 @@ test "interner pre-interned well-known symbol IDs match constants" {
     assert it.lookup("anchors.fill") == SYM_ANCHORS_FILL
     assert it.lookup("WlrLayershell.layer") == SYM_WLR_LAYER
     assert it.lookup("delegate") == SYM_DELEGATE
+    assert it.lookup("backdropBlur") == SYM_BACKDROP_BLUR
     let custom = it.intern("myCustomProp")
-    assert custom > SYM_DELEGATE
+    assert custom > SYM_MAX_HOT
     assert it.intern("myCustomProp") == custom
     assert it.resolve(custom) == "myCustomProp"
 }

@@ -41,6 +41,17 @@ jobs:
           make build
           make build-optz
           ./build/osmund-shell --version
+          python3 -c '
+          import json, subprocess, tempfile
+          with tempfile.NamedTemporaryFile("w", suffix=".qml") as f:
+              f.write("import Quickshell\nimport QtQuick\nShellRoot { PanelWindow { anchors { top: true; left: true; right: true } implicitHeight: 24; color: \"#040b1c\"; MouseArea { anchors.fill: parent } } }\n")
+              f.flush()
+              r = subprocess.run(["./build/osmund-shell", "--scene-snapshot", "-p", f.name], capture_output=True, text=True, check=True)
+              snap = json.loads(r.stdout.strip())
+              assert len(snap["surfaces"]) == 1 and snap["surfaces"][0]["w"] == 1920 and snap["surfaces"][0]["h"] == 24
+              assert len(snap["hitboxes"]) == 1
+              print("headless scene-snapshot CI check: OK", snap)
+          '
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

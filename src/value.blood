@@ -487,7 +487,80 @@ pub fn qt_format_datetime(ms: i64, fmt: str) -> str {
     res
 }
 
-test "color parser, JSON bridge, and Qt.formatDateTime work cleanly" {
+priv fn b64_val(b: u8) -> i32 {
+    if b >= 65u8 && b <= 90u8 { return (b - 65u8).to_i32() }
+    if b >= 97u8 && b <= 122u8 { return (b - 97u8 + 26u8).to_i32() }
+    if b >= 48u8 && b <= 57u8 { return (b - 48u8 + 52u8).to_i32() }
+    if b == 43u8 || b == 45u8 { return 62i32 }
+    if b == 47u8 || b == 95u8 { return 63i32 }
+    -1i32
+}
+
+pub fn qt_atob(input: str) -> str {
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for b in bs {
+        if b == 61u8 { break }
+        let v = b64_val(b)
+        if v < 0i32 { continue }
+        buf = (buf << 6u32) | v.to_u32()
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push_byte(((buf >> bits) & 0xFFu32).to_u8())
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn qt_btoa(input: str) -> str {
+    let tbl: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(((bs.len() + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < bs.len() {
+        let b0 = bs[i].to_u32()
+        let has1 = i + 1u64 < bs.len()
+        let has2 = i + 2u64 < bs.len()
+        let b1 = if has1 { bs[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { bs[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push_byte(tbl[((triple >> 18u32) & 0x3Fu32).to_u64()])
+        out.push_byte(tbl[((triple >> 12u32) & 0x3Fu32).to_u64()])
+        out.push_byte(if has1 { tbl[((triple >> 6u32) & 0x3Fu32).to_u64()] } else { 61u8 })
+        out.push_byte(if has2 { tbl[(triple & 0x3Fu32).to_u64()] } else { 61u8 })
+        i += 3u64
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_char_u(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 65u8 + (n - 10u8) }
+}
+
+/// Legacy JS `escape()` used in `decodeURIComponent(escape(Qt.atob(...)))` UTF-8 decoding.
+pub fn js_escape(input: str) -> str {
+    let bs: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for b in bs {
+        let safe = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 64u8 || b == 42u8 || b == 95u8 || b == 43u8 || b == 45u8 || b == 46u8 || b == 47u8
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_char_u((b >> 4u8) & 0x0Fu8))
+            out.push_byte(hex_char_u(b & 0x0Fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "color parser, JSON bridge, Base64, and Qt.formatDateTime work cleanly" {
+    assert qt_btoa("OSmund") == "T1NtdW5k"
+    assert qt_atob("T1NtdW5k") == "OSmund"
     assert parse_color("#040b1c") == .Some(0xFF040B1Cu32)
     assert parse_color("#c8102e") == .Some(0xFFC8102Eu32)
     assert parse_color("transparent") == .Some(0x00000000u32)

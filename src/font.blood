@@ -1,17 +1,17 @@
-/// OSmund Shell — Pure Safe Bloodlang TrueType Font Engine (FreeType2 + Fontconfig) & PNG/SVG Image Cache
+/// OSmund Shell — text and pictures
 ///
-/// Calls `csrc/gfx_bridge.c` via a typed `extern service GfxBridge`, and keeps placed lines, letter
-/// pictures and decoded images, so drawing the same thing again needs neither C nor the heap.
+/// Asks the safe Rust library in `native/` to place and draw letters and to decode images, and keeps
+/// the results, so drawing the same thing again needs neither the library nor the heap.
 namespace osmund_shell.font
 
 pub extern service GfxBridge {
     fn font_open(family: [u8], weight: i32, italic: i32) -> i32 = "oss_gfx_font_open"
 
-    fn shape(font: i32, px: i32, weight: i32, utf8: [u8], mut out: [i32], mut metrics: [i32]) -> i32 = "oss_gfx_shape"
+    fn shape(utf8: [u8], mut out: [i32], mut metrics: [i32], font: i32, px: i32, weight: i32) -> i32 = "oss_gfx_shape"
 
-    fn glyph(font: i32, px: i32, glyph: u32, sub: i32, mut out: [u32], mut metrics: [i32]) -> i32 = "oss_gfx_glyph"
+    fn glyph(mut out: [u32], mut metrics: [i32], font: i32, px: i32, glyph: u32, sub: i32) -> i32 = "oss_gfx_glyph"
 
-    fn load_svg(path: [u8], w: i32, h: i32, mut out: [u32]) -> u32 = "oss_gfx_load_svg"
+    fn load_svg(path: [u8], mut out: [u32], w: i32, h: i32) -> u32 = "oss_gfx_load_svg"
 
     fn load_png(
         path: [u8],
@@ -124,7 +124,7 @@ pub fn FontEngine.shape_line(mut fe: FontEngine, family: str, px: i32, weight: i
     if fe.scratch_line.len() < need { fe.scratch_line = Vec.filled(need, 0i32) }
     let m: [i32; 4] = [0i32; 4]
     let tb: [u8] = text
-    let n = GfxBridge.shape(font, px, weight, tb, mut fe.scratch_line, mut m)
+    let n = GfxBridge.shape(tb, mut fe.scratch_line, mut m, font, px, weight)
     let glyphs: Vec<i32> = Vec.new()
     if n >= 0i32 {
         glyphs.reserve(n.to_u64() * 4u64)
@@ -207,7 +207,7 @@ priv fn FontEngine.fetch_glyph(mut fe: FontEngine, font: i32, px: i32, glyph: u3
     let k = (font.to_u64() << 48u64) | ((px.to_u64() & 0xFFFu64) << 34u64) | ((sub.to_u64() & 3u64) << 32u64) | glyph.to_u64()
     if fe.glyphs.contains(k) { return .Some(k) }
     let m: [i32; 5] = [0i32; 5]
-    let ok = GfxBridge.glyph(font, px, glyph, sub, mut fe.scratch_glyph, mut m)
+    let ok = GfxBridge.glyph(mut fe.scratch_glyph, mut m, font, px, glyph, sub)
     let cnt = if ok == 1i32 { (m[0u64] * m[1u64]).to_u64() } else { 0u64 }
     let pix: Vec<u32> = Vec.with_capacity(cnt)
     for i in 0..cnt { pix.push(fe.scratch_glyph[i]) }
@@ -348,7 +348,7 @@ pub fn FontEngine.load_image(mut fe: FontEngine, raw_source: str, target_w: i32,
     let h = std.num.clamp(if target_h > 0i32 { target_h } else { 32i32 }, 1i32, 1024i32)
     let img = DecodedImage { width: 0i32, height: 0i32, pixels: Vec.new() }
     if clean.ends_with(".svg") || clean.ends_with(".SVG") {
-        if GfxBridge.load_svg(pb, w, h, mut fe.scratch_png) > 0u32 {
+        if GfxBridge.load_svg(pb, mut fe.scratch_png, w, h) > 0u32 {
             img = DecodedImage { width: w, height: h, pixels: fe.scratch_png[0u64..(w * h).to_u64()].to_vec() }
         } else {
             let text: Option<str> = try std.sys.Fs.read_text(clean)

@@ -561,13 +561,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let wake_ms = rt.next_wake_ms(pre_ms)
             let ipc_raw = if ipc_fd_opt is .Some(lfd) { lfd.borrow().raw_fd() } else { -1i32 }
             let hypr_raw = hypr_ev.raw_evt_fd()
-            let rc = if wake.fd() >= 0i32 {
-                wake.also([ipc_raw, hypr_raw])
-                osmund_shell.wl_ffi.WaylandClient.dispatch_fds(ctx, wake_ms, wake.fd(), -1i32)
-            } else {
-                osmund_shell.wl_ffi.WaylandClient.dispatch_fds(ctx, wake_ms, ipc_raw, hypr_raw)
-            }
-            if rc < 0i32 { break }
+            wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.WaylandClient.fd(ctx)])
+            let wait_ms = osmund_shell.wl_ffi.WaylandClient.before_sleep(ctx, wake_ms)
+            if wait_ms < 0i32 { break }
+            wake.sleep(wait_ms)
+            if osmund_shell.wl_ffi.WaylandClient.read(ctx) < 0i32 { break }
+            // Whatever starts to move now starts now, not when the shell last woke
+            rt.eng.now_ms = std.perf.now_ns() / 1_000_000u64
 
             if ipc_fd_opt is .Some(lfd) {
                 let _ = rt.poll_ipc_listener(lfd)
@@ -601,6 +601,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                     rt.eng.dispatch_pointer_button(last_ptr_x, last_ptr_y, ev.u0, ev.u1 != 0u32)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_AXIS {
                     rt.eng.dispatch_wheel(last_ptr_x, last_ptr_y, ev.b)
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_OUTPUT_ADDED || ev.kind == osmund_shell.wl_ffi.EVT_OUTPUT_REMOVED {
+                    rt.sync_wayland_outputs(ctx)
+                    rt.eng.layout_dirty = true
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
                 }

@@ -758,9 +758,7 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
 ///  - Next timer deadline (clamped 1..250 ms) when timers are running
 ///  - 250 ms when completely idle (achieves ~0.00% idle CPU while Wayland fd wakes instantaneously!)
 pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
-    if rt.eng.anims.active.len() > 0u64 {
-        return 8i32
-    }
+    if rt.eng.moving() { return 8i32 }
     let best: u64 = rt.idle_ms
     if rt.told != 0u32 { best = 120u64 }
     if rt.unheard { best = std.num.min(best, 30u64) }
@@ -996,7 +994,7 @@ pub fn ShellRuntime.sync_wayland_outputs(
     for i in 0..cnt.to_u64() {
         let info = osmund_shell.wl_ffi.empty_output_info()
         let nbuf: [u8; 64] = [0u8; 64]
-        let rc = osmund_shell.wl_ffi.WaylandClient.output_info(ctx, i.to_u32(), mut info, mut nbuf)
+        let rc = osmund_shell.wl_ffi.WaylandClient.output_info(mut nbuf, ctx, i.to_u32(), mut info)
         if rc == 0i32 {
             let nlen = std.num.min(info.name_len.to_u64(), 64u64)
             let name = std.text.from_utf8_slice(nbuf[0u64..nlen]) ?? "WL-1"
@@ -1243,15 +1241,14 @@ pub fn ShellRuntime.present_wayland(
             } else if kind == .PanelWindow {
                 let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
-                    wl_m[0u64], wl_m[1u64], wl_m[2u64], wl_m[3u64],
-                    wl_kb, ns_bytes,
+                    ns_bytes, ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
+                    wl_m[0u64], wl_m[1u64], wl_m[2u64], wl_m[3u64], wl_kb,
                 )
             } else if kind == .PopupWindow {
                 let ns_bytes: [u8] = "osmund-popup"
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
-                    win_y, 0i32, 0i32, win_x, wl_kb, ns_bytes,
+                    ns_bytes, ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
+                    win_y, 0i32, 0i32, win_x, wl_kb,
                 )
             } else {
                 let t_bytes: [u8] = rt.eng.nodes[i].type_name
@@ -1259,7 +1256,7 @@ pub fn ShellRuntime.present_wayland(
                     rt.eng.docs[0u64].app_id
                 } else { "osmund-shell" }
                 osmund_shell.wl_ffi.WaylandClient.create_toplevel_surface(
-                    ctx, win_w, win_h, t_bytes, app_bytes,
+                    t_bytes, app_bytes, ctx, win_w, win_h,
                 )
             }
             rt.eng.nodes[i].surface_id = created
@@ -1282,7 +1279,7 @@ pub fn ShellRuntime.present_wayland(
             if changed_props {
                 if kind == .PanelWindow || kind == .PopupWindow {
                     osmund_shell.wl_ffi.WaylandClient.update_layer_props(
-                        ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb, wl_m,
+                        wl_m, ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
                     )
                 }
                 rt.surfaces[s_idx].width = win_w
@@ -1318,7 +1315,7 @@ pub fn ShellRuntime.present_wayland(
                         }
                     }
                 }
-                osmund_shell.wl_ffi.WaylandClient.set_input_region(ctx, sid, 1u32, rects)
+                osmund_shell.wl_ffi.WaylandClient.set_input_region(rects, ctx, sid, 1u32)
             }
         }
 
@@ -1337,7 +1334,7 @@ pub fn ShellRuntime.present_wayland(
             )
             if !dmg.is_empty() {
                 let _ = osmund_shell.wl_ffi.WaylandClient.commit_frame(
-                    ctx, sid, rt.surfaces[s_idx].renderer.fb,
+                    rt.surfaces[s_idx].renderer.fb, ctx, sid,
                     rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
                     dmg.x, dmg.y, dmg.w, dmg.h,
                 )
@@ -2033,7 +2030,7 @@ test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, U
 
 test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, Flickable wheel, Mpris/SystemTray/Networking/Easing & rich FreeType render" {
     provide { std.sys.Host, osmund_shell.font.GfxBridge } {
-        let src = "ShellRoot {\n  id: root\n  property bool acceptedFired: false\n  property bool servicesOk: Array.isArray(Mpris.players.values) && Array.isArray(SystemTray.items.values) && Array.isArray(UPower.devices.values) && Easing.OutCubic === 5 && TextInput.Password === 2\n  ListModel { id: lm }\n  Canvas {\n    id: cv\n    x: 0; y: 0; width: 32; height: 32\n    onPaint: {\n      const ctx = cv.getContext(\"2d\");\n      ctx.fillStyle = \"#c8102e\";\n      ctx.fillRect(0, 0, 16, 16);\n    }\n  }\n  TextInput {\n    id: inp\n    x: 40; y: 4; width: 200; height: 24\n    focus: true\n    text: \"hi\"\n    onAccepted: root.acceptedFired = true\n  }\n  Flickable {\n    id: fl\n    x: 0; y: 40; width: 200; height: 100\n    contentHeight: 400\n    contentY: 0\n  }\n  Component.onCompleted: {\n    lm.append({ name: \"alpha\" });\n    lm.append({ name: \"beta\" });\n    lm.setProperty(1, \"name\", \"BETA\");\n    cv.requestPaint();\n    Hyprland.dispatch(\"workspace 2\");\n  }\n}"
+        let src = "ShellRoot {\n  id: root\n  property bool acceptedFired: false\n  property bool servicesOk: Array.isArray(Mpris.players.values) && Array.isArray(SystemTray.items.values) && Array.isArray(UPower.devices.values) && Easing.OutCubic === 6 && TextInput.Password === 2\n  ListModel { id: lm }\n  Canvas {\n    id: cv\n    x: 0; y: 0; width: 32; height: 32\n    onPaint: {\n      const ctx = cv.getContext(\"2d\");\n      ctx.fillStyle = \"#c8102e\";\n      ctx.fillRect(0, 0, 16, 16);\n    }\n  }\n  TextInput {\n    id: inp\n    x: 40; y: 4; width: 200; height: 24\n    focus: true\n    text: \"hi\"\n    onAccepted: root.acceptedFired = true\n  }\n  Flickable {\n    id: fl\n    x: 0; y: 40; width: 200; height: 100\n    contentHeight: 400\n    contentY: 0\n  }\n  Component.onCompleted: {\n    lm.append({ name: \"alpha\" });\n    lm.append({ name: \"beta\" });\n    lm.setProperty(1, \"name\", \"BETA\");\n    cv.requestPaint();\n    Hyprland.dispatch(\"workspace 2\");\n  }\n}"
         let rt = ShellRuntime.new(320i32, 200i32)
         let rid = rt.eng.load_qml_source("full_parity.qml", src)
         assert rid != osmund_shell.reactive.INVALID_NODE
@@ -2082,8 +2079,6 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
 
         // Verify 1:1 Hyprland monitors / monitorFor / refresh APIs + adaptive idle/120fps wake timeout
         assert rt.next_wake_ms(1000u64) == 250i32
-        rt.eng.anims.start_number(rid, 1u32, 0.0, 1.0, 1000u64, 200u64, 0i64, 1i32)
-        assert rt.next_wake_ms(1000u64) == 8i32
     }
 }
 

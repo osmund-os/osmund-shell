@@ -10,6 +10,8 @@
 ///    propagate invalidations through a reusable `dirty_bindings` queue (zero-alloc steady state).
 namespace osmund_shell.reactive
 
+/// No property
+pub const NO_SYM: u32 = 0xFFFFFFFFu32
 pub const INVALID_NODE: u32 = 0xFFFFFFFFu32
 
 // Anchor bitmask flags (for fast inline anchor layout without map lookups)
@@ -146,7 +148,7 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "Region" { return .Region }
     if t == "Behavior" { return .Behavior }
     if t == "NumberAnimation" || t == "ColorAnimation" || t == "SequentialAnimation"
-        || t == "ParallelAnimation" || t == "PropertyAnimation" || t == "SpringAnimation" || t == "PauseAnimation" { return .Animation }
+        || t == "ScriptAction" || t == "PropertyAction" || t == "ParallelAnimation" || t == "PropertyAnimation" || t == "SpringAnimation" || t == "PauseAnimation" { return .Animation }
     .Custom
 }
 
@@ -282,6 +284,17 @@ pub struct SceneNode {
     pub line_cap: i32
     pub line_join: i32
     pub scale_x: f64
+    /// `scale`, and the point it grows from (`Item.TopLeft` 0 to `Item.BottomRight` 8)
+    pub grow: f64
+    pub grow_from: i32
+    /// Where all the scales up to here put a point: `p * map_k + map_x`
+    pub map_k: f64
+    pub map_x: f64
+    pub map_y: f64
+    /// Has a `Behavior` on one of its properties
+    pub behaves: bool
+    /// The property an animation or `Behavior` sits on
+    pub on_sym: u32
     pub scale_y: f64
     pub blur_radius: i32
     pub text: str
@@ -442,6 +455,13 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         line_cap: 2i32
         line_join: 2i32
         scale_x: 1.0
+        grow: 1.0
+        grow_from: 4i32
+        map_k: 1.0
+        map_x: 0.0
+        map_y: 0.0
+        behaves: false
+        on_sym: NO_SYM
         scale_y: 1.0
         blur_radius: 0i32
         text: ""
@@ -640,7 +660,16 @@ pub struct Engine {
     pub polkit_flow: osmund_shell.services_live.PolkitFlowState
     pub pam_flow: osmund_shell.services_live.PamFlowState
     pub canvases: Map<u32, osmund_shell.canvas.Canvas2D>
-    pub anims: osmund_shell.animation.AnimationEngine
+    /// Animations that are playing
+    pub plays: Vec<osmund_shell.animation.Play>
+    /// (item, property) -> its `Behavior`
+    behaviors: Map<u64, u32>
+    /// Values on their way to a property with a `Behavior`
+    heading: Vec<(u32, u32, osmund_shell.value.QmlVal)>
+    /// An animation is writing, so no `Behavior` steps in
+    playing: bool
+    sym_scale: u32
+    sym_origin: u32
     pub hypr_dispatch_queue: Vec<str>
     pub session_lock_requested: bool
     pub services_requested: bool
@@ -744,7 +773,12 @@ pub fn Engine.new() -> Engine {
             response_required: false, message: "", last_result: 0i64
         }
         canvases: Map.new()
-        anims: osmund_shell.animation.AnimationEngine.new()
+        plays: Vec.new()
+        behaviors: Map.new()
+        heading: Vec.new()
+        playing: false
+        sym_scale: 0u32
+        sym_origin: 0u32
         hypr_dispatch_queue: Vec.new()
         session_lock_requested: false
         services_requested: false
@@ -793,6 +827,8 @@ pub fn Engine.new() -> Engine {
         scopes: Vec.with_capacity(16u64)
     }
     e.content_h_sym = e.intern.intern("contentHeight")
+    e.sym_scale = e.intern.intern("scale")
+    e.sym_origin = e.intern.intern("transformOrigin")
     e.set_default_screen(1920i32, 1080i32, "HEADLESS-1")
     e
 }
@@ -988,9 +1024,24 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
     else if sym == osmund_shell.intern.SYM_RIGHT_PADDING { n.pad_right = osmund_shell.value.to_f64(val) }
 }
 
+/// A point on the screen, in the item's own unscaled place.
+pub fn SceneNode.unmap(n: SceneNode, px: i32, py: i32) -> (i32, i32) {
+    if n.map_k == 1.0 && n.map_x == 0.0 && n.map_y == 0.0 { return (px, py) }
+    if n.map_k <= 0.0 { return (-1_000_000i32, -1_000_000i32) }
+    (((px.to_f64() + 0.5 - n.map_x) / n.map_k).to_i32(), ((py.to_f64() + 0.5 - n.map_y) / n.map_k).to_i32())
+}
+
+/// The point is on the item, in the part of it that shows.
+pub fn SceneNode.hit(n: SceneNode, px: i32, py: i32) -> bool {
+    let (x, y) = n.unmap(px, py)
+    if n.has_clip && (x < n.clip_x || y < n.clip_y || x >= n.clip_x + n.clip_w || y >= n.clip_y + n.clip_h) { return false }
+    x >= n.abs_x && x < n.abs_x + n.comp_w && y >= n.abs_y && y < n.abs_y + n.comp_h
+}
+
 pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: osmund_shell.value.QmlVal) {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return }
+    if !e.playing && e.nodes[ni].behaves && e.behave(node_id, sym, val) { return }
 
     // Skip work if value is unchanged
     if e.nodes[ni].props.get_view(sym) is .Some(old) {
@@ -1009,6 +1060,8 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
             at = up
         }
     }
+    if sym == e.sym_scale { e.nodes[ni].grow = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
+    if sym == e.sym_origin { e.nodes[ni].grow_from = osmund_shell.value.to_i64(val).to_i32() }
     // Sync GradientStop color onto parent Rectangle (only when node is GradientStop)
     if e.nodes[ni].kind == .GradientStop && sym == osmund_shell.intern.SYM_COLOR {
         let gpid = e.nodes[ni].parent
@@ -1040,7 +1093,10 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     // Starting or stopping one of these from script must reach the part that runs it
     let nk = e.nodes[ni].kind
     if nk == .Process || nk == .Timer || nk == .FileView { e.subsystems_dirty = true }
+    let turn = nk == .Animation && sym == osmund_shell.intern.SYM_RUNNING && !e.playing && e.nodes[ni].completed_fired
+    let on = turn && osmund_shell.value.to_bool(val)
     e.nodes[ni].props.insert(sym, move val)
+    if turn { e.control_animation(node_id, if on { "start" } else { "stop" }) }
     e.mark_dependents_dirty(node_id, sym)
     e.layout_dirty = true
     e.damage_dirty = true
@@ -1340,6 +1396,14 @@ priv fn Engine.instantiate_object(
     let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
     node.own_scope = own
     node.qml_id = qid.clone()
+    let on_prop = e.docs[di].arena.objects[obj_id.to_u64()].on_prop.clone()
+    if !on_prop.is_empty() && parent.to_u64() < e.nodes.len() {
+        node.on_sym = e.intern.intern(on_prop)
+        if kind == .Behavior {
+            e.nodes[parent.to_u64()].behaves = true
+            e.behaviors.insert((parent.to_u64() << 32u64) | node.on_sym.to_u64(), nid)
+        }
+    }
     if again is .Some(_) { e.nodes[nid.to_u64()] = move node } else { e.nodes.push(move node) }
     e.new_nodes.push(nid)
 
@@ -1629,10 +1693,13 @@ priv fn Engine.forget_dead_nodes(mut e: Engine) {
     let kept_c: Vec<u32> = Vec.with_capacity(e.connections.len())
     for c in e.connections { if e.nodes[c.to_u64()].alive { kept_c.push(c) } }
     e.connections = move kept_c
-    let kept_a: Vec<osmund_shell.animation.ActiveAnim> = Vec.with_capacity(e.anims.active.len())
-    let old_a = std.mem.replace(mut e.anims.active, Vec.new())
-    for a in move old_a { if e.nodes[a.node_id.to_u64()].alive { kept_a.push(move a) } }
-    e.anims.active = move kept_a
+    let kept_a: Vec<osmund_shell.animation.Play> = Vec.with_capacity(e.plays.len())
+    let old_a = std.mem.replace(mut e.plays, Vec.new())
+    for a in move old_a { if e.nodes[a.node.to_u64()].alive && e.nodes[a.target.to_u64()].alive { kept_a.push(move a) } }
+    e.plays = move kept_a
+    let lost: Vec<u64> = Vec.new()
+    for k in e.behaviors.keys_view() { if !e.nodes[k >> 32u64].alive { lost.push(k) } }
+    for k in lost { let _ = e.behaviors.remove(k) }
 
     // Bindings of removed items, and what waited for them
     let gone: Vec<bool> = Vec.filled(e.bindings.len(), false)
@@ -1800,6 +1867,7 @@ pub fn Engine.fire_completed_handlers(mut e: Engine) {
     for i in 0..n {
         if e.nodes[i].completed_fired { continue }
         e.nodes[i].completed_fired = true
+        if e.nodes[i].kind == .Animation { let id = e.nodes[i].id; e.start_new_animation(id) }
         if e.nodes[i].handlers.contains("Component.onCompleted") {
             let nid = e.nodes[i].id
             e.invoke_handler(nid, "Component.onCompleted", empty)
@@ -1950,6 +2018,7 @@ priv fn Engine.settle_bindings(mut e: Engine) {
         }
     }
     e.flushing = false
+    if e.heading.len() > 0u64 { e.set_out() }
 }
 
 /// Syncs evaluated QML properties onto FileView, Timer, Process, IpcHandler, and Repeater/Variants.
@@ -2444,8 +2513,7 @@ pub fn Engine.dispatch_wheel(mut e: Engine, px: i32, py: i32, delta_y: i32) {
         if !e.nodes[i].computed_visible { continue }
         let k = e.nodes[i].kind
         if k != .Flickable && k != .ListView && k != .GridView && k != .MouseArea && k != .WheelHandler { continue }
-        let inside = px >= e.nodes[i].abs_x && px < e.nodes[i].abs_x + e.nodes[i].comp_w
-            && py >= e.nodes[i].abs_y && py < e.nodes[i].abs_y + e.nodes[i].comp_h
+        let inside = e.nodes[i].hit(px, py)
         if !inside { continue }
         let nid = e.nodes[i].id
         if k == .MouseArea || k == .WheelHandler {
@@ -2479,20 +2547,270 @@ pub fn Engine.dispatch_wheel(mut e: Engine, px: i32, py: i32, delta_y: i32) {
     if changed { e.flush_bindings() }
 }
 
-/// Advances active QML animations (`NumberAnimation`, `ColorAnimation`, `Behavior`) to `now_ms`.
+/// Moves everything that is playing on to `now_ms`.
 pub fn Engine.tick_animations(mut e: Engine, now_ms: u64) -> u64 {
     e.now_ms = now_ms
-    if e.anims.active.len() == 0u64 { return 0u64 }
-    let samples = e.anims.tick(now_ms)
-    let cnt = samples.len()
-    for s in move samples {
-        e.set_prop_by_sym(s.node_id, s.sym_id, move s.val)
+    if e.plays.len() == 0u64 { return 0u64 }
+    let n = e.plays.len()
+    // What starts because of this joins the list behind these
+    let list = std.mem.replace(mut e.plays, Vec.new())
+    let ended: Vec<u32> = Vec.new()
+    let keep: Vec<osmund_shell.animation.Play> = Vec.with_capacity(n)
+    for p in move list {
+        if !e.nodes[p.node.to_u64()].alive || !e.nodes[p.target.to_u64()].alive { continue }
+        if p.paused_ms is .None && !(p.loops < 0i32 && !e.nodes[p.target.to_u64()].computed_visible) && e.step(mut p, now_ms) is .Some(_) {
+            ended.push(p.node)
+        } else { keep.push(move p) }
     }
-    if cnt > 0u64 {
-        e.flush_bindings()
-        e.damage_dirty = true
+    let begun = std.mem.replace(mut e.plays, Vec.new())
+    for p in move begun { keep.push(move p) }
+    e.plays = move keep
+    for id in ended { e.say_running(id, false, true) }
+    e.flush_bindings()
+    n
+}
+
+/// Something is moving that can be seen, or that ends.
+pub fn Engine.moving(e: Engine) -> bool {
+    for i in 0..e.plays.len() {
+        let t = e.plays[i].target.to_u64()
+        if e.plays[i].paused_ms is .None && (e.plays[i].loops >= 0i32 || (t < e.nodes.len() && e.nodes[t].computed_visible)) { return true }
     }
-    cnt
+    false
+}
+
+/// Tells an animation's `running` and its handlers, without that starting or stopping it.
+priv fn Engine.say_running(mut e: Engine, id: u32, on: bool, by_itself: bool) {
+    let was = e.playing
+    e.playing = true
+    e.set_prop_by_sym(id, osmund_shell.intern.SYM_RUNNING, .Bool { v: on })
+    e.playing = was
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    if on { e.invoke_handler(id, "onStarted", none); return }
+    e.invoke_handler(id, "onStopped", none)
+    if by_itself { e.invoke_handler(id, "onFinished", none) }
+}
+
+/// `start()`, `stop()` and the like, and `running: true`.
+pub fn Engine.control_animation(mut e: Engine, id: u32, what: str) {
+    let at: Option<u64> = .None
+    for i in 0..e.plays.len() { if e.plays[i].node == id { at = .Some(i) } }
+    if what == "start" && at is .Some(_) { return }
+    if what == "pause" || what == "resume" {
+        let .Some(i) = at else { return }
+        if what == "pause" && e.plays[i].paused_ms is .None { e.plays[i].paused_ms = .Some(e.now_ms) }
+        if what == "resume" && e.plays[i].paused_ms is .Some(since) {
+            shift(mut e.plays[i], e.now_ms - since)
+            e.plays[i].paused_ms = .None
+        }
+        return
+    }
+    if at is .Some(i) {
+        let taken: Option<osmund_shell.animation.Play> = try e.plays.remove(i)
+        if move taken is .Some(p) {
+            let far = p.start_ms + 31_536_000_000u64
+            if what == "complete" && p.loops >= 0i32 { let _ = e.step(mut p, far) }
+        }
+        e.say_running(id, false, what == "complete")
+    }
+    if what != "start" && what != "restart" { return }
+    let ni = id.to_u64()
+    let p = e.begin(id, e.nodes[ni].parent, e.nodes[ni].on_sym, .None, e.now_ms)
+    e.say_running(id, true, false)
+    if e.step(mut p, e.now_ms) is .Some(_) { e.say_running(id, false, true) } else { e.plays.push(move p) }
+}
+
+fn shift(mut p: osmund_shell.animation.Play, by: u64) {
+    p.start_ms += by
+    for i in 0..p.parts.len() { shift(mut p.parts[i], by) }
+}
+
+priv fn Engine.own_prop(mut e: Engine, id: u32, name: str) -> Option<osmund_shell.value.QmlVal> {
+    let sym = e.intern.intern(name)
+    if e.nodes[id.to_u64()].props.contains(sym) { .Some(e.get_prop_by_sym(id, sym)) } else { .None }
+}
+
+priv fn as_colour(v: osmund_shell.value.QmlVal) -> bool { match v { .Color { .. } => true, .Str { .. } => true, _ => false } }
+
+/// Gets an animation ready to play from `start_ms`. `target` and `sym` are what it moves unless it
+/// names its own.
+priv fn Engine.begin(mut e: Engine, id: u32, target: u32, sym: u32, goal: Option<osmund_shell.value.QmlVal>, start_ms: u64) -> osmund_shell.animation.Play {
+    let ni = id.to_u64()
+    let t = e.nodes[ni].type_name.clone()
+    let loops = if e.own_prop(id, "loops") is .Some(v) { osmund_shell.value.to_i64(v).to_i32() } else { 1i32 }
+    let to = target
+    let on = sym
+    if e.own_prop(id, "target") is .Some(v) && v is .NodeRef { id: n } { to = n }
+    if e.own_prop(id, "property") is .Some(v) { on = e.intern.intern(osmund_shell.value.to_string(v)) }
+    let group = t == "SequentialAnimation" || t == "ParallelAnimation"
+    let time = if e.own_prop(id, "duration") is .Some(v) { std.num.max(osmund_shell.value.to_i64(v), 0i64).to_u64() } else { 250u64 }
+    let p = osmund_shell.animation.Play {
+        node: id
+        kind: if t == "SequentialAnimation" { .Sequence } else if t == "ParallelAnimation" { .Together } else if t == "PauseAnimation" || t == "ScriptAction" || t == "PropertyAction" { .Pause } else { .Value }
+        target: to
+        sym: on
+        span: .Number { from: 0.0, to: 0.0 }
+        goal: goal.clone()
+        start_ms
+        duration_ms: if t == "ScriptAction" || t == "PropertyAction" { 0u64 } else { time }
+        easing: if e.own_prop(id, "easing.type") is .Some(v) { osmund_shell.value.to_i64(v) } else { 0i64 }
+        loops
+        parts: Vec.new()
+        at: 0u64
+        paused_ms: .None
+    }
+    e.begin_round(mut p)
+    if !group && p.kind == .Value && p.sym == NO_SYM { e.console.push("$t has nothing to move: give it a target and a property") }
+    move p
+}
+
+/// The start of an animation, and of each time round.
+priv fn Engine.begin_round(mut e: Engine, mut p: osmund_shell.animation.Play) {
+    let id = p.node
+    let ni = id.to_u64()
+    p.at = 0u64
+    p.parts.clear()
+    if p.kind == .Sequence || p.kind == .Together {
+        for ci in 0..e.nodes[ni].children.len() {
+            let c = e.nodes[ni].children[ci]
+            if !e.nodes[c.to_u64()].alive || e.nodes[c.to_u64()].kind != .Animation { continue }
+            p.parts.push(e.begin(c, p.target, p.sym, p.goal.clone(), p.start_ms))
+            if p.kind == .Sequence { break }
+        }
+        return
+    }
+    let ti = p.target.to_u64()
+    if p.kind == .Pause {
+        if e.nodes[ni].type_name == "ScriptAction" {
+            let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.invoke_handler(id, "script", none)
+        } else if e.nodes[ni].type_name == "PropertyAction" && ti < e.nodes.len() {
+            let v = e.own_prop(id, "value") ?? p.goal.clone() ?? .Undefined
+            e.put(p.target, p.sym, move v)
+        }
+        return
+    }
+    if ti >= e.nodes.len() || p.sym == NO_SYM { p.duration_ms = 0u64; return }
+    let now: osmund_shell.value.QmlVal = if e.nodes[ti].props.contains(p.sym) { e.nodes[ti].props.get(p.sym) ?? .Undefined } else { e.get_prop_by_sym(p.target, p.sym) }
+    let from = e.own_prop(id, "from") ?? now.clone()
+    let to = e.own_prop(id, "to") ?? p.goal.clone() ?? move now
+    p.span = if e.nodes[ni].type_name == "ColorAnimation" || (as_colour(from) && as_colour(to)) {
+        .Colour { from: osmund_shell.value.val_to_color(from), to: osmund_shell.value.val_to_color(to) }
+    } else {
+        .Number { from: osmund_shell.value.to_f64(from), to: osmund_shell.value.to_f64(to) }
+    }
+}
+
+/// Writes past any `Behavior`.
+priv fn Engine.put(mut e: Engine, id: u32, sym: u32, move v: osmund_shell.value.QmlVal) {
+    let was = e.playing
+    e.playing = true
+    e.set_prop_by_sym(id, sym, move v)
+    e.playing = was
+}
+
+/// Shows where `p` is at `now`. Returns when it ended, once it has.
+priv fn Engine.step(mut e: Engine, mut p: osmund_shell.animation.Play, now: u64) -> Option<u64> {
+    loop {
+        let end: u64 = p.start_ms + p.duration_ms
+        match p.kind {
+            .Value => {
+                let t = if now >= end { 1.0 } else { (now - std.num.min(now, p.start_ms)).to_f64() / p.duration_ms.to_f64() }
+                if p.sym != NO_SYM && p.target.to_u64() < e.nodes.len() {
+                    e.put(p.target, p.sym, p.span.at(osmund_shell.animation.eval_easing(p.easing, t)))
+                }
+                if now < end { return .None }
+            }
+            .Pause => { if now < end { return .None } }
+            .Together => {
+                end = p.start_ms
+                let busy = false
+                for i in 0..p.parts.len() {
+                    if e.step(mut p.parts[i], now) is .Some(t) { end = std.num.max(end, t) } else { busy = true }
+                }
+                if busy { return .None }
+            }
+            .Sequence => {
+                end = p.start_ms
+                let kids: Vec<u32> = Vec.new()
+                for c in e.nodes[p.node.to_u64()].children {
+                    if e.nodes[c.to_u64()].alive && e.nodes[c.to_u64()].kind == .Animation { kids.push(c) }
+                }
+                while p.at < kids.len() && p.parts.len() > 0u64 {
+                    let .Some(t) = e.step(mut p.parts[0u64], now) else { return .None }
+                    end = t
+                    p.at += 1u64
+                    p.parts.clear()
+                    if p.at < kids.len() { p.parts.push(e.begin(kids[p.at], p.target, p.sym, p.goal.clone(), t)) }
+                }
+            }
+        }
+        // Without end and without taking any time: once is enough
+        if p.loops == 1i32 || p.loops == 0i32 || (p.loops < 0i32 && end == p.start_ms) { return .Some(end) }
+        if p.loops > 1i32 { p.loops -= 1i32 }
+        // After a sleep it goes on from now, not through every round it missed
+        p.start_ms = if p.loops < 0i32 && now > end + 1_000u64 { now } else { end }
+        e.begin_round(mut p)
+    }
+}
+
+/// `running: true` on an animation that just came to be, and those that sit on a property.
+priv fn Engine.start_new_animation(mut e: Engine, id: u32) {
+    let ni = id.to_u64()
+    let up = e.nodes[ni].parent
+    if up == INVALID_NODE || e.nodes[up.to_u64()].kind == .Animation || e.nodes[up.to_u64()].kind == .Behavior { return }
+    let run = if e.own_prop(id, "running") is .Some(v) { osmund_shell.value.to_bool(v) } else { e.nodes[ni].on_sym != NO_SYM }
+    if run { e.control_animation(id, "start") }
+}
+
+/// The `Behavior` that takes `val` to its property bit by bit. False: there is none for this, set it.
+priv fn Engine.behave(mut e: Engine, node_id: u32, sym: u32, val: osmund_shell.value.QmlVal) -> bool {
+    let .Some(found) = e.behaviors.get_view((node_id.to_u64() << 32u64) | sym.to_u64()) else { return false }
+    let b = found
+    if !e.nodes[b.to_u64()].alive || !e.nodes[node_id.to_u64()].completed_fired { return false }
+    // With everything that changed at the same time known, the animation's own settings are right
+    for i in 0..e.heading.len() {
+        if e.heading[i].0 == node_id && e.heading[i].1 == sym { e.heading[i].2 = val.clone(); return true }
+    }
+    e.heading.push((node_id, sym, val.clone()))
+    if !e.flushing { e.set_out() }
+    true
+}
+
+priv fn Engine.set_out(mut e: Engine) {
+    while e.heading.len() > 0u64 {
+        let all = std.mem.take(mut e.heading)
+        for h in move all {
+            let (node_id, sym, val) = move h
+            let key = (node_id.to_u64() << 32u64) | sym.to_u64()
+            let b = e.behaviors.get_view(key) ?? INVALID_NODE
+            if b == INVALID_NODE || !e.nodes[node_id.to_u64()].alive { continue }
+            let anim = INVALID_NODE
+            for c in e.nodes[b.to_u64()].children { if e.nodes[c.to_u64()].kind == .Animation { anim = c } }
+            let on = if e.own_prop(b, "enabled") is .Some(v) { osmund_shell.value.to_bool(v) } else { true }
+            // On its way there already?
+            let at: Option<u64> = .None
+            for i in 0..e.plays.len() { if e.plays[i].node == anim { at = .Some(i) } }
+            if at is .Some(i) {
+                if on && e.plays[i].goal is .Some(g) && osmund_shell.value.strict_eq(g, val) { continue }
+                let _: Option<osmund_shell.animation.Play> = try e.plays.remove(i)
+            }
+            let same = if e.nodes[node_id.to_u64()].props.get_view(sym) is .Some(v) { osmund_shell.value.strict_eq(v, val) } else { false }
+            if !on || anim == INVALID_NODE || same {
+                e.put(node_id, sym, val.clone())
+                if at is .Some(_) { e.say_running(anim, false, false) }
+                continue
+            }
+            let p = e.begin(anim, node_id, sym, .Some(val.clone()), e.now_ms)
+            if e.step(mut p, e.now_ms) is .Some(_) {
+                e.put(node_id, sym, move val)
+                if at is .Some(_) { e.say_running(anim, false, true) }
+            } else {
+                e.plays.push(move p)
+                if at is .None { e.say_running(anim, true, false) }
+            }
+        }
+    }
 }
 
 /// Updates `MouseArea.containsMouse`, `onEntered`/`onExited`/`onPositionChanged`, and `HoverHandler.hovered`
@@ -2507,8 +2825,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
         if k == .MouseArea {
             if !e.nodes[i].computed_visible { continue }
             let nid = e.nodes[i].id
-            let inside = px >= e.nodes[i].abs_x && px < e.nodes[i].abs_x + e.nodes[i].comp_w
-                && py >= e.nodes[i].abs_y && py < e.nodes[i].abs_y + e.nodes[i].comp_h
+            let inside = e.nodes[i].hit(px, py)
             let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE))
             if inside {
                 let cs = osmund_shell.value.to_i64(e.get_prop_by_sym(nid, cursor_sym))
@@ -2538,8 +2855,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
             if pid == INVALID_NODE || pid.to_u64() >= e.nodes.len() { continue }
             let pi = pid.to_u64()
             if !e.nodes[pi].computed_visible { continue }
-            let inside = px >= e.nodes[pi].abs_x && px < e.nodes[pi].abs_x + e.nodes[pi].comp_w
-                && py >= e.nodes[pi].abs_y && py < e.nodes[pi].abs_y + e.nodes[pi].comp_h
+            let inside = e.nodes[pi].hit(px, py)
             let nid = e.nodes[i].id
             let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, hover_sym))
             if inside != prev {
@@ -2594,8 +2910,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         while ti > 0u64 {
             ti -= 1u64
             if e.nodes[ti].kind == .TextInput && e.nodes[ti].computed_visible {
-                let inside = px >= e.nodes[ti].abs_x && px < e.nodes[ti].abs_x + e.nodes[ti].comp_w
-                    && py >= e.nodes[ti].abs_y && py < e.nodes[ti].abs_y + e.nodes[ti].comp_h
+                let inside = e.nodes[ti].hit(px, py)
                 if inside {
                     let tnid = e.nodes[ti].id
                     e.give_focus(tnid)
@@ -2617,8 +2932,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         let nid = e.nodes[i].id
         let en_v = e.get_prop_by_sym(nid, en_sym)
         if en_v is .Bool { v } && !v { continue }
-        let inside = px >= e.nodes[i].abs_x && px < e.nodes[i].abs_x + e.nodes[i].comp_w
-            && py >= e.nodes[i].abs_y && py < e.nodes[i].abs_y + e.nodes[i].comp_h
+        let inside = e.nodes[i].hit(px, py)
         if !inside { continue }
         let acc_v = e.get_prop_by_sym(nid, acc_sym)
         let acc_mask: i64 = match acc_v {
@@ -2828,6 +3142,11 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
             }
             return .Undefined
         }
+    }
+    if e.nodes[ni].kind == .Animation && (method_name == "start" || method_name == "restart" || method_name == "stop"
+        || method_name == "complete" || method_name == "pause" || method_name == "resume") {
+        e.control_animation(node_id, method_name)
+        return .Undefined
     }
     if e.nodes[ni].kind == .Timer {
         for ti in 0..e.timers.len() {
@@ -3094,7 +3413,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
                 || name == "Math" || name == "Object" || name == "Array" || name == "String"
                 || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
                 || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
-                || name == "Easing" || name == "ShapePath" || name == "Font" || name == "Text" || name == "Accessible"
+                || name == "Easing" || name == "Item" || name == "ShapePath" || name == "Font" || name == "Text" || name == "Accessible"
                 || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "PowerProfiles" || name == "PowerProfile"
                 || name == "Bluetooth" || name == "Networking" || name == "Mpris" || name == "SystemTray"
                 || name == "Notifications" || name == "Greetd" || name == "Polkit" || name == "Pam"
@@ -3567,28 +3886,17 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "Password" { return .Int { v: 2i64 } }
         if prop == "PasswordEchoOnEdit" { return .Int { v: 3i64 } }
     }
+    if gname == "Item" {
+        let places: [str; 9] = ["TopLeft", "Top", "TopRight", "Left", "Center", "Right", "BottomLeft", "Bottom", "BottomRight"]
+        for i in 0..9u64 { if places[i] == prop { return .Int { v: i.to_i64() } } }
+    }
     if gname == "ShapePath" {
         if prop == "FlatCap" || prop == "MiterJoin" { return .Int { v: 0i64 } }
         if prop == "RoundCap" || prop == "RoundJoin" { return .Int { v: 1i64 } }
         if prop == "SquareCap" || prop == "BevelJoin" { return .Int { v: 2i64 } }
     }
     if gname == "Easing" {
-        if prop == "Linear" { return .Int { v: osmund_shell.animation.EASE_LINEAR } }
-        if prop == "InQuad" { return .Int { v: osmund_shell.animation.EASE_IN_QUAD } }
-        if prop == "OutQuad" { return .Int { v: osmund_shell.animation.EASE_OUT_QUAD } }
-        if prop == "InOutQuad" { return .Int { v: osmund_shell.animation.EASE_IN_OUT_QUAD } }
-        if prop == "InCubic" { return .Int { v: osmund_shell.animation.EASE_IN_CUBIC } }
-        if prop == "OutCubic" { return .Int { v: osmund_shell.animation.EASE_OUT_CUBIC } }
-        if prop == "InOutCubic" { return .Int { v: osmund_shell.animation.EASE_IN_OUT_CUBIC } }
-        if prop == "InQuart" { return .Int { v: osmund_shell.animation.EASE_IN_QUART } }
-        if prop == "OutQuart" { return .Int { v: osmund_shell.animation.EASE_OUT_QUART } }
-        if prop == "InOutQuart" { return .Int { v: osmund_shell.animation.EASE_IN_OUT_QUART } }
-        if prop == "InExpo" { return .Int { v: osmund_shell.animation.EASE_IN_EXPO } }
-        if prop == "OutExpo" { return .Int { v: osmund_shell.animation.EASE_OUT_EXPO } }
-        if prop == "InOutExpo" { return .Int { v: osmund_shell.animation.EASE_IN_OUT_EXPO } }
-        if prop == "InBack" { return .Int { v: osmund_shell.animation.EASE_IN_BACK } }
-        if prop == "OutBack" { return .Int { v: osmund_shell.animation.EASE_OUT_BACK } }
-        if prop == "OutBounce" { return .Int { v: osmund_shell.animation.EASE_OUT_BOUNCE } }
+        if osmund_shell.animation.easing_number(prop) is .Some(n) { return .Int { v: n } }
     }
     if gname == "Window" {
         if prop == "activeFocusItem" {
@@ -5537,11 +5845,22 @@ priv fn Engine.eval_assign_target(
                 .Array { id } => {
                     let k = osmund_shell.value.to_i64(iv)
                     let ai = id.to_u64()
-                    if k >= 0i64 && ai < e.heap.arrays.len() && k.to_u64() < e.heap.arrays[ai].len() {
+                    // Writing past the end makes a list longer, as in every JavaScript
+                    if k >= 0i64 && k < 10_000_000i64 && ai < e.heap.arrays.len() {
+                        while e.heap.arrays[ai].len() <= k.to_u64() { e.heap.arrays[ai].push(.Undefined) }
                         e.heap.arrays[ai][k.to_u64()] = move val
                     }
                 }
+                .NodeRef { id } => e.set_prop(id, osmund_shell.value.to_string(iv), move val)
                 _ => {}
+            }
+        }
+        // `[a, b] = [b, a]`
+        .Array { items } => {
+            let .Array { id } = val else { return }
+            let from = e.heap.arrays[id.to_u64()].clone()
+            for i in 0..items.len() {
+                e.eval_assign_target(doc_id, node_id, scope_root, items[i], if i < from.len() { from[i].clone() } else { .Undefined })
             }
         }
         _ => {}
@@ -5749,6 +6068,42 @@ test "reactive binding engine tracks dependencies, propagates updates, and execu
     assert osmund_shell.value.to_i64(eng.get_prop(rid, "doubled")) == 14i64
     assert osmund_shell.value.to_i64(eng.get_prop(rid, "quad")) == 28i64
     assert osmund_shell.value.to_string(eng.get_prop(rid, "label")) == "items=14"
+}
+
+test "Behaviors, sequences and loops move values the way Qt does" {
+    let src = "ShellRoot { id: root\n property real x1: 0\n property bool open: false\n property color c: open ? '#ffffff' : '#000000'\n property real pulse: 1\n property string log: ''\n Behavior on x1 { NumberAnimation { id: fade; duration: root.open ? 200 : 50 } }\n Behavior on c { ColorAnimation { duration: 100 } }\n SequentialAnimation on pulse { loops: Animation.Infinite; NumberAnimation { to: 0; duration: 100 } PauseAnimation { duration: 50 } NumberAnimation { to: 1; duration: 100 } }\n ParallelAnimation { id: both; onFinished: root.log += 'done'; NumberAnimation { target: a; property: 'w'; from: 10; to: 20; duration: 100 } NumberAnimation { target: a; property: 'h'; from: 0; to: 8; duration: 200; easing.type: Easing.InQuad } }\n QtObject { id: a; property real w: 0; property real h: 0 }\n IpcHandler { target: 't'; function go() { root.open = true; root.x1 = 100; both.start(); return fade.running; } } }"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("inline.qml", src)
+    eng.nodes[rid.to_u64()].computed_visible = true
+    eng.now_ms = 1_000u64
+    eng.fire_completed_handlers()
+    let _ = eng.tick_animations(1_050u64)
+    std.test.assert_eq("half way down", osmund_shell.value.to_f64(eng.get_prop(rid, "pulse")), 0.5)
+    let _ = eng.tick_animations(1_120u64)
+    std.test.assert_eq("resting", osmund_shell.value.to_f64(eng.get_prop(rid, "pulse")), 0.0)
+    let _ = eng.tick_animations(1_300u64)
+    std.test.assert_eq("second time round", osmund_shell.value.to_f64(eng.get_prop(rid, "pulse")), 0.5)
+
+    eng.now_ms = 2_000u64
+    std.test.assert_eq("running", eng.call_ipc("t", "go", []), .Some("true"))
+    std.test.assert_eq("not yet", osmund_shell.value.to_f64(eng.get_prop(rid, "x1")), 0.0)
+    let _ = eng.tick_animations(2_050u64)
+    std.test.assert_eq("a quarter", osmund_shell.value.to_f64(eng.get_prop(rid, "x1")), 25.0)
+    assert eng.get_prop(rid, "c") is .Color { argb } && argb == 0xFF808080u32
+    let a = eng.nodes[rid.to_u64()].id_map.get_view("a") ?? INVALID_NODE
+    std.test.assert_eq("w", osmund_shell.value.to_f64(eng.get_prop(a, "w")), 15.0)
+    std.test.assert_eq("h", osmund_shell.value.to_f64(eng.get_prop(a, "h")), 0.5)
+    let _ = eng.tick_animations(2_200u64)
+    std.test.assert_eq("there", osmund_shell.value.to_f64(eng.get_prop(rid, "x1")), 100.0)
+    std.test.assert_eq("handler", osmund_shell.value.to_string(eng.get_prop(rid, "log")), "done")
+    std.test.assert_eq("only the pulse is left", eng.plays.len(), 1u64)
+}
+
+test "Values are taken apart, parameters have defaults and lists grow" {
+    let src = "ShellRoot { IpcHandler { target: \"t\"\n function pair({a, b: c = 7}, [x, , ...rest] = [1, 2, 3, 4], k = x + 1) { return [a, c, x, rest.length, rest[1], k].join(); }\n function go(): string { let {n, deep: {m}, none = 'd'} = {n: 1, deep: {m: 2}}; const [p, q] = [3, 4]; let s = ''; for (const [k, v] of [['a', 1], ['b', 2]]) s += k + v; const f = (i, j = 5) => i + j; let l = []; l[l.length] = 'z'; let u = 1, w = 2; [u, w] = [w, u]; return [n, m, none, p, q, s, f(1), f(1, 1), l.length, u, w, pair({a: 0}), pair({a: 0, b: 1}, [9, 8, 7, 6], 0)].join('|'); } } }"
+    let eng = Engine.new()
+    assert eng.load_qml_source("inline.qml", src) != INVALID_NODE
+    std.test.assert_eq("result", eng.call_ipc("t", "go", []), .Some("1|2|d|3|4|a1b2|6|2|1|2|1|0,7,1,2,4,2|0,1,9,2,6,0"))
 }
 
 test "steady-state integer reactive binding propagation performs ZERO heap allocations" {

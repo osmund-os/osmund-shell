@@ -563,6 +563,12 @@ priv fn LayoutEngine.push_children(mut le: LayoutEngine, nodes: [osmund_shell.re
     }
 }
 
+/// The point an item grows from.
+pub fn osmund_shell.reactive.SceneNode.grow_point(n: osmund_shell.reactive.SceneNode) -> (f64, f64) {
+    let o = std.num.clamp(n.grow_from, 0i32, 8i32)
+    (n.abs_x.to_f64() + n.comp_w.to_f64() * (o % 3i32).to_f64() / 2.0, n.abs_y.to_f64() + n.comp_h.to_f64() * (o / 3i32).to_f64() / 2.0)
+}
+
 /// Computes layout geometry for the entire tree rooted at `root_id` inside `(vp_w, vp_h)`.
 /// Zero heap allocations once `paint_list` and `stack` have capacity!
 pub fn LayoutEngine.compute(
@@ -775,6 +781,18 @@ pub fn LayoutEngine.compute(
         let cur_y = nodes[ni].abs_y
         let cur_w = nodes[ni].comp_w
         let cur_h = nodes[ni].comp_h
+
+        // What `scale` does to the picture: this item's around its own point, after its parents'
+        let up = nodes[ni].parent.to_u64()
+        let top = kind == .PanelWindow || kind == .PopupWindow || kind == .FloatingWindow || kind == .WlSessionLockSurface
+        let k0 = if top || up >= nodes.len() { 1.0 } else { nodes[up].map_k }
+        let x0 = if top || up >= nodes.len() { 0.0 } else { nodes[up].map_x }
+        let y0 = if top || up >= nodes.len() { 0.0 } else { nodes[up].map_y }
+        let grow = nodes[ni].grow
+        let (gx, gy) = nodes[ni].grow_point()
+        nodes[ni].map_k = k0 * grow
+        nodes[ni].map_x = x0 + k0 * gx * (1.0 - grow)
+        nodes[ni].map_y = y0 + k0 * gy * (1.0 - grow)
 
         if is_visual_kind(kind) && cur_w > 0i32 && cur_h > 0i32 {
             le.paint_list.push(entry.node_id)

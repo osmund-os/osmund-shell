@@ -92,6 +92,9 @@ pub linear struct Wake {
     audio: Vec<std.sys.IoChild>
     audio_retry_ms: u64
     others: Vec<i32>
+    /// What ended the last sleep
+    woken: std.os.EpollEvents
+    woken_n: i32
     /// Kinds whose changes are announced right now
     pub hears: u32
     /// Programs whose end can't be announced
@@ -122,6 +125,8 @@ pub fn Wake.open() -> Wake needs { std.os.EpollSys, std.os.Libc, std.sys.Fs } {
         audio: Vec.new_linear()
         audio_retry_ms: 0u64
         others: Vec.new()
+        woken: std.os.EpollEvents { words: [0u32; 256] }
+        woken_n: 0i32
         hears: 0u32
         unheard: false
     }
@@ -191,15 +196,23 @@ fn Wake.sum_up(mut w: Wake) {
     w.hears = h
 }
 
-/// Everything that happened since the last call.
+/// Sleeps until something happens, at most `ms`.
+pub fn Wake.sleep(mut w: Wake, ms: i32) needs { std.os.EpollSys, std.sys.Clock } {
+    if w.ep < 0i32 {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        return
+    }
+    w.woken_n = try { std.os.EpollSys.epoll_wait(w.ep, mut w.woken, 64i32, ms)? } catch { _ => 0i32 }
+}
+
+/// Everything that ended the last sleep.
 pub fn Wake.take(mut w: Wake, now_ms: u64) -> u32 needs { std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
     if w.fd() < 0i32 { return 0u32 }
     let flags: u32 = 0u32
     let layout = std.os.epoll_layout(w.arch)
-    let events = std.os.EpollEvents { words: [0u32; 256] }
-    let n = try { std.os.EpollSys.epoll_wait(w.ep, mut events, 64i32, 0i32)? } catch { _ => 0i32 }
+    let n = std.mem.replace(mut w.woken_n, 0i32)
     for i in 0..n.to_u64() {
-        let data = std.os.ep_event_data(events, layout, i)
+        let data = std.os.ep_event_data(w.woken, layout, i)
         let tag = (data >> 32u64).to_u32()
         let fd = (data & 0xFFFF_FFFFu64).to_u32().cast_signed()
         if tag == TAG_INOTIFY {
@@ -652,9 +665,14 @@ test "D-Bus messages are laid out as the bus expects, and signals are recognised
     assert !tells_of_sound("Event 'new' on client #91\n")
 }
 
+priv fn look(mut w: Wake, now_ms: u64) -> u32 needs { std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    w.sleep(0i32)
+    w.take(now_ms)
+}
+
 priv fn settle(mut w: Wake, want: u32) -> bool needs { std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     for i in 0..200u64 {
-        if (w.take(i) & want) != 0u32 { return true }
+        if (look(mut w, i) & want) != 0u32 { return true }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     false
@@ -670,16 +688,16 @@ test "A changed file, a folder that appears later and a finished program each wa
         wants.files.push("$base/a.txt")
         wants.files.push("$base/later/deep/b.txt")
         w.follow(mut wants, 0u64)
-        assert w.take(0u64) == 0u32
+        assert look(mut w, 0u64) == 0u32
 
         std.sys.Fs.write("$base/other.txt", [120u8].to_vec())?
-        assert w.take(0u64) == 0u32
+        assert look(mut w, 0u64) == 0u32
         std.sys.Fs.write("$base/a.txt", [120u8].to_vec())?
         assert settle(mut w, FILES)
         std.sys.Fs.create_dir("$base/later")?
         std.sys.Fs.create_dir("$base/later/deep")?
         assert settle(mut w, FILES)
-        let _ = w.take(0u64)
+        let _ = look(mut w, 0u64)
         std.sys.Fs.write("$base/later/deep/b.txt", [120u8].to_vec())?
         assert settle(mut w, FILES)
 
@@ -700,7 +718,7 @@ test "A changed file, a folder that appears later and a finished program each wa
         assert (w.hears & POWER) != 0u32
         if w.system.open {
             for i in 0..200u64 {
-                let _ = w.take(i)
+                let _ = look(mut w, i)
                 if w.system.greeted { break }
                 std.sys.Clock.sleep(std.time.millis(5))
             }

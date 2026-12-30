@@ -1,0 +1,42 @@
+[package]
+name = "osmund-shell-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "Wayland, keyboard, fonts and images for osmund-shell, in safe Rust"
+
+[lib]
+name = "osmund_shell_native"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+safer-ffi = "0.1.13"
+bytemuck = "1"
+harfrust = "0.16"
+swash = "0.2"
+png = "0.18"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+rustix = { version = "1", features = ["fs", "time"] }
+kbvm = "0.2"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server"] }
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }

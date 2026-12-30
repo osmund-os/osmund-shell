@@ -5,28 +5,8 @@ Package {
     ffi: Ffi {
         symbols: ["oss_*", "bind", "syscall"]
         linux: Link {
-            c_sources: [
-                "csrc/wl_client_bridge.c",
-                "csrc/gfx_bridge.c",
-                "csrc/gen/xdg-shell-protocol.c",
-                "csrc/gen/wlr-layer-shell-unstable-v1-protocol.c",
-                "csrc/gen/ext-session-lock-v1-protocol.c",
-                "csrc/gen/cursor-shape-v1-protocol.c",
-                "csrc/gen/tablet-unstable-v2-protocol.c",
-                "csrc/gen/ext-foreign-toplevel-list-v1-protocol.c",
-            ]
-            include_dirs: ["csrc", "csrc/gen"]
-            c_flags: ["-O3", "-D_GNU_SOURCE", "-I/usr/include/freetype2", "-Wall", "-Wextra", "-Wno-unused-parameter"]
-            libs: ["wayland-client", "xkbcommon", "freetype", "fontconfig", "png", "m"]
-        }
-        windows: Link {
-            c_sources: [
-                "csrc/win_client_bridge.c",
-                "csrc/gfx_bridge_win.c",
-            ]
-            include_dirs: ["csrc"]
-            c_flags: ["-O3"]
-            libs: ["user32", "gdi32"]
+            lib_dirs: ["native/lib"]
+            libs: ["osmund_shell_native", "m"]
         }
     }
 }

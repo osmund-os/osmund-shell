@@ -179,6 +179,8 @@ pub struct EnumDecl {
 pub struct QmlObject {
     pub type_name: str
     pub id_name: str
+    /// `opacity` in `Behavior on opacity {}`
+    pub on_prop: str
     pub props: Vec<PropDecl>
     pub bindings: Vec<PropBinding>
     pub signals: Vec<SignalDecl>

@@ -29,6 +29,7 @@ pub extern service Kernel {
 }
 
 const SYS_PIDFD_OPEN: i64 = 434i64
+const ESRCH: i32 = 3i32
 const NONBLOCK_CLOEXEC: i32 = 0x80800i32
 
 const TAG_INOTIFY: u32 = 1u32
@@ -314,7 +315,9 @@ fn Wake.read_files(mut w: Wake) -> bool needs { std.sys.Fs } {
 // ---- programs: their end, and our side of the pipe they write to ----
 
 fn Wake.watch_program(mut w: Wake, pid: u32) needs { Kernel, std.os.EpollSys, std.os.Libc, std.sys.Fs } {
-    let pfd = try { Kernel.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0i64)? } catch { _ => -1i64 }
+    let gone = false
+    let pfd = try { Kernel.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0i64)? } catch { e => { gone = e.code == ESRCH; -1i64 } }
+    if gone { return } // it ended, and was collected, before we got here
     if pfd < 0i64 || !w.arm(pfd.to_i32(), std.os.EPOLLIN, TAG_ENDED) {
         w.unheard = true
         return
@@ -685,6 +688,11 @@ test "A changed file, a folder that appears later and a finished program each wa
         w.follow(mut wants, 0u64)
         assert !w.unheard
         assert settle(mut w, CHILD)
+
+        // One that is gone already is no reason to start looking all the time
+        wants.pids.push(4_194_303u32)
+        w.follow(mut wants, 0u64)
+        assert !w.unheard
 
         // The charger's announcements need no service, and the system bus greets us where there is one
         wants.services = POWER | NETWORK

@@ -1574,7 +1574,8 @@ pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64, woke: u32) n
             rt.eng.service_changed("Mpris")
         }
     }
-    rt.told = told
+    // Only what something shows is worth a second look
+    rt.told = told & rt.wants.services
     if rt.eng.dirty_queue.len() > 0u64 { rt.eng.flush_bindings() }
 }
 

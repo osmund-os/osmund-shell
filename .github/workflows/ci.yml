@@ -8,6 +8,8 @@ on:
 permissions:
   contents: read
   pull-requests: write
+  id-token: write
+  attestations: write
 
 jobs:
   linux-test-and-benchmark:
@@ -123,6 +125,23 @@ jobs:
             --enforce-budgets
           cat /tmp/pr-bench.md >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload built release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: osmund-shell-linux-x86_64
+          path: |
+            build/osmund-shell
+            build/osmund-shell-optz
+          if-no-files-found: error
+
+      - name: Attest build provenance for release binaries
+        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/osmund-shell
+            build/osmund-shell-optz
+
       - name: Upload benchmark artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -130,6 +149,7 @@ jobs:
           path: |
             /tmp/pr-bench.json
             /tmp/pr-bench.md
+          if-no-files-found: error
 
       - name: Post or update sticky PR benchmark comment
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository

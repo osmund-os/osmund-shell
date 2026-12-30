@@ -83,6 +83,9 @@ make install     # Installs osmund-shell (or `make install-dropin` for quickshel
 # Cross-compile for Mobile / ARM64 or Windows:
 # make build BLOOD_TARGET=aarch64-linux-gnu
 # make build BLOOD_TARGET=x86_64-windows-msvc
+
+# Verify SLSA build provenance of downloaded CI/release binaries:
+gh attestation verify osmund-shell --owner osmund-os
 ```
 
 ## Drop-In CLI Usage

@@ -83,6 +83,10 @@ pub enum NodeKind {
     Custom
 }
 
+/// How deep components may nest. A screen inside a window inside a shell passes ten
+/// quickly; the limit only stops a component that contains itself.
+pub const MAX_COMPONENT_DEPTH: u32 = 40u32
+
 pub fn classify_type(t: str) -> NodeKind {
     if t == "ShellRoot" { return .ShellRoot }
     if t == "Scope" { return .Scope }
@@ -204,6 +208,8 @@ pub struct ProcessState {
     pub node_id: u32
     pub command: Vec<str>
     pub running: bool
+    /// A program for this node is running now
+    pub started: bool
     pub stdout_node: u32
     pub last_stdout: str
 }
@@ -303,6 +309,8 @@ pub struct SceneNode {
     pub seen_w: i32
     pub seen_h: i32
     pub text_key: u64
+    /// `text` broken into lines for `wrapMode`; empty when it fits on one line
+    pub wrapped: str
     pub seen_x: i32
     pub seen_y: i32
     // Which line each anchor points at (`anchor_line_ref`)
@@ -422,6 +430,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         seen_w: 0i32
         seen_h: 0i32
         text_key: 0u64
+        wrapped: ""
         seen_x: 0i32
         seen_y: 0i32
         anc_top: -1i64
@@ -587,6 +596,7 @@ pub struct Engine {
     pub dep_edges: Map<u64, Vec<u32>>
     pub dirty_queue: Vec<u32>
     priv active_binding: u32
+    priv flushing: bool
     priv eval_depth: u32
     priv cur_module_oid: u32
 
@@ -683,6 +693,7 @@ pub fn Engine.new() -> Engine {
         dep_edges: Map.new()
         dirty_queue: Vec.with_capacity(128u64)
         active_binding: INVALID_NODE
+        flushing: false
         eval_depth: 0u32
         cur_module_oid: osmund_shell.value.INVALID_REF
         screens: Vec.new()
@@ -921,6 +932,9 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
         let adv_sym = e.intern.intern("advanceWidth")
         e.nodes[ni].props.insert(adv_sym, .Num { v: tw })
     }
+    // Starting or stopping one of these from script must reach the part that runs it
+    let nk = e.nodes[ni].kind
+    if nk == .Process || nk == .Timer || nk == .FileView { e.subsystems_dirty = true }
     e.nodes[ni].props.insert(sym, move val)
     e.mark_dependents_dirty(node_id, sym)
     e.layout_dirty = true
@@ -966,6 +980,11 @@ pub fn Engine.set_prop(mut e: Engine, node_id: u32, name: str, move val: osmund_
 pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_shell.value.QmlVal {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return .Undefined }
+    // Script that changes a value and then reads one worked out from it must see the new result
+    if e.dirty_queue.len() > 0u64 && !e.flushing && e.active_binding == INVALID_NODE && e.scopes.len() > 0u64 {
+        e.settle_bindings()
+        e.subsystems_dirty = true
+    }
     e.record_dep(node_id, sym)
 
     // Virtual computed properties
@@ -1158,7 +1177,7 @@ priv fn Engine.resolve_component_file(e: Engine, from_doc: u32, type_name: str) 
 
 pub fn Engine.instantiate_document(mut e: Engine, doc_id: u32, parent: u32, depth: u32) -> u32 {
     let di = doc_id.to_u64()
-    if di >= e.docs.len() || depth > 12u32 { return INVALID_NODE }
+    if di >= e.docs.len() || depth > MAX_COMPONENT_DEPTH { return INVALID_NODE }
     let root_obj = e.docs[di].root_obj
     if root_obj == osmund_shell.ast.NO_NODE { return INVALID_NODE }
     e.instantiate_object(doc_id, root_obj, parent, INVALID_NODE, depth)
@@ -1338,6 +1357,7 @@ priv fn Engine.instantiate_object(
             node_id: nid
             command: Vec.new()
             running: false
+            started: false
             stdout_node: stdout_node_id
             last_stdout: ""
         })
@@ -1376,7 +1396,7 @@ pub fn Engine.hydrate_node_from_doc(mut e: Engine, nid: u32, comp_doc_id: u32) {
 priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, obj_id: u32, depth: u32) {
     let ni = nid.to_u64()
     let di = comp_doc_id.to_u64()
-    if ni >= e.nodes.len() || di >= e.docs.len() || obj_id.to_u64() >= e.docs[di].arena.objects.len() || depth > 8u32 {
+    if ni >= e.nodes.len() || di >= e.docs.len() || obj_id.to_u64() >= e.docs[di].arena.objects.len() || depth > MAX_COMPONENT_DEPTH {
         return
     }
     if e.nodes[ni].hydrated { return }
@@ -1584,6 +1604,16 @@ priv fn Engine.register_binding(
 /// Steady-state propagation reuses `dirty_queue` without heap churn.
 pub fn Engine.flush_bindings(mut e: Engine) {
     let did_work = e.dirty_queue.len() > 0u64
+    e.settle_bindings()
+    if did_work || e.subsystems_dirty {
+        e.sync_subsystem_metadata()
+        e.subsystems_dirty = false
+    }
+}
+
+priv fn Engine.settle_bindings(mut e: Engine) {
+    if e.flushing { return }
+    e.flushing = true
     let pass: u32 = 0u32
     while e.dirty_queue.len() > 0u64 && pass < 8u32 {
         pass += 1u32
@@ -1623,10 +1653,7 @@ pub fn Engine.flush_bindings(mut e: Engine) {
             e.dirty_queue.clear()
         }
     }
-    if did_work || e.subsystems_dirty {
-        e.sync_subsystem_metadata()
-        e.subsystems_dirty = false
-    }
+    e.flushing = false
 }
 
 /// Syncs evaluated QML properties onto FileView, Timer, Process, IpcHandler, and Repeater/Variants.
@@ -2296,6 +2323,23 @@ priv fn Engine.assign_local(mut e: Engine, name: str, move val: osmund_shell.val
     false
 }
 
+priv fn Engine.has_callable(e: Engine, node_id: u32, name: str) -> bool {
+    let ni = node_id.to_u64()
+    if ni >= e.nodes.len() { return false }
+    if e.nodes[ni].methods.contains(name) { return true }
+    for s in e.nodes[ni].signals { if s == name { return true } }
+    false
+}
+
+/// Where names are looked up for code written in `doc_id` and attached to `node_id`. Code from a
+/// component's own file sees that component's ids; code the user of the component added sees theirs.
+priv fn Engine.scope_for(e: Engine, node_id: u32, doc_id: u32) -> u32 {
+    let ni = node_id.to_u64()
+    if ni >= e.nodes.len() { return INVALID_NODE }
+    if e.nodes[ni].hydrated && e.nodes[ni].doc_id != doc_id { return node_id }
+    e.nodes[ni].scope_root
+}
+
 pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, args: [osmund_shell.value.QmlVal]) {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return }
@@ -2304,7 +2348,7 @@ pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, arg
     let doc_id = hr.doc_id
     let expr_id = hr.expr_id
     let stmt_id = hr.stmt_id
-    let sroot = e.nodes[ni].scope_root
+    let sroot = e.scope_for(node_id, doc_id)
 
     e.push_scope()
     if stmt_id != osmund_shell.ast.NO_NODE {
@@ -2538,7 +2582,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
     let doc_id = mrec.doc_id
     let params = mrec.params.clone()
     let body = mrec.body_stmt
-    let sroot = e.nodes[ni].scope_root
+    let sroot = e.scope_for(node_id, doc_id)
 
     e.push_scope()
     for pi in 0..params.len() {
@@ -2552,9 +2596,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
 
 pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
     let .Func { doc_id, body_expr, body_stmt, params, owner_node, module_oid } = fn_val else { return .Undefined }
-    let sroot = if owner_node != INVALID_NODE && owner_node.to_u64() < e.nodes.len() {
-        e.nodes[owner_node.to_u64()].scope_root
-    } else { INVALID_NODE }
+    let sroot = e.scope_for(owner_node, doc_id)
     let prev_mod = e.cur_module_oid
     if module_oid != osmund_shell.value.INVALID_REF {
         e.cur_module_oid = module_oid
@@ -2670,6 +2712,23 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
             if e.nodes[scope_root.to_u64()].methods.get_view(name) is .Some(m) {
                 return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root, module_oid: osmund_shell.value.INVALID_REF }
             }
+        }
+    }
+    // 5b. The files around this component, from the inside out
+    let outer = scope_root
+    let ups: u32 = 0u32
+    while outer != INVALID_NODE && outer.to_u64() < e.nodes.len() && ups < MAX_COMPONENT_DEPTH {
+        let next = e.nodes[outer.to_u64()].scope_root
+        if next == outer || next == INVALID_NODE || next.to_u64() >= e.nodes.len() { break }
+        outer = next
+        ups += 1u32
+        if e.nodes[outer.to_u64()].id_map.get_view(name) is .Some(tid) { return .NodeRef { id: tid } }
+        let sym = e.intern.lookup(name)
+        if sym != osmund_shell.intern.SYM_INVALID && e.nodes[outer.to_u64()].props.contains(sym) {
+            return e.get_prop_by_sym(outer, sym)
+        }
+        if e.nodes[outer.to_u64()].methods.get_view(name) is .Some(m) {
+            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: outer, module_oid: osmund_shell.value.INVALID_REF }
         }
     }
     // 6. Fallback singleton / lowercase JS library alias
@@ -3019,6 +3078,12 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             e.heap.obj_set(oid, "values", .Array { id: e.heap.alloc_array(move tarr) })
             return .Object { id: oid }
         }
+    }
+    if gname == "Text" {
+        if prop == "NoWrap" { return .Int { v: 0i64 } }
+        if prop == "WordWrap" { return .Int { v: 1i64 } }
+        if prop == "WrapAnywhere" { return .Int { v: 3i64 } }
+        if prop == "Wrap" || prop == "WrapAtWordBoundaryOrAnywhere" { return .Int { v: 4i64 } }
     }
     if gname == "TextInput" {
         if prop == "Normal" { return .Int { v: 0i64 } }
@@ -4581,10 +4646,22 @@ priv fn Engine.eval_expr(
                 if name == "qsTr" && eval_args.len() >= 1u64 {
                     return .Str { v: osmund_shell.value.to_string(eval_args[0u64]) }
                 }
-                // Check method on current node or scope root
-                if node_id != INVALID_NODE {
-                    let res = e.invoke_method(node_id, name, eval_args)
-                    if !(res is .Undefined) { return res }
+                // A function or signal of this object, else of the component around it. It has run once
+                // it is found, whatever it returned
+                if !(e.lookup_local(name) is .Some(_)) {
+                    let at = node_id
+                    let hops: u32 = 0u32
+                    while at != INVALID_NODE && at.to_u64() < e.nodes.len() && hops < MAX_COMPONENT_DEPTH {
+                        if e.has_callable(at, name) { return e.invoke_method(at, name, eval_args) }
+                        let up = if hops == 0u32 && scope_root != node_id { scope_root } else { e.nodes[at.to_u64()].scope_root }
+                        if up == at { break }
+                        at = up
+                        hops += 1u32
+                    }
+                    if node_id != INVALID_NODE {
+                        let res = e.invoke_method(node_id, name, eval_args)
+                        if !(res is .Undefined) { return res }
+                    }
                 }
             }
             let fv = e.eval_expr(doc_id, node_id, scope_root, callee)

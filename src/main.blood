@@ -536,6 +536,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
 
+        let procs = osmund_shell.runtime.ProcTable.new()
+        defer { procs.close() }
+
         // Main event loop (adaptive 0.00% idle CPU / 120-FPS active animation pacing)
         let frames: u64 = 1u64
         let last_watch_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
@@ -610,7 +613,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                 let _ = rt.poll_layout_config()
                 let _ = rt.poll_safe_area_config()
                 let _ = rt.poll_hot_reload()
-                rt.poll_processes()
+                let _ = rt.poll_processes(mut procs)
                 rt.poll_live_services()
             }
 

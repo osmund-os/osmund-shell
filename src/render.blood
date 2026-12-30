@@ -813,6 +813,21 @@ pub fn Renderer.render_frame_rich_offset(
                 } else if (n.v_align & 64i32) != 0i32 && n.comp_h > th {
                     ly + (n.comp_h - th)
                 } else { ly }
+                if !n.wrapped.is_empty() {
+                    let (_lw, line_h, _la, _ld) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, disp_txt)
+                    let line_y = ly
+                    for ln in n.wrapped.split("\n") {
+                        let (lw, _lh, _a2, _d2) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, ln)
+                        let line_x = if (n.h_align & 4i32) != 0i32 { lx + (n.comp_w - lw) / 2i32 }
+                            else if (n.h_align & 2i32) != 0i32 { lx + (n.comp_w - lw) } else { lx }
+                        px_count += font_eng.draw_text_aa(
+                            mut r.fb, r.width, r.height, line_x, line_y, n.comp_w,
+                            n.font_family, n.font_px, n.font_bold, ln, tc, eff_clip,
+                        )
+                        line_y += line_h
+                    }
+                    continue
+                }
                 let aa_px = font_eng.draw_text_aa(
                     mut r.fb, r.width, r.height,
                     tx, ty, n.comp_w,

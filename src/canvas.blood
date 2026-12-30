@@ -513,6 +513,26 @@ priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
     .Some(rest[0u64..e].clone())
 }
 
+/// Draws `layer` over `dst`, each pixel as strong as the mask is bright there.
+priv fn blend_masked(mut dst: Vec<u32>, layer: [u32], mask: [u32]) {
+    for i in 0..dst.len() {
+        if i >= layer.len() || i >= mask.len() { break }
+        let m = mask[i]
+        let lum = (((m >> 16u32) & 255u32) * 54u32 + ((m >> 8u32) & 255u32) * 183u32 + (m & 255u32) * 19u32) >> 8u32
+        let sa = (layer[i] >> 24u32) * (lum * (m >> 24u32) / 255u32) / 255u32
+        if sa == 0u32 { continue }
+        let da = dst[i] >> 24u32
+        let keep = da * (255u32 - sa) / 255u32
+        let oa = sa + keep
+        let out = oa << 24u32
+        for sh in [16u32, 8u32, 0u32] {
+            let ch = (((layer[i] >> sh) & 255u32) * sa + ((dst[i] >> sh) & 255u32) * keep) / oa
+            out = out | (ch << sh)
+        }
+        dst[i] = out
+    }
+}
+
 /// Pure safe Bloodlang SVG rasterizer: parses `<svg viewBox="...">` `<path d="...">`,
 /// `<rect>`, and `<circle>` elements into an ARGB8888 pixel buffer of `(w, h)`.
 pub fn rasterize_svg(svg_text: str, w: i32, h: i32, default_argb: u32) -> Vec<u32> {
@@ -529,6 +549,8 @@ pub fn rasterize_svg(svg_text: str, w: i32, h: i32, default_argb: u32) -> Vec<u3
     c.sx = w.to_f64() / vb_w
     c.sy = h.to_f64() / vb_h
 
+    let mask_ids: Vec<str> = Vec.new()
+    let masks: Vec<Vec<u32>> = Vec.new()
     let pos: u64 = 0u64
     let guard: u32 = 0u32
     while pos < svg_text.len() && guard < 256u32 {
@@ -541,6 +563,35 @@ pub fn rasterize_svg(svg_text: str, w: i32, h: i32, default_argb: u32) -> Vec<u3
         let .Some(gt) = gt_opt else { break }
         let tag = after[0u64..(gt + 1u64)].clone()
         pos = pos + lt + gt + 1u64
+
+        // A mask is drawn only through the group that uses it
+        if tag.starts_with("<mask") {
+            let rest = svg_text[pos..svg_text.len()]
+            let close: Option<u64> = try rest.find("</mask>")
+            let .Some(end) = close else { break }
+            if extract_xml_attr(tag, "id") is .Some(mid) {
+                let inner = rest[0u64..end].clone()
+                mask_ids.push(mid)
+                masks.push(rasterize_svg("<svg viewBox=\"0 0 $vb_w $vb_h\">$inner</svg>", w, h, default_argb))
+            }
+            pos += end + 7u64
+            continue
+        }
+        if tag.starts_with("<g") && extract_xml_attr(tag, "mask") is .Some(mref) {
+            let rest = svg_text[pos..svg_text.len()]
+            let close: Option<u64> = try rest.find("</g>")
+            let .Some(end) = close else { break }
+            let inner = rest[0u64..end].clone()
+            for mi in 0..mask_ids.len() {
+                if mref == "url(#${mask_ids[mi]})" {
+                    let layer = rasterize_svg("<svg viewBox=\"0 0 $vb_w $vb_h\">$inner</svg>", w, h, default_argb)
+                    blend_masked(mut c.pixels, layer, masks[mi])
+                    pos += end + 4u64
+                    break
+                }
+            }
+            continue
+        }
 
         let fill_col = default_argb
         let do_fill = true
@@ -612,4 +663,12 @@ test "Canvas2D draws filled paths, arcs, strokes, and rasterizes SVG icons" {
     assert pix.len() == (24u64 * 24u64)
     assert pix[12u64 * 24u64 + 12u64] == 0xFF012169u32
     assert pix[0u64] == 0u32
+}
+
+test "SVG mask cuts a hole instead of being painted" {
+    let svg = "<svg viewBox=\"0 0 20 20\"><defs><mask id=\"m\"><rect width=\"20\" height=\"20\" fill=\"white\"/><rect x=\"0\" y=\"0\" width=\"10\" height=\"20\" fill=\"black\"/></mask></defs><g mask=\"url(#m)\"><rect x=\"4\" y=\"4\" width=\"12\" height=\"12\" fill=\"#C8102E\"/></g></svg>"
+    let pix = rasterize_svg(svg, 20i32, 20i32, 0xFFFFFFFFu32)
+    assert pix[1u64 * 20u64 + 18u64] == 0u32
+    assert pix[10u64 * 20u64 + 6u64] == 0u32
+    assert pix[10u64 * 20u64 + 13u64] == 0xFFC8102Eu32
 }

@@ -216,7 +216,8 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     let doc_dir = if from_doc.to_u64() < rt.eng.docs.len() {
         std.path.parent(rt.eng.docs[from_doc.to_u64()].path) ?? rt.eng.base_dir.clone()
     } else { rt.eng.base_dir.clone() }
-    let cache_key = "${doc_dir}|${type_name}"
+    // By file, not folder: two files side by side can import different folders
+    let cache_key = "${from_doc}|${type_name}"
     if rt.qml_path_cache.get_view(cache_key) is .Some(cached) {
         if cached.is_empty() { return .None }
         return .Some(cached.to_owned())
@@ -226,6 +227,17 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     if std.sys.Fs.exists(c0) ?? false {
         rt.qml_path_cache.insert(move cache_key, c0.clone())
         return .Some(c0)
+    }
+    // `import "../shell"`: a folder named by its path, looked up from the file that imports it
+    let n_imp = if from_doc.to_u64() < rt.eng.docs.len() { rt.eng.docs[from_doc.to_u64()].imports.len() } else { 0u64 }
+    for i in 0..n_imp {
+        let dir = rt.eng.docs[from_doc.to_u64()].imports[i].module_path.clone()
+        if !dir.starts_with(".") && !dir.starts_with("/") { continue }
+        let p = std.path.join(std.path.join(doc_dir, dir), fname)
+        if std.sys.Fs.exists(p) ?? false {
+            rt.qml_path_cache.insert(move cache_key, p.clone())
+            return .Some(p)
+        }
     }
     let subdirs: [str; 6] = ["panels", "overlays", "controls", "theme", "installer", "Commons"]
     for sub in subdirs {
@@ -238,6 +250,9 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     rt.qml_path_cache.insert(move cache_key, "")
     .None
 }
+
+/// Stops loading components past this many nodes, so one that contains itself can't eat all memory.
+pub const MAX_NODES: u64 = 16384u64
 
 /// Hydrates `LazyLoader` items, `qmldir` modules, `Variants`/`Repeater`, and local custom QML
 /// components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`, `SetupWizard`, `UiDescribe`,
@@ -280,23 +295,32 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
 
     // Hydrate top-level custom QML components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`,
     // `SetupWizard`, `UiDescribe`, `ComputerOverlay`, etc.) cleanly in 1 fast pass (zero O(N^2) blowup on hidden sub-controls)
-    let cur_len = rt.eng.nodes.len()
-    for i in 0..cur_len {
-        if rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
-        let tname = rt.eng.nodes[i].type_name.clone()
-        let fdoc = rt.eng.nodes[i].doc_id
-        let nid = rt.eng.nodes[i].id
-        if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
-            let cdoc = rt.eng.load_document(comp_path)
-            if cdoc != osmund_shell.reactive.INVALID_NODE {
-                rt.eng.load_imports_for_doc(cdoc)
-                rt.load_qmldir_imports(cdoc)
-                rt.eng.hydrate_node_from_doc(nid, cdoc)
+    // Each round looks only at nodes the round before created, so a component used inside
+    // another component loads too without going over the whole tree again
+    let from: u64 = 0u64
+    let round: u32 = 0u32
+    while from < rt.eng.nodes.len() && round < osmund_shell.reactive.MAX_COMPONENT_DEPTH {
+        round += 1u32
+        let upto = rt.eng.nodes.len()
+        for i in from..upto {
+            if rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
+            let tname = rt.eng.nodes[i].type_name.clone()
+            let fdoc = rt.eng.nodes[i].doc_id
+            let nid = rt.eng.nodes[i].id
+            if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
+                let cdoc = rt.eng.load_document(comp_path)
+                if cdoc != osmund_shell.reactive.INVALID_NODE {
+                    rt.eng.load_imports_for_doc(cdoc)
+                    rt.load_qmldir_imports(cdoc)
+                    rt.eng.hydrate_node_from_doc(nid, cdoc)
+                }
             }
+            if rt.eng.nodes.len() > MAX_NODES { break }
         }
-        if rt.eng.nodes.len() > 4096u64 { break }
+        rt.eng.expand_repeaters()
+        if rt.eng.nodes.len() > MAX_NODES { break }
+        from = upto
     }
-    rt.eng.expand_repeaters()
 
     rt.record_watched_docs()
 }
@@ -747,46 +771,151 @@ pub fn ShellRuntime.poll_timers(mut rt: ShellRuntime, now_ms: u64) -> u64 {
     fired
 }
 
-/// Runs active `Process` nodes and flushes `Quickshell.execDetached` queue when process execution is enabled.
-pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime) needs { std.sys.Process } {
-    if !rt.enable_processes { return }
-    for i in 0..rt.eng.processes.len() {
-        if !rt.eng.processes[i].running || rt.eng.processes[i].command.len() == 0u64 { continue }
-        let nid = rt.eng.processes[i].node_id
-        let stdout_nid = rt.eng.processes[i].stdout_node
-        let argv = rt.eng.processes[i].command.clone()
-        rt.eng.processes[i].running = false
-        rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING, .Bool { v: false })
+/// A program started by a `Process` node that hasn't finished yet.
+pub linear struct RunningProc {
+    pub node_id: u32
+    pub child: std.sys.IoChild
+    /// Output not handed over yet: everything for a collector, part of a line for a parser
+    pub out: std.bytes.Bytes
+}
 
-        let cmd = std.sys.argv_command(argv)
-        cmd.stdout = .Capture
-        cmd.stderr = .Capture
-        std.sys.timeout(mut cmd, 2_000_000_000u64) // 2s guard
-        try {
-            let out = std.sys.Process.run_status(cmd)?
-            let so = out.stdout
-            rt.eng.processes[i].last_stdout = so.clone()
-            if stdout_nid != osmund_shell.reactive.INVALID_NODE && stdout_nid.to_u64() < rt.eng.nodes.len() {
-                let sk = rt.eng.nodes[stdout_nid.to_u64()].kind
-                if sk == .StdioCollector {
-                    rt.eng.set_prop_by_sym(stdout_nid, osmund_shell.intern.SYM_TEXT, .Str { v: move so })
-                    let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                    rt.eng.invoke_handler(stdout_nid, "onStreamFinished", empty_args)
-                } else if sk == .SplitParser {
-                    let lines = so.lines()
-                    for ln in lines {
-                        let pargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                        pargs.push(.Str { v: ln.clone() })
-                        rt.eng.invoke_handler(stdout_nid, "onRead", pargs)
-                    }
-                }
+/// Running programs, kept beside the runtime so the screen never waits for one.
+pub linear struct ProcTable {
+    pub items: Vec<RunningProc>
+}
+
+pub fn ProcTable.new() -> ProcTable { ProcTable { items: Vec.new_linear() } }
+
+/// Stops whatever is still running.
+pub fn ProcTable.close(move t: ProcTable) needs { std.sys.Process } {
+    let ProcTable { items } = move t
+    Vec.drain_with(move items) { move p =>
+        let RunningProc { child, .. } = move p
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Exit code of a finished program. Killed counts as failed.
+priv fn exit_code_of(x: std.sys.Exit) -> i64 {
+    match x {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 128i64 + number.to_i64()
+        .Unknown => 125i64
+    }
+}
+
+/// Starts a `Process` node's command. `stdinText` is written to it and stdin closed:
+/// passwords go this way because every program can read another's command line.
+priv fn start_process(argv: Vec<str>, input: Option<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: if input is .Some(_) { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), opts)?
+    if input is .Some(txt) {
+        // A program may exit without reading its input; its exit code tells the story
+        try { child.write_all(txt)? } catch { _ => {} }
+        child.close_stdin()
+    }
+    move child
+}
+
+/// Hands complete lines to a `SplitParser`; with `last`, also an unfinished one.
+priv fn ShellRuntime.deliver_lines(mut rt: ShellRuntime, nid: u32, mut out: std.bytes.Bytes, last: bool) {
+    let text = out.to_str() ?? ""
+    let cut_opt: Option<u64> = try text.rfind("\n")
+    let cut = if last { text.len() } else if cut_opt is .Some(c) { c + 1u64 } else { return }
+    for ln in text[0u64..cut].lines() {
+        let args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        args.push(.Str { v: ln.clone() })
+        rt.eng.invoke_handler(nid, "onRead", args)
+    }
+    out.clear()
+    out.push_str(text[cut..text.len()])
+}
+
+/// Reports a finished program: its output first, then `onExited(code, status)`.
+priv fn ShellRuntime.finish_process(mut rt: ShellRuntime, nid: u32, mut out: std.bytes.Bytes, code: i64) {
+    for i in 0..rt.eng.processes.len() {
+        if rt.eng.processes[i].node_id != nid { continue }
+        rt.eng.processes[i].started = false
+        rt.eng.processes[i].running = false
+        let sn = rt.eng.processes[i].stdout_node
+        if sn != osmund_shell.reactive.INVALID_NODE && sn.to_u64() < rt.eng.nodes.len() {
+            if rt.eng.nodes[sn.to_u64()].kind == .StdioCollector {
+                let so = out.to_str() ?? ""
+                rt.eng.processes[i].last_stdout = so.clone()
+                rt.eng.set_prop_by_sym(sn, osmund_shell.intern.SYM_TEXT, .Str { v: move so })
+                let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                rt.eng.invoke_handler(sn, "onStreamFinished", none)
+            } else if rt.eng.nodes[sn.to_u64()].kind == .SplitParser {
+                rt.deliver_lines(sn, mut out, true)
             }
-            let eargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
-            eargs.push(.Int { v: 0i64 })
-            eargs.push(.Int { v: 0i64 })
-            rt.eng.invoke_handler(nid, "onExited", eargs)
-        } catch {
-            _ => {}
+        }
+        break
+    }
+    rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING, .Bool { v: false })
+    // Refused, killed and missing programs all report a failure, so nothing can
+    // mistake one for a success
+    let args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    args.push(.Int { v: code })
+    args.push(.Int { v: 0i64 })
+    rt.eng.invoke_handler(nid, "onExited", args)
+}
+
+/// Starts, watches and finishes `Process` nodes without waiting for any of them, and flushes
+/// the `Quickshell.execDetached` queue. Returns how many programs are still running.
+pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -> u64 needs { std.sys.Process } {
+    if !rt.enable_processes { return 0u64 }
+    for i in 0..rt.eng.processes.len() {
+        if !rt.eng.processes[i].running || rt.eng.processes[i].started || rt.eng.processes[i].command.len() == 0u64 { continue }
+        let nid = rt.eng.processes[i].node_id
+        let argv = rt.eng.processes[i].command.clone()
+        let input: Option<str> = .None
+        if rt.eng.get_prop(nid, "stdinText") is .Str { v: sv } { input = .Some(sv.clone()) }
+        rt.eng.processes[i].started = true
+        let begun: Option<std.sys.IoChild> = try { .Some(start_process(argv, input)?) } catch { _ => .None }
+        if move begun is .Some(ch) {
+            table.items.push_linear(RunningProc { node_id: nid, child: move ch, out: std.bytes.Bytes.with_capacity(256u64) })
+        } else {
+            let nothing = std.bytes.Bytes.with_capacity(0u64)
+            rt.finish_process(nid, mut nothing, 127i64)
+        }
+    }
+
+    let empty: Vec<RunningProc> = Vec.new_linear()
+    let all = std.mem.replace(mut table.items, move empty)
+    Vec.drain_with(move all) { move p =>
+        let RunningProc { node_id: nid, child, out } = move p
+        let wanted = false
+        let sn = osmund_shell.reactive.INVALID_NODE
+        for i in 0..rt.eng.processes.len() {
+            if rt.eng.processes[i].node_id == nid {
+                wanted = rt.eng.processes[i].running
+                sn = rt.eng.processes[i].stdout_node
+            }
+        }
+        let status = try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        let reading = true
+        while reading {
+            let n = try { child.read_stdout_within(mut out, 1_000u64)? } catch { _ => 0u64 }
+            reading = n > 0u64
+        }
+        if status is .Some(st) {
+            std.sys.IoChild.abort(move child)
+            rt.finish_process(nid, mut out, exit_code_of(st))
+        } else if !wanted {
+            // `running = false` stops a program early
+            std.sys.IoChild.abort(move child)
+            rt.finish_process(nid, mut out, 143i64)
+        } else {
+            if sn != osmund_shell.reactive.INVALID_NODE && rt.eng.nodes[sn.to_u64()].kind == .SplitParser {
+                rt.deliver_lines(sn, mut out, false)
+            }
+            table.items.push_linear(RunningProc { node_id: nid, child: move child, out: move out })
         }
     }
 
@@ -816,6 +945,7 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime) needs { std.sys.Process
         }
     }
     rt.eng.flush_bindings()
+    table.items.len()
 }
 
 /// Syncs Wayland outputs from `WaylandClient` into `Quickshell.screens`, and creates/commits
@@ -907,6 +1037,28 @@ pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
     b.to_str() ?? "{}"
 }
 
+/// Breaks a Text node's words into lines no wider than `width`. A single word that is
+/// too long keeps a line of its own.
+priv fn ShellRuntime.wrap_text(mut rt: ShellRuntime, ni: u64, width: i32) -> Vec<str> needs { osmund_shell.font.GfxBridge } {
+    let family = rt.eng.nodes[ni].font_family.clone()
+    let px = rt.eng.nodes[ni].font_px
+    let bold = rt.eng.nodes[ni].font_bold
+    let lines: Vec<str> = Vec.new()
+    let line = ""
+    for word in rt.eng.nodes[ni].text.clone().split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        let (w, _h, _a, _d) = rt.font_eng.measure_text(family, px, bold, longer)
+        if w > width && !line.is_empty() {
+            lines.push(line.clone())
+            line = word.clone()
+        } else {
+            line = longer
+        }
+    }
+    lines.push(line.clone())
+    lines
+}
+
 /// Lays the scene out until sizes stop changing: real text widths first, then a
 /// layout, then the bindings that read a size the layout changed. Bounded, so
 /// bindings that disagree with each other can't hang the shell.
@@ -916,8 +1068,16 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
         pass += 1u32
         for i in 0..rt.eng.nodes.len() {
             if rt.eng.nodes[i].kind != .Text || !rt.eng.nodes[i].alive || rt.eng.nodes[i].text.is_empty() { continue }
-            let key = (rt.eng.nodes[i].text_hash ^ rt.eng.nodes[i].font_px.to_u64())
-                .wrapping_mul(1099511628211u64) | 1u64
+            let id = rt.eng.nodes[i].id
+            let wraps = match rt.eng.get_prop(id, "wrapMode") {
+                .Undefined => false
+                .Int { v } => v != 0i64
+                _ => true
+            }
+            // The width to wrap to is only known after the first pass
+            let wrap_w = if wraps && rt.eng.nodes[i].seen_w > 0i32 { rt.eng.nodes[i].seen_w } else { 0i32 }
+            let key = ((rt.eng.nodes[i].text_hash ^ rt.eng.nodes[i].font_px.to_u64())
+                .wrapping_mul(1099511628211u64) ^ wrap_w.to_u64()).wrapping_mul(1099511628211u64) | 1u64
             if rt.eng.nodes[i].text_key == key { continue }
             let (tw, th, _a, _d) = rt.font_eng.measure_text(
                 rt.eng.nodes[i].font_family, rt.eng.nodes[i].font_px, rt.eng.nodes[i].font_bold, rt.eng.nodes[i].text,
@@ -925,7 +1085,14 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
             rt.eng.nodes[i].text_key = key
             rt.eng.nodes[i].implicit_w = tw.to_f64()
             rt.eng.nodes[i].implicit_h = th.to_f64()
-            let id = rt.eng.nodes[i].id
+            rt.eng.nodes[i].wrapped = ""
+            if wrap_w > 0i32 && tw > wrap_w {
+                let lines = rt.wrap_text(i, wrap_w)
+                rt.eng.nodes[i].implicit_h = (th * lines.len().to_i32()).to_f64()
+                let joined = ""
+                for ln in lines { joined = if joined.is_empty() { ln.clone() } else { "$joined\n$ln" } }
+                rt.eng.nodes[i].wrapped = joined
+            }
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
         }
@@ -940,6 +1107,7 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
             }
             if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
                 rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w
+                if rt.eng.nodes[i].kind == .Text { moved = true }
                 rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_WIDTH)
             }
             if rt.eng.nodes[i].comp_h != rt.eng.nodes[i].seen_h {
@@ -1455,7 +1623,7 @@ test "runtime executes Process + StdioCollector and propagates stdout reactively
         rt.enable_processes = true
         let rid = rt.eng.load_qml_source("proc.qml", src)
         assert rid != osmund_shell.reactive.INVALID_NODE
-        rt.poll_processes()
+        run_all_processes(mut rt)
         assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "msg")) == "osmund-blood-ok"
     }
 }
@@ -1986,4 +2154,83 @@ test "display safe area dead-zone masking shifts TopBar, Dock, and overlays out 
     assert rt.eng.nodes[dk_id.to_u64()].abs_x == 20i32
     assert rt.eng.nodes[dk_id.to_u64()].abs_y == 1002i32
     assert rt.eng.nodes[dk_id.to_u64()].comp_w == 1780i32
+}
+
+test "Process reports real exit codes and passes stdinText" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot {\n  id: root\n  property int bad: -1\n  property int gone: -1\n  property int good: -1\n  property string got: \"\"\n  Process { running: true; command: [\"false\"]; onExited: (code, st) => root.bad = code }\n  Process { running: true; command: [\"/nonexistent/program\"]; onExited: (code, st) => root.gone = code }\n  Process { running: true; command: [\"cat\"]; stdinText: \"2468\"; stdout: StdioCollector { onStreamFinished: root.got = text }\n    onExited: (code, st) => root.good = code }\n}"
+        let rt = ShellRuntime.new(800i32, 600i32)
+        rt.enable_processes = true
+        let rid = rt.eng.load_qml_source("exit.qml", src)
+        run_all_processes(mut rt)
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "bad")) == 1i64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "gone")) == 127i64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "good")) == 0i64
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "got")) == "2468"
+    }
+}
+
+/// Test helper: polls until every started program has finished.
+priv fn run_all_processes(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Clock } {
+    let table = ProcTable.new()
+    let tries = 0u32
+    while rt.poll_processes(mut table) > 0u64 && tries < 500u32 {
+        tries += 1u32
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    table.close()
+}
+
+test "Process doesn't hold up the screen, streams lines, and stops when asked" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot {\n  id: root\n  property string seen: \"\"\n  property int code: -1\n  Process { id: p; running: true; command: [\"sh\", \"-c\", \"echo one; sleep 30\"]\n    stdout: SplitParser { onRead: data => root.seen += data }\n    onExited: (code, st) => root.code = code }\n}"
+        let rt = ShellRuntime.new(800i32, 600i32)
+        rt.enable_processes = true
+        let rid = rt.eng.load_qml_source("slow.qml", src)
+        let table = ProcTable.new()
+        let t0 = std.perf.now_ns()
+        let tries = 0u32
+        while osmund_shell.value.to_string(rt.eng.get_prop(rid, "seen")) != "one" && tries < 200u32 {
+            tries += 1u32
+            let _ = rt.poll_processes(mut table)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "seen")) == "one"
+        assert table.items.len() == 1u64
+        rt.eng.set_prop(rt.eng.processes[0u64].node_id, "running", .Bool { v: false })
+        rt.eng.flush_bindings()
+        assert rt.poll_processes(mut table) == 0u64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "code")) != 0i64
+        assert std.perf.now_ns() - t0 < 5_000_000_000u64
+        table.close()
+    }
+}
+
+test "components inside components and imported folders load, and long text wraps" {
+    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+        let d = "/tmp/oss-nested-test"
+        let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.create_dir("/tmp/oss-nested-parts")? } catch { _ => {} }
+        let _ = try { std.sys.write_text("/tmp/oss-nested-parts/Inner.qml", "import QtQuick\nText { objectName: \"deep\"; text: \"inner\" }")? } catch { _ => {} }
+        let _ = try { std.sys.write_text(std.path.join(d, "Outer.qml"), "import QtQuick\nimport \"../oss-nested-parts\"\nItem { id: me; signal done(int code); property int marks: 0; readonly property int twice: marks * 2; property int seen: 0; function go() { part.width = 37; marks += 1; seen = twice; tell.sendIt() } Item { id: tell; function sendIt() { done(5) } } Column { Inner { id: part } } }")? } catch { _ => {} }
+        let main = std.path.join(d, "shell.qml")
+        let _ = try { std.sys.write_text(main, "ShellRoot { PanelWindow { width: 400; height: 400\n Outer { onDone: code => { outside.text = \"got \" + code + \" \" + out.marks + \" \" + out.seen } id: out }\n Text { id: outside; text: \"nothing\" }\n function start() { out.go() } Component.onCompleted: start()\n Text { objectName: \"long\"; width: 100; wrapMode: Text.WordWrap; font.pixelSize: 16; text: \"one two three four five six seven eight\" } } }")? } catch { _ => {} }
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        rt.settle_layout()
+        let deep = false
+        let tall = false
+        let own_id = false
+        let users_id = false
+        for i in 0..rt.eng.nodes.len() {
+            if rt.eng.nodes[i].text == "inner" { deep = true; own_id = rt.eng.nodes[i].w == 37.0 }
+            if rt.eng.nodes[i].text == "got 5 1 2" { users_id = true }
+            if rt.eng.nodes[i].text.starts_with("one two") { tall = rt.eng.nodes[i].comp_h >= 40i32 && !rt.eng.nodes[i].wrapped.is_empty() }
+        }
+        assert deep
+        assert tall
+        // A component's function reaches its own ids; a handler added from outside reaches the outer ones
+        assert own_id
+        assert users_id
+    }
 }

@@ -67,6 +67,17 @@ pub fn FontEngine.new() -> FontEngine {
     }
 }
 
+/// Drops decoded PNG/SVG image and shaped-line caches (used on modular layout package switches
+/// and live hot-reloads so uninstalled layout assets do not linger in RAM).
+pub fn FontEngine.clear_asset_caches(mut fe: FontEngine) {
+    fe.images.clear()
+    fe.lines.clear()
+}
+
+pub fn FontEngine.cached_image_count(fe: FontEngine) -> u64 {
+    fe.images.len()
+}
+
 @inline
 priv fn fnv1a_str(s: str) -> u64 {
     let bytes: [u8] = s

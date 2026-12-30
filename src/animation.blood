@@ -95,6 +95,10 @@ pub fn Span.at(s: Span, t: f64) -> osmund_shell.value.QmlVal {
 pub enum PlayKind {
     /// Moves a value
     Value
+    /// Damped harmonic oscillator (`SpringAnimation`)
+    Spring
+    /// Velocity/smooth-eased motion (`SmoothedAnimation`)
+    Smoothed
     /// Only takes time, or does its one thing at once
     Pause
     /// One part after another
@@ -120,6 +124,13 @@ pub struct Play {
     pub parts: Vec<Play>
     pub at: u64
     pub paused_ms: Option<u64>
+    /// Spring / Smoothed physics state
+    pub spring: f64
+    pub damping: f64
+    pub epsilon: f64
+    pub velocity: f64
+    pub cur_val: f64
+    pub last_ms: u64
 }
 
 test "Easing curves have Qt's numbers and shapes" {

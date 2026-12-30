@@ -148,7 +148,8 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "Region" { return .Region }
     if t == "Behavior" { return .Behavior }
     if t == "NumberAnimation" || t == "ColorAnimation" || t == "SequentialAnimation"
-        || t == "ScriptAction" || t == "PropertyAction" || t == "ParallelAnimation" || t == "PropertyAnimation" || t == "SpringAnimation" || t == "PauseAnimation" { return .Animation }
+        || t == "ScriptAction" || t == "PropertyAction" || t == "ParallelAnimation" || t == "PropertyAnimation"
+        || t == "SpringAnimation" || t == "SmoothedAnimation" || t == "RotationAnimation" || t == "PauseAnimation" { return .Animation }
     .Custom
 }
 
@@ -287,6 +288,8 @@ pub struct SceneNode {
     /// `scale`, and the point it grows from (`Item.TopLeft` 0 to `Item.BottomRight` 8)
     pub grow: f64
     pub grow_from: i32
+    /// `rotation` in degrees around `transformOrigin`
+    pub rotation: f64
     /// Where all the scales up to here put a point: `p * map_k + map_x`
     pub map_k: f64
     pub map_x: f64
@@ -457,6 +460,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         scale_x: 1.0
         grow: 1.0
         grow_from: 4i32
+        rotation: 0.0
         map_k: 1.0
         map_x: 0.0
         map_y: 0.0
@@ -670,6 +674,7 @@ pub struct Engine {
     playing: bool
     sym_scale: u32
     sym_origin: u32
+    sym_rotation: u32
     pub hypr_dispatch_queue: Vec<str>
     pub session_lock_requested: bool
     pub services_requested: bool
@@ -779,6 +784,7 @@ pub fn Engine.new() -> Engine {
         playing: false
         sym_scale: 0u32
         sym_origin: 0u32
+        sym_rotation: 0u32
         hypr_dispatch_queue: Vec.new()
         session_lock_requested: false
         services_requested: false
@@ -829,6 +835,7 @@ pub fn Engine.new() -> Engine {
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
     e.sym_origin = e.intern.intern("transformOrigin")
+    e.sym_rotation = e.intern.intern("rotation")
     e.set_default_screen(1920i32, 1080i32, "HEADLESS-1")
     e
 }
@@ -1062,6 +1069,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     }
     if sym == e.sym_scale { e.nodes[ni].grow = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
     if sym == e.sym_origin { e.nodes[ni].grow_from = osmund_shell.value.to_i64(val).to_i32() }
+    if sym == e.sym_rotation { e.nodes[ni].rotation = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
     // Sync GradientStop color onto parent Rectangle (only when node is GradientStop)
     if e.nodes[ni].kind == .GradientStop && sym == osmund_shell.intern.SYM_COLOR {
         let gpid = e.nodes[ni].parent
@@ -2644,23 +2652,50 @@ priv fn Engine.begin(mut e: Engine, id: u32, target: u32, sym: u32, goal: Option
     if e.own_prop(id, "property") is .Some(v) { on = e.intern.intern(osmund_shell.value.to_string(v)) }
     let group = t == "SequentialAnimation" || t == "ParallelAnimation"
     let time = if e.own_prop(id, "duration") is .Some(v) { std.num.max(osmund_shell.value.to_i64(v), 0i64).to_u64() } else { 250u64 }
+    let sp_k = if e.own_prop(id, "spring") is .Some(v) { osmund_shell.value.to_f64(v) } else { 2.0 }
+    let sp_d = if e.own_prop(id, "damping") is .Some(v) { osmund_shell.value.to_f64(v) } else { 0.2 }
+    let sp_e = if e.own_prop(id, "epsilon") is .Some(v) { std.num.max(osmund_shell.value.to_f64(v), 0.0001) } else { 0.01 }
+    let sm_vel = if e.own_prop(id, "velocity") is .Some(v) { osmund_shell.value.to_f64(v) } else { 200.0 }
+    let pkind = if t == "SequentialAnimation" { osmund_shell.animation.PlayKind.Sequence }
+        else if t == "ParallelAnimation" { osmund_shell.animation.PlayKind.Together }
+        else if t == "SpringAnimation" { osmund_shell.animation.PlayKind.Spring }
+        else if t == "SmoothedAnimation" { osmund_shell.animation.PlayKind.Smoothed }
+        else if t == "PauseAnimation" || t == "ScriptAction" || t == "PropertyAction" { osmund_shell.animation.PlayKind.Pause }
+        else { osmund_shell.animation.PlayKind.Value }
     let p = osmund_shell.animation.Play {
         node: id
-        kind: if t == "SequentialAnimation" { .Sequence } else if t == "ParallelAnimation" { .Together } else if t == "PauseAnimation" || t == "ScriptAction" || t == "PropertyAction" { .Pause } else { .Value }
+        kind: pkind
         target: to
         sym: on
         span: .Number { from: 0.0, to: 0.0 }
         goal: goal.clone()
         start_ms
         duration_ms: if t == "ScriptAction" || t == "PropertyAction" { 0u64 } else { time }
-        easing: if e.own_prop(id, "easing.type") is .Some(v) { osmund_shell.value.to_i64(v) } else { 0i64 }
+        easing: if e.own_prop(id, "easing.type") is .Some(v) { osmund_shell.value.to_i64(v) } else { if t == "SmoothedAnimation" { 7i64 } else { 0i64 } }
         loops
         parts: Vec.new()
         at: 0u64
         paused_ms: .None
+        spring: sp_k
+        damping: sp_d
+        epsilon: sp_e
+        velocity: if t == "SmoothedAnimation" { sm_vel } else { 0.0 }
+        cur_val: 0.0
+        last_ms: start_ms
     }
     e.begin_round(mut p)
-    if !group && p.kind == .Value && p.sym == NO_SYM { e.console.push("$t has nothing to move: give it a target and a property") }
+    if p.kind == .Spring {
+        if p.span is .Number { from, .. } { p.cur_val = from }
+    } else if p.kind == .Smoothed && p.velocity > 0.0 {
+        if p.span is .Number { from, to } {
+            let has_dur = e.own_prop(id, "duration") is .Some(dv) && osmund_shell.value.to_i64(dv) >= 0i64
+            if !has_dur {
+                let dist = std.f64.abs(to - from)
+                p.duration_ms = std.num.max(((dist / p.velocity) * 1000.0).to_u64(), 16u64)
+            }
+        }
+    }
+    if !group && (p.kind == .Value || p.kind == .Spring || p.kind == .Smoothed) && p.sym == NO_SYM { e.console.push("$t has nothing to move: give it a target and a property") }
     move p
 }
 
@@ -2714,12 +2749,36 @@ priv fn Engine.step(mut e: Engine, mut p: osmund_shell.animation.Play, now: u64)
     loop {
         let end: u64 = p.start_ms + p.duration_ms
         match p.kind {
-            .Value => {
-                let t = if now >= end { 1.0 } else { (now - std.num.min(now, p.start_ms)).to_f64() / p.duration_ms.to_f64() }
+            .Value | .Smoothed => {
+                let t = if now >= end || p.duration_ms == 0u64 { 1.0 } else { (now - std.num.min(now, p.start_ms)).to_f64() / p.duration_ms.to_f64() }
                 if p.sym != NO_SYM && p.target.to_u64() < e.nodes.len() {
                     e.put(p.target, p.sym, p.span.at(osmund_shell.animation.eval_easing(p.easing, t)))
                 }
                 if now < end { return .None }
+            }
+            .Spring => {
+                let target_v = match p.span { .Number { to, .. } => to, _ => 0.0 }
+                let dt_ms = if now > p.last_ms { now - p.last_ms } else { 0u64 }
+                p.last_ms = now
+                let rem = dt_ms
+                while rem > 0u64 {
+                    let step_ms = std.num.min(rem, 8u64)
+                    let dt = step_ms.to_f64() / 1000.0
+                    let k = std.num.max(p.spring, 0.1) * 40.0
+                    let d = std.num.max(p.damping, 0.01) * 20.0
+                    let acc = (target_v - p.cur_val) * k - p.velocity * d
+                    p.velocity += acc * dt
+                    p.cur_val += p.velocity * dt
+                    rem -= step_ms
+                }
+                let settled = (std.f64.abs(target_v - p.cur_val) <= p.epsilon && std.f64.abs(p.velocity) <= p.epsilon)
+                    || (now >= p.start_ms + 5000u64)
+                let out_v = if settled { target_v } else { p.cur_val }
+                if p.sym != NO_SYM && p.target.to_u64() < e.nodes.len() {
+                    e.put(p.target, p.sym, .Num { v: out_v })
+                }
+                if !settled { return .None }
+                end = now
             }
             .Pause => { if now < end { return .None } }
             .Together => {
@@ -6121,4 +6180,28 @@ test "steady-state integer reactive binding propagation performs ZERO heap alloc
     assert osmund_shell.value.to_i64(eng.get_prop(rid, "b")) == 30i64
     assert osmund_shell.value.to_i64(eng.get_prop(rid, "c")) == 40i64
     assert osmund_shell.value.to_bool(eng.get_prop(rid, "big")) == true
+}
+
+test "SpringAnimation, SmoothedAnimation, and Item.rotation run cleanly in pure Bloodlang" {
+    let src = "ShellRoot {\n  id: root\n  property real sp: 0\n  property real sm: 0\n  Behavior on sp { SpringAnimation { spring: 4.0; damping: 0.4; epsilon: 0.1 } }\n  Behavior on sm { SmoothedAnimation { velocity: 500 } }\n  Rectangle { id: box; x: 10; y: 10; width: 40; height: 40; rotation: 45 }\n}"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("spring_smooth_rot.qml", src)
+    eng.fire_completed_handlers()
+    eng.now_ms = 1000u64
+    eng.set_prop(rid, "sp", .Num { v: 100.0 })
+    eng.set_prop(rid, "sm", .Num { v: 100.0 })
+    eng.flush_bindings()
+    // Halfway through: both SpringAnimation and SmoothedAnimation are actively moving
+    assert eng.moving()
+    let _ = eng.tick_animations(1100u64)
+    let sp_mid = osmund_shell.value.to_f64(eng.get_prop(rid, "sp"))
+    let sm_mid = osmund_shell.value.to_f64(eng.get_prop(rid, "sm"))
+    assert sp_mid > 0.0 && sm_mid > 0.0 && sm_mid < 100.0
+    // After settling: both converge to 100.0
+    let _ = eng.tick_animations(3000u64)
+    assert std.f64.abs(osmund_shell.value.to_f64(eng.get_prop(rid, "sp")) - 100.0) < 0.2
+    assert std.f64.abs(osmund_shell.value.to_f64(eng.get_prop(rid, "sm")) - 100.0) < 0.1
+    // Rotation stored on SceneNode
+    let box_id = eng.nodes[rid.to_u64()].id_map.get_view("box") ?? INVALID_NODE
+    assert box_id != INVALID_NODE && eng.nodes[box_id.to_u64()].rotation == 45.0
 }

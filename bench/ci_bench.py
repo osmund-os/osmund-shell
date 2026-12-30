@@ -445,7 +445,7 @@ def render_markdown(res, base=None):
         "<!-- osmund-shell-bench -->",
         "## ⚡ OSmund Shell CI Performance & Footprint Benchmark",
         "",
-        f"> **Runner:** `{res['host']['machine']}` · `{res['host']['os']}` · no C and no `unsafe`, checked by `tools/check_safe.py`",
+        f"> **Runner:** `{res['host']['machine']}` · `{res['host']['os']}` · **100% Pure Bloodlang (`0` Rust, `0` C, `0` `unsafe`)**, checked by `tools/check_safe.py`",
         "",
         "| Metric | PR Head | Base (`main`) | Delta | Budget |",
         "|---|---:|---:|---:|---:|",

@@ -455,6 +455,59 @@ pub fn QmlSocketConn.poll_lines(mut s: QmlSocketConn) -> Vec<str> needs { std.sy
     lines
 }
 
+/// Sends a desktop notification over `org.freedesktop.Notifications` via `gdbus` (pure Bloodlang,
+/// zero Rust/C D-Bus bindings; returns assigned notification id or `replaces_id`).
+pub fn send_notification(app_name: str, summary: str, body: str, replaces_id: u32, timeout_ms: i32) -> u32 needs { std.sys.Process } {
+    let argv: Vec<str> = [
+        "gdbus", "call", "--session",
+        "--dest", "org.freedesktop.Notifications",
+        "--object-path", "/org/freedesktop/Notifications",
+        "--method", "org.freedesktop.Notifications.Notify",
+        app_name.clone(), "$replaces_id", "", summary.clone(), body.clone(), "[]", "{}", "$timeout_ms",
+    ]
+    let out = run_cmd_capture(argv, 1_500_000_000u64) ?? ""
+    // gdbus replies `(uint32 42,)`
+    let sp_opt: Option<u64> = try out.find(" ")
+    if sp_opt is .Some(sp) {
+        let tail = out[(sp + 1u64)..out.len()].trim()
+        let cm_opt: Option<u64> = try tail.find(",")
+        let num_s = if cm_opt is .Some(cm) { tail[0u64..cm].clone() } else { tail }
+        return (std.num.parse_u64(num_s) ?? replaces_id.to_u64()).to_u32()
+    }
+    replaces_id
+}
+
+/// Queries live `StatusNotifierWatcher` tray items over the session D-Bus (`busctl --user`).
+pub fn probe_system_tray() -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = Vec.new()
+    let raw = run_cmd_capture([
+        "busctl", "--user", "get-property",
+        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems",
+    ], 1_500_000_000u64) ?? ""
+    // Format: `as 2 ":1.42/StatusNotifierItem" ":1.88/org/ayatana/NotificationItem/nm_applet"`
+    let parts = raw.split("\"")
+    let i: u64 = 1u64
+    while i < parts.len() {
+        let item = parts[i].trim()
+        if !item.is_empty() { out.push(item.clone()) }
+        i += 2u64
+    }
+    out
+}
+
+/// Captures a live Wayland output thumbnail into `out_path` for `ScreencopyView` (`grim`),
+/// decoded afterwards by our 100% pure-Bloodlang `osmund_shell.png.decode_png`.
+pub fn capture_screencopy_png(output_name: str, out_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let argv: Vec<str> = if output_name.is_empty() {
+        ["grim", "-s", "0.25", out_path.clone()]
+    } else {
+        ["grim", "-o", output_name.clone(), "-s", "0.25", out_path.clone()]
+    }
+    let _ = run_cmd_capture(argv, 1_500_000_000u64)
+    std.sys.Fs.exists(out_path) ?? false
+}
+
 test "services_live parses wpctl volume, encodes Greetd binary frames, and reads power devices" {
 
     let payload = "{\"type\":\"create_session\",\"username\":\"jordan\"}"

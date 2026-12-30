@@ -18,20 +18,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: No C, no unsafe, no stand-ins
+      - name: 100% Pure Bloodlang gate (0 Rust, 0 C, 0 unsafe, 0 stand-ins)
         run: make check-unsafe
 
-      - name: Install fonts and a linker
+      - name: Install system linker & Bloodlang ui link libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y fontconfig fonts-inter fonts-jetbrains-mono fonts-noto-color-emoji clang
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            native/target
-          key: native-${{ hashFiles('native/Cargo.lock') }}
+          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libxcb1-dev
 
       - name: Install Bloodlang 0.0.26
         run: |

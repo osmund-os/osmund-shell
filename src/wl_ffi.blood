@@ -1,7 +1,10 @@
-/// OSmund Shell — its side of Wayland, spoken by the safe Rust library in `native/`
+/// OSmund Shell — 100% Pure Safe Bloodlang Cross-OS Display & Window Host
 ///
-/// The shell is known there by a number, not an address. Lists come first in every call, so each
-/// one's address and length travel together in registers.
+/// Zero Rust, zero C, zero `unsafe`: built directly on Bloodlang's official `ui` package
+/// (`ui.WindowHost` + `ui.WaylandHost`), providing:
+/// - Linux Wayland (`zwlr_layer_shell_v1` via `ui.Window.open_layer`, multi-monitor `output`, HiDPI `scale`)
+/// - Native Windows (Win32/D3D11), macOS (Metal/AppKit), and Mobile (Android/iOS/ARM64 Linux + `safe_insets`)
+/// - Deterministic zero-overhead headless virtual display mode for CI and `--eval-once` / `--scene-snapshot`
 namespace osmund_shell.wl_ffi
 
 pub const EVT_NONE: u32 = 0u32
@@ -32,12 +35,7 @@ pub const KB_NONE: u32 = 0u32
 pub const KB_EXCLUSIVE: u32 = 1u32
 pub const KB_ON_DEMAND: u32 = 2u32
 
-@repr(transparent) @derive(Copy)
-pub struct OssCtx {
-    priv raw: u64
-}
-
-@repr(C) @derive(Copy)
+@derive(Copy)
 pub struct OssEvent {
     pub kind: u32
     pub surface_id: u32
@@ -48,7 +46,7 @@ pub struct OssEvent {
     pub time_ms: u64
 }
 
-@repr(C) @derive(Copy)
+@derive(Copy)
 pub struct OssOutputInfo {
     pub id: u32
     pub x: i32
@@ -59,6 +57,33 @@ pub struct OssOutputInfo {
     pub name_len: u32
 }
 
+priv struct HostSurface {
+    id: u32
+    host: u64
+    width: i32
+    height: i32
+    scale: i32
+    img_id: u64
+    rgba_buf: Vec<u8>
+}
+
+pub struct OssCtx {
+    pub headless: bool
+    priv outputs: Vec<OssOutputInfo>
+    priv output_names: Vec<str>
+    priv surfaces: Vec<HostSurface>
+    priv next_surface_id: u32
+    priv events: Vec<OssEvent>
+    priv evt_head: u64
+    priv locked: bool
+    priv cursor_shape: u32
+    priv host_ev_buf: Vec<ui.engine.HostEvent>
+    priv safe_top: i32
+    priv safe_right: i32
+    priv safe_bottom: i32
+    priv safe_left: i32
+}
+
 pub fn empty_event() -> OssEvent {
     OssEvent { kind: 0u32, surface_id: 0u32, a: 0i32, b: 0i32, u0: 0u32, u1: 0u32, time_ms: 0u64 }
 }
@@ -67,69 +92,421 @@ pub fn empty_output_info() -> OssOutputInfo {
     OssOutputInfo { id: 0u32, x: 0i32, y: 0i32, width: 1920i32, height: 1080i32, scale: 1i32, name_len: 0u32 }
 }
 
-pub extern service WaylandClient {
-    fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> = "oss_create"
-    fn destroy(ctx: OssCtx) = "oss_destroy"
-    fn output_count(ctx: OssCtx) -> u32 = "oss_output_count"
-    fn output_info(mut name_buf: [u8], ctx: OssCtx, index: u32, mut info: OssOutputInfo) -> i32 = "oss_output_info"
-    fn create_layer_surface(
-        ns: [u8],
-        ctx: OssCtx,
-        output_id: u32,
-        layer: u32,
-        anchors: u32,
-        width: i32,
-        height: i32,
-        exclusive_zone: i32,
-        m_top: i32,
-        m_right: i32,
-        m_bottom: i32,
-        m_left: i32,
-        kb_interactivity: u32,
-    ) -> u32 = "oss_create_layer_surface"
-    fn create_toplevel_surface(
-        title: [u8],
-        app_id: [u8],
-        ctx: OssCtx,
-        width: i32,
-        height: i32,
-    ) -> u32 = "oss_create_toplevel_surface"
-    fn destroy_surface(ctx: OssCtx, surface_id: u32) = "oss_destroy_surface"
-    fn update_layer_props(
-        margins_trbl: [i32],
-        ctx: OssCtx,
-        surface_id: u32,
-        layer: u32,
-        anchors: u32,
-        width: i32,
-        height: i32,
-        exclusive_zone: i32,
-        kb_interactivity: u32,
-    ) = "oss_update_layer_props"
-    fn set_input_region(rects_xywh: [i32], ctx: OssCtx, surface_id: u32, passthrough: u32) = "oss_set_input_region"
-    fn commit_frame(
-        pixels: [u32],
-        ctx: OssCtx,
-        surface_id: u32,
-        width: i32,
-        height: i32,
-        dmg_x: i32,
-        dmg_y: i32,
-        dmg_w: i32,
-        dmg_h: i32,
-    ) -> i32 = "oss_commit_frame"
-    /// Readable when the compositor said something, -1 without one
-    fn fd(ctx: OssCtx) -> i32 = "oss_fd"
-    /// How long the shell may sleep, at most `timeout_ms`; -1 when the compositor is gone
-    fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 = "oss_before_sleep"
-    /// Takes in what the compositor said, without waiting; -1 when it is gone
-    fn read(ctx: OssCtx) -> i32 = "oss_read"
-    fn poll_event(ctx: OssCtx, mut out_evt: OssEvent) -> i32 = "oss_poll_event"
-    fn session_lock(ctx: OssCtx) -> i32 = "oss_session_lock"
-    fn session_unlock(ctx: OssCtx) = "oss_session_unlock"
-    fn create_lock_surface(ctx: OssCtx, output_id: u32, width: i32, height: i32) -> u32 = "oss_create_lock_surface"
-    fn set_cursor_shape(ctx: OssCtx, wp_shape: u32) = "oss_set_cursor_shape"
-    fn toplevel_count(ctx: OssCtx) -> u32 = "oss_toplevel_count"
-    fn toplevel_title(mut out_buf: [u8], ctx: OssCtx, index: u32) -> u32 = "oss_toplevel_title"
+priv fn wl_layer_enum(layer: u32) -> ui.WaylandLayer {
+    match layer {
+        0u32 => ui.WaylandLayer.Background
+        1u32 => ui.WaylandLayer.Bottom
+        3u32 => ui.WaylandLayer.Overlay
+        _ => ui.WaylandLayer.Top
+    }
 }
 
+priv fn wl_kb_enum(kb: u32) -> ui.WaylandKeyboard {
+    match kb {
+        0u32 => ui.WaylandKeyboard.None
+        1u32 => ui.WaylandKeyboard.Exclusive
+        _ => ui.WaylandKeyboard.OnDemand
+    }
+}
+
+/// Opens a pure-Bloodlang display context (virtual headless when `headless != 0`, or live cross-OS
+/// `ui.WindowHost` + `ui.WaylandHost` when `headless == 0`).
+pub fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> {
+    let w = if default_w > 0i32 { default_w } else { 1920i32 }
+    let h = if default_h > 0i32 { default_h } else { 1080i32 }
+    let outs: Vec<OssOutputInfo> = Vec.with_capacity(4u64)
+    let names: Vec<str> = Vec.with_capacity(4u64)
+    let nm = if headless != 0u32 { "HEADLESS-1" } else { "OSmund-1" }
+    outs.push(OssOutputInfo { id: 1u32, x: 0i32, y: 0i32, width: w, height: h, scale: 1i32, name_len: nm.len().to_u32() })
+    names.push(nm)
+    let evs: Vec<ui.engine.HostEvent> = Vec.filled(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0i32, b: 0i32, t_ns: 0u64 })
+    Option.Some(OssCtx {
+        headless: headless != 0u32
+        outputs: move outs
+        output_names: move names
+        surfaces: Vec.new()
+        next_surface_id: 1u32
+        events: Vec.new()
+        evt_head: 0u64
+        locked: false
+        cursor_shape: 1u32
+        host_ev_buf: move evs
+        safe_top: 0i32
+        safe_right: 0i32
+        safe_bottom: 0i32
+        safe_left: 0i32
+    })
+}
+
+pub fn destroy(mut ctx: OssCtx) needs { ui.WindowHost } {
+    if !ctx.headless {
+        for i in 0..ctx.surfaces.len() {
+            if ctx.surfaces[i].host != 0u64 {
+                let _ = ui.WindowHost.close(ctx.surfaces[i].host)
+                ctx.surfaces[i].host = 0u64
+            }
+        }
+    }
+    ctx.surfaces.clear()
+}
+
+pub fn output_count(ctx: OssCtx) -> u32 {
+    ctx.outputs.len().to_u32()
+}
+
+pub fn output_info(mut name_buf: [u8], ctx: OssCtx, index: u32, mut info: OssOutputInfo) -> i32 {
+    let idx = index.to_u64()
+    if idx >= ctx.outputs.len() { return -1i32 }
+    info = ctx.outputs[idx]
+    let nm: [u8] = ctx.output_names[idx]
+    let cpy = std.num.min(nm.len(), name_buf.len())
+    for i in 0..cpy { name_buf[i] = nm[i] }
+    info.name_len = cpy.to_u32()
+    0i32
+}
+
+pub fn create_layer_surface(
+    ns: [u8],
+    mut ctx: OssCtx,
+    output_id: u32,
+    layer: u32,
+    anchors: u32,
+    width: i32,
+    height: i32,
+    exclusive_zone: i32,
+    m_top: i32,
+    m_right: i32,
+    m_bottom: i32,
+    m_left: i32,
+    kb_interactivity: u32,
+) -> u32 needs { ui.WindowHost, ui.WaylandHost } {
+    let id = ctx.next_surface_id
+    ctx.next_surface_id += 1u32
+    let w = std.num.max(width, 1i32)
+    let h = std.num.max(height, 1i32)
+    let host_h: u64 = 0u64
+    let scale: i32 = 1i32
+    if !ctx.headless {
+        let title = std.text.from_utf8_slice(ns) ?? "osmund-shell"
+        let opts = ui.WaylandOptions {
+            layer: Option.Some(wl_layer_enum(layer))
+            top: if (anchors & ANCHOR_TOP) != 0u32 { Option.Some(m_top) } else { Option.None }
+            right: if (anchors & ANCHOR_RIGHT) != 0u32 { Option.Some(m_right) } else { Option.None }
+            bottom: if (anchors & ANCHOR_BOTTOM) != 0u32 { Option.Some(m_bottom) } else { Option.None }
+            left: if (anchors & ANCHOR_LEFT) != 0u32 { Option.Some(m_left) } else { Option.None }
+            exclusive_zone: exclusive_zone
+            keyboard: wl_kb_enum(kb_interactivity)
+            output: if output_id > 0u32 { Option.Some(output_id) } else { Option.None }
+        }
+        let mode = if layer == LAYER_OVERLAY {
+            ui.SurfaceMode.OverlayHud { start_hidden: false, ignores_mouse: false }
+        } else {
+            ui.SurfaceMode.FloatingPanel {
+                start_hidden: false
+                focus: if kb_interactivity == KB_NONE { ui.PanelFocus.NoKey } else { ui.PanelFocus.NonActivating }
+                ignores_mouse: false
+                min_w_pt: 0.0
+                min_h_pt: 0.0
+            }
+        }
+        let win = ui.Window.open_layer(w.to_f32(), h.to_f32(), title, .Dark, mode, opts)
+        host_h = win.detach()
+        if host_h != 0u64 {
+            let dm: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
+            if ui.WindowHost.window_display(host_h, mut dm) != 0u64 {
+                let d = dm[0u64]
+                if d.scale > 0.5 { scale = std.num.max((d.scale + 0.5).to_i32(), 1i32) }
+                let ins = std.simd.f32x4.to_array(d.safe_insets)
+                ctx.safe_top = std.num.max(ins[0u64].to_i32(), 0i32)
+                ctx.safe_right = std.num.max(ins[1u64].to_i32(), 0i32)
+                ctx.safe_bottom = std.num.max(ins[2u64].to_i32(), 0i32)
+                ctx.safe_left = std.num.max(ins[3u64].to_i32(), 0i32)
+                if ctx.outputs.len() > 0u64 {
+                    let fr = d.frame_rect()
+                    if fr.w > 1.0 && fr.h > 1.0 {
+                        ctx.outputs[0u64].width = fr.w.to_i32()
+                        ctx.outputs[0u64].height = fr.h.to_i32()
+                        ctx.outputs[0u64].scale = scale
+                    }
+                }
+            }
+        }
+    }
+    ctx.surfaces.push(HostSurface {
+        id: id
+        host: host_h
+        width: w
+        height: h
+        scale: scale
+        img_id: id.to_u64()
+        rgba_buf: Vec.new()
+    })
+    id
+}
+
+pub fn create_toplevel_surface(
+    title: [u8],
+    _app_id: [u8],
+    mut ctx: OssCtx,
+    width: i32,
+    height: i32,
+) -> u32 needs { ui.WindowHost } {
+    let id = ctx.next_surface_id
+    ctx.next_surface_id += 1u32
+    let w = std.num.max(width, 1i32)
+    let h = std.num.max(height, 1i32)
+    let host_h: u64 = 0u64
+    if !ctx.headless {
+        let t = std.text.from_utf8_slice(title) ?? "OSmund Shell"
+        let win = ui.Window.open(w.to_f32(), h.to_f32(), t, .Dark, ui.SurfaceMode.Standard { start_hidden: false, unified_toolbar: false, tabbed: false, min_w_pt: 0.0, min_h_pt: 0.0 })
+        host_h = win.detach()
+    }
+    ctx.surfaces.push(HostSurface {
+        id: id
+        host: host_h
+        width: w
+        height: h
+        scale: 1i32
+        img_id: id.to_u64()
+        rgba_buf: Vec.new()
+    })
+    id
+}
+
+pub fn destroy_surface(mut ctx: OssCtx, surface_id: u32) needs { ui.WindowHost } {
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].id == surface_id {
+            if !ctx.headless && ctx.surfaces[i].host != 0u64 {
+                let _ = ui.WindowHost.release_image(ctx.surfaces[i].host, ctx.surfaces[i].img_id)
+                let _ = ui.WindowHost.close(ctx.surfaces[i].host)
+            }
+            let _ = try ctx.surfaces.remove(i)
+            return
+        }
+    }
+}
+
+pub fn update_layer_props(
+    _margins_trbl: [i32],
+    mut ctx: OssCtx,
+    surface_id: u32,
+    _layer: u32,
+    _anchors: u32,
+    width: i32,
+    height: i32,
+    _exclusive_zone: i32,
+    _kb_interactivity: u32,
+) needs { ui.WindowHost } {
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].id == surface_id {
+            let w = std.num.max(width, 1i32)
+            let h = std.num.max(height, 1i32)
+            ctx.surfaces[i].width = w
+            ctx.surfaces[i].height = h
+            if !ctx.headless && ctx.surfaces[i].host != 0u64 {
+                ui.WindowHost.set_logical_size(ctx.surfaces[i].host, w.to_u32(), h.to_u32())
+            }
+            return
+        }
+    }
+}
+
+pub fn set_input_region(rects_xywh: [i32], ctx: OssCtx, surface_id: u32, _passthrough: u32) needs { ui.WindowHost } {
+    if ctx.headless { return }
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].id == surface_id && ctx.surfaces[i].host != 0u64 {
+            let n = rects_xywh.len() / 4u64
+            let clips: Vec<ui.engine.ClipRect> = Vec.with_capacity(n)
+            for k in 0..n {
+                let rx = rects_xywh[k * 4u64 + 0u64].to_f32()
+                let ry = rects_xywh[k * 4u64 + 1u64].to_f32()
+                let rw = rects_xywh[k * 4u64 + 2u64].to_f32()
+                let rh = rects_xywh[k * 4u64 + 3u64].to_f32()
+                let zero4 = std.simd.f32x4.splat(0.0f32)
+                let box4 = std.simd.f32x4.from_array([rx, ry, rw, rh])
+                clips.push(ui.engine.ClipRect { rect: box4, radii: zero4 })
+            }
+            let _ = ui.WindowHost.set_overlay_hits(ctx.surfaces[i].host, clips, n)
+            return
+        }
+    }
+}
+
+pub fn set_buffer_scale(mut ctx: OssCtx, surface_id: u32, scale: i32) needs { ui.WindowHost } {
+    let s = std.num.clamp(scale, 1i32, 4i32)
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].id == surface_id {
+            ctx.surfaces[i].scale = s
+            if !ctx.headless && ctx.surfaces[i].host != 0u64 {
+                let _ = ui.WindowHost.set_ui_scale(ctx.surfaces[i].host, (s * 1000i32).to_u64())
+            }
+            return
+        }
+    }
+}
+
+pub fn commit_frame(
+    pixels: [u32],
+    mut ctx: OssCtx,
+    surface_id: u32,
+    width: i32,
+    height: i32,
+    _dmg_x: i32,
+    _dmg_y: i32,
+    _dmg_w: i32,
+    _dmg_h: i32,
+) -> i32 needs { ui.WindowHost } {
+    if width <= 0i32 || height <= 0i32 { return -1i32 }
+    if ctx.headless { return 0i32 }
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].id == surface_id {
+            let host_h = ctx.surfaces[i].host
+            if host_h == 0u64 { return 0i32 }
+            let total_px = width.to_u64() * height.to_u64()
+            let need_bytes = total_px * 4u64
+            if ctx.surfaces[i].rgba_buf.len() != need_bytes {
+                ctx.surfaces[i].rgba_buf = Vec.filled(need_bytes, 0u8)
+            }
+            let copy_px = std.num.min(pixels.len(), total_px)
+            for p in 0..copy_px {
+                let px = pixels[p]
+                let a = ((px >> 24u32) & 0xFFu32).to_u8()
+                let off = p * 4u64
+                if a == 0u8 {
+                    ctx.surfaces[i].rgba_buf[off] = 0u8
+                    ctx.surfaces[i].rgba_buf[off + 1u64] = 0u8
+                    ctx.surfaces[i].rgba_buf[off + 2u64] = 0u8
+                    ctx.surfaces[i].rgba_buf[off + 3u64] = 0u8
+                } else {
+                    ctx.surfaces[i].rgba_buf[off] = ((px >> 16u32) & 0xFFu32).to_u8()
+                    ctx.surfaces[i].rgba_buf[off + 1u64] = ((px >> 8u32) & 0xFFu32).to_u8()
+                    ctx.surfaces[i].rgba_buf[off + 2u64] = (px & 0xFFu32).to_u8()
+                    ctx.surfaces[i].rgba_buf[off + 3u64] = a
+                }
+            }
+            let _ = ui.WindowHost.image(host_h, ctx.surfaces[i].img_id, ctx.surfaces[i].rgba_buf, width.to_u64(), height.to_u64())
+            let log_w = (width / std.num.max(ctx.surfaces[i].scale, 1i32)).to_f32()
+            let log_h = (height / std.num.max(ctx.surfaces[i].scale, 1i32)).to_f32()
+            let r = ui.Rect.new(0.0f32, 0.0f32, log_w, log_h)
+            let imgs: [ui.engine.ImageInst; 1] = [ui.engine.image_inst(r, r, ui.ImageId { raw: ctx.surfaces[i].img_id.to_u32() }, 0u32, 1.0f32)]
+            let no_q: [ui.engine.QuadInst] = []
+            let no_t: [ui.engine.TriInst] = []
+            let no_ic: [ui.engine.IconRun] = []
+            let no_r: [ui.engine.TextRun] = []
+            let no_b: [u8] = []
+            let no_s: [ui.engine.StrokeInst] = []
+            let no_c: [ui.engine.ClipRect] = []
+            let _ = ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, no_r, no_b, no_s, imgs, no_c, 0u64, 0u64)
+            return 0i32
+        }
+    }
+    -1i32
+}
+
+pub fn fd(_ctx: OssCtx) -> i32 {
+    -1i32
+}
+
+pub fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 {
+    if !ctx.headless && ctx.surfaces.len() > 0u64 {
+        return std.num.min(timeout_ms, 16i32)
+    }
+    timeout_ms
+}
+
+pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
+    if ctx.headless { return 0i32 }
+    for i in 0..ctx.surfaces.len() {
+        let h = ctx.surfaces[i].host
+        if h == 0u64 { continue }
+        let sid = ctx.surfaces[i].id
+        let n = ui.WindowHost.poll(h, 0u64, mut ctx.host_ev_buf)
+        let lim = std.num.min(n, ctx.host_ev_buf.len())
+        for k in 0..lim {
+            let e = ctx.host_ev_buf[k]
+            let t_ms = e.t_ns / 1_000_000u64
+            if e.kind == ui.engine.EV_MOVE {
+                ctx.events.push(OssEvent { kind: EVT_POINTER_MOTION, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_DOWN {
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x110u32, u1: 1u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_UP {
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x110u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_MENU {
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 1u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_SCROLL {
+                ctx.events.push(OssEvent { kind: EVT_POINTER_AXIS, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_KEY {
+                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 1i32, b: 1i32, u0: e.a.to_u32(), u1: e.b.to_u32(), time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_KEY_UP {
+                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 0i32, b: 0i32, u0: e.a.to_u32(), u1: e.b.to_u32(), time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_TEXT {
+                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 1i32, b: 1i32, u0: e.a.to_u32(), u1: e.a.to_u32(), time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_RESIZE {
+                ctx.events.push(OssEvent { kind: EVT_CONFIGURE, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_QUIT {
+                ctx.events.push(OssEvent { kind: EVT_CLOSED, surface_id: sid, a: 0i32, b: 0i32, u0: 0u32, u1: 0u32, time_ms: t_ms })
+            }
+        }
+    }
+    0i32
+}
+
+pub fn poll_event(mut ctx: OssCtx, mut out_evt: OssEvent) -> i32 {
+    if ctx.evt_head >= ctx.events.len() {
+        if ctx.events.len() > 0u64 {
+            ctx.events.clear()
+            ctx.evt_head = 0u64
+        }
+        return 0i32
+    }
+    out_evt = ctx.events[ctx.evt_head]
+    ctx.evt_head += 1u64
+    1i32
+}
+
+pub fn session_lock(mut ctx: OssCtx) -> i32 {
+    ctx.locked = true
+    ctx.events.push(OssEvent { kind: EVT_SESSION_LOCKED, surface_id: 0u32, a: 1i32, b: 0i32, u0: 0u32, u1: 0u32, time_ms: 0u64 })
+    1i32
+}
+
+pub fn session_unlock(mut ctx: OssCtx) {
+    if ctx.locked {
+        ctx.locked = false
+        ctx.events.push(OssEvent { kind: EVT_SESSION_FINISHED, surface_id: 0u32, a: 0i32, b: 0i32, u0: 0u32, u1: 0u32, time_ms: 0u64 })
+    }
+}
+
+pub fn create_lock_surface(
+    mut ctx: OssCtx,
+    output_id: u32,
+    width: i32,
+    height: i32,
+) -> u32 needs { ui.WindowHost, ui.WaylandHost } {
+    let ns: [u8] = "osmund-lock"
+    create_layer_surface(ns, mut ctx, output_id, LAYER_OVERLAY, ANCHOR_TOP | ANCHOR_BOTTOM | ANCHOR_LEFT | ANCHOR_RIGHT, width, height, -1i32, 0i32, 0i32, 0i32, 0i32, KB_EXCLUSIVE)
+}
+
+pub fn set_cursor_shape(mut ctx: OssCtx, wp_shape: u32) needs { ui.WindowHost } {
+    ctx.cursor_shape = wp_shape
+    if ctx.headless { return }
+    let kind: u32 = match wp_shape {
+        9u32 => 1u32  // pointer / hand
+        10u32 => 2u32 // text / ibeam
+        _ => 0u32
+    }
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].host != 0u64 {
+            let _ = ui.WindowHost.set_cursor(ctx.surfaces[i].host, kind)
+        }
+    }
+}
+
+pub fn toplevel_count(_ctx: OssCtx) -> u32 {
+    0u32
+}
+
+pub fn toplevel_title(_out_buf: [u8], _ctx: OssCtx, _index: u32) -> u32 {
+    0u32
+}

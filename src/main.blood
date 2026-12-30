@@ -432,14 +432,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
     let env_path = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
     let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
 
-    provide { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, osmund_shell.wake.Kernel, std.os.EpollSys, std.os.Libc } {
+    provide { ui.WindowHost, ui.WaylandHost, osmund_shell.wake.Kernel, std.os.EpollSys, std.os.Libc } {
         let hl_flag: u32 = if opts.headless || opts.eval_once { 1u32 } else { 0u32 }
-        let ctx_opt = osmund_shell.wl_ffi.WaylandClient.create(hl_flag, opts.width, opts.height)
-        let .Some(ctx) = ctx_opt else {
-            std.sys.Stdio.eprintln("osmund-shell: failed to initialize Wayland client")
+        let ctx_opt = osmund_shell.wl_ffi.create(hl_flag, opts.width, opts.height)
+        let .Some(ctx) = move ctx_opt else {
+            std.sys.Stdio.eprintln("osmund-shell: failed to initialize display host")
             return 1u8
         }
-        defer osmund_shell.wl_ffi.WaylandClient.destroy(ctx)
+        defer osmund_shell.wl_ffi.destroy(mut ctx)
 
         let rt = osmund_shell.runtime.ShellRuntime.new(opts.width, opts.height)
         let hypr_ev = osmund_shell.hyprland.HyprClient.new()
@@ -472,7 +472,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             return 1u8
         }
 
-        rt.present_wayland(ctx)
+        rt.present_wayland(mut ctx)
         let first_frame_us = (std.perf.now_ns() - t_start) / 1000u64
 
         if !opts.dump_ppm.is_empty() {
@@ -561,11 +561,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let wake_ms = rt.next_wake_ms(pre_ms)
             let ipc_raw = if ipc_fd_opt is .Some(lfd) { lfd.borrow().raw_fd() } else { -1i32 }
             let hypr_raw = hypr_ev.raw_evt_fd()
-            wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.WaylandClient.fd(ctx)])
-            let wait_ms = osmund_shell.wl_ffi.WaylandClient.before_sleep(ctx, wake_ms)
+            wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.fd(ctx)])
+            let wait_ms = osmund_shell.wl_ffi.before_sleep(ctx, wake_ms)
             if wait_ms < 0i32 { break }
             wake.sleep(wait_ms)
-            if osmund_shell.wl_ffi.WaylandClient.read(ctx) < 0i32 { break }
+            if osmund_shell.wl_ffi.read(mut ctx) < 0i32 { break }
             // Whatever starts to move now starts now, not when the shell last woke
             rt.eng.now_ms = std.perf.now_ns() / 1_000_000u64
 
@@ -574,7 +574,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             }
 
             let ev = osmund_shell.wl_ffi.empty_event()
-            while osmund_shell.wl_ffi.WaylandClient.poll_event(ctx, mut ev) > 0i32 {
+            while osmund_shell.wl_ffi.poll_event(mut ctx, mut ev) > 0i32 {
                 if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
                     rt.running = false
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_ENTER || ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
@@ -584,13 +584,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                     let cur_shape = rt.eng.dispatch_pointer_motion(last_ptr_x, last_ptr_y)
                     if cur_shape != last_cursor {
                         last_cursor = cur_shape
-                        osmund_shell.wl_ffi.WaylandClient.set_cursor_shape(ctx, cur_shape)
+                        osmund_shell.wl_ffi.set_cursor_shape(mut ctx, cur_shape)
                     }
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_LEAVE {
                     rt.eng.dispatch_pointer_leave()
                     if last_cursor != 1u32 {
                         last_cursor = 1u32
-                        osmund_shell.wl_ffi.WaylandClient.set_cursor_shape(ctx, 1u32)
+                        osmund_shell.wl_ffi.set_cursor_shape(mut ctx, 1u32)
                     }
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_BUTTON {
                     let (ox, oy) = rt.surface_origin(ev.surface_id)
@@ -653,7 +653,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             }
 
             if rt.eng.layout_dirty || rt.eng.damage_dirty {
-                rt.present_wayland(ctx)
+                rt.present_wayland(mut ctx)
                 frames += 1u64
             } else if rt.eng.wants_collect() {
                 rt.eng.collect()

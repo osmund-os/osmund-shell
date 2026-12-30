@@ -1,0 +1,86 @@
+/// OSmund Shell — 100% Pure Safe Bloodlang `Quickshell.I3` (i3 / Sway IPC) Backend
+///
+/// Zero Rust, zero C, zero `unsafe`: implements the binary `i3-ipc` wire protocol
+/// (`"i3-ipc"` + u32-LE length + u32-LE message type + UTF-8 payload) over `$SWAYSOCK` or `$I3SOCK`.
+namespace osmund_shell.i3
+
+pub const IPC_RUN_COMMAND: u32 = 0u32
+pub const IPC_GET_WORKSPACES: u32 = 1u32
+pub const IPC_GET_OUTPUTS: u32 = 3u32
+pub const IPC_GET_TREE: u32 = 4u32
+
+/// Encodes a binary `i3-ipc` frame: `"i3-ipc"` (6 bytes) + length (u32 LE) + type (u32 LE) + payload.
+pub fn encode_ipc_frame(msg_type: u32, payload: str) -> Vec<u8> {
+    let pb: [u8] = payload
+    let plen = pb.len().to_u32()
+    let out: Vec<u8> = Vec.with_capacity(14u64 + pb.len())
+    // "i3-ipc"
+    out.push(105u8); out.push(51u8); out.push(45u8); out.push(105u8); out.push(112u8); out.push(99u8)
+    out.push((plen & 0xFFu32).to_u8())
+    out.push(((plen >> 8u32) & 0xFFu32).to_u8())
+    out.push(((plen >> 16u32) & 0xFFu32).to_u8())
+    out.push(((plen >> 24u32) & 0xFFu32).to_u8())
+    out.push((msg_type & 0xFFu32).to_u8())
+    out.push(((msg_type >> 8u32) & 0xFFu32).to_u8())
+    out.push(((msg_type >> 16u32) & 0xFFu32).to_u8())
+    out.push(((msg_type >> 24u32) & 0xFFu32).to_u8())
+    for i in 0..pb.len() { out.push(pb[i]) }
+    out
+}
+
+/// Decodes an `i3-ipc` reply frame, returning `(msg_type, json_payload)` if valid.
+pub fn decode_ipc_frame(bytes: [u8]) -> Option<(u32, str)> {
+    if bytes.len() < 14u64 { return .None }
+    if bytes[0u64] != 105u8 || bytes[1u64] != 51u8 || bytes[2u64] != 45u8
+        || bytes[3u64] != 105u8 || bytes[4u64] != 112u8 || bytes[5u64] != 99u8 {
+        return .None
+    }
+    let plen = (bytes[6u64].to_u32()) | (bytes[7u64].to_u32() << 8u32)
+        | (bytes[8u64].to_u32() << 16u32) | (bytes[9u64].to_u32() << 24u32)
+    let mtype = (bytes[10u64].to_u32()) | (bytes[11u64].to_u32() << 8u32)
+        | (bytes[12u64].to_u32() << 16u32) | (bytes[13u64].to_u32() << 24u32)
+    let end = std.num.min(14u64 + plen.to_u64(), bytes.len())
+    let body = std.text.from_utf8_slice(bytes[14u64..end]) ?? ""
+    Option.Some((mtype, move body))
+}
+
+/// Resolves the active Sway or i3 Unix-domain IPC socket path from `$SWAYSOCK` or `$I3SOCK`.
+pub fn discover_socket() -> str needs { std.sys.Env, std.sys.Fs } {
+    let sway = std.sys.Env.var("SWAYSOCK") ?? ""
+    if !sway.is_empty() && (std.sys.Fs.exists(sway) ?? false) { return sway }
+    let i3 = std.sys.Env.var("I3SOCK") ?? ""
+    if !i3.is_empty() && (std.sys.Fs.exists(i3) ?? false) { return i3 }
+    ""
+}
+
+/// Sends a single `i3-ipc` request over `$SWAYSOCK`/`$I3SOCK` and returns the decoded JSON payload.
+pub fn send_request(msg_type: u32, payload: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let sock = discover_socket()
+    if sock.is_empty() { return .None }
+    let frame = encode_ipc_frame(msg_type, payload)
+    try {
+        let fd = std.sys.Unix.connect(sock)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, frame)?
+        let buf = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = std.sys.Net.recv_upto(fd, mut buf, 131072u64)?
+        let raw = std.bytes.Bytes.into_vec(move buf)
+        if decode_ipc_frame(raw) is .Some((_, body)) {
+            return Option.Some(move body)
+        }
+        Option.None
+    } catch {
+        _ => Option.None
+    }
+}
+
+pub fn dispatch(command: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    send_request(IPC_RUN_COMMAND, command) is .Some(_)
+}
+
+test "pure Bloodlang i3/Sway IPC wire framing round-trips cleanly" {
+    let f = encode_ipc_frame(IPC_RUN_COMMAND, "workspace number 2")
+    assert f.len() == 14u64 + 18u64
+    let dec = decode_ipc_frame(f)
+    assert dec is .Some((t, body)) && t == IPC_RUN_COMMAND && body == "workspace number 2"
+}

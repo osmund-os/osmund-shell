@@ -23,6 +23,8 @@ pub fn empty_safe_area() -> SafeAreaInsets {
 pub struct SurfaceBinding {
     pub node_id: u32
     pub wl_surface_id: u32
+    pub output_id: u32
+    pub scale: i32
     pub width: i32
     pub height: i32
     pub layer: u32
@@ -1060,19 +1062,19 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
     table.items.len()
 }
 
-/// Syncs Wayland outputs from `WaylandClient` into `Quickshell.screens`, and creates/commits
-/// `zwlr_layer_surface_v1` surfaces for visible `PanelWindow`s.
+/// Syncs display outputs from `wl_ffi` into `Quickshell.screens`, and creates/commits
+/// layer/window surfaces for visible `PanelWindow`s.
 pub fn ShellRuntime.sync_wayland_outputs(
     mut rt: ShellRuntime,
     ctx: osmund_shell.wl_ffi.OssCtx,
-) needs { osmund_shell.wl_ffi.WaylandClient } {
-    let cnt = osmund_shell.wl_ffi.WaylandClient.output_count(ctx)
+) {
+    let cnt = osmund_shell.wl_ffi.output_count(ctx)
     if cnt == 0u32 { return }
     rt.eng.screens.clear()
     for i in 0..cnt.to_u64() {
         let info = osmund_shell.wl_ffi.empty_output_info()
         let nbuf: [u8; 64] = [0u8; 64]
-        let rc = osmund_shell.wl_ffi.WaylandClient.output_info(mut nbuf, ctx, i.to_u32(), mut info)
+        let rc = osmund_shell.wl_ffi.output_info(mut nbuf, ctx, i.to_u32(), mut info)
         if rc == 0i32 {
             let nlen = std.num.min(info.name_len.to_u64(), 64u64)
             let name = std.text.from_utf8_slice(nbuf[0u64..nlen]) ?? "WL-1"
@@ -1152,7 +1154,7 @@ pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
 /// Lays the scene out until sizes stop changing: real text widths first, then a
 /// layout, then the bindings that read a size the layout changed. Bounded, so
 /// bindings that disagree with each other can't hang the shell.
-pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.font.GfxBridge } {
+pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) {
     let pass: u32 = 0u32
     while pass < 6u32 {
         pass += 1u32
@@ -1231,31 +1233,77 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
     rt.eng.paint_canvases()
 }
 
+/// Resolves a window node's requested `screen` property (e.g. `PanelWindow { screen: modelData }`
+/// inside `Variants { model: Quickshell.screens }`) to `(wl_output_id, scale, monitor_name)`.
+pub fn ShellRuntime.resolve_window_screen(mut rt: ShellRuntime, nid: u32) -> (u32, i32, str) {
+    let scr_sym = rt.eng.intern.intern("screen")
+    if nid.to_u64() < rt.eng.nodes.len() && rt.eng.nodes[nid.to_u64()].props.contains(scr_sym) {
+        let sv = rt.eng.get_prop_by_sym(nid, scr_sym)
+        match sv {
+            .Object { id: oid } => {
+                let sname = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "name"))
+                let sid = osmund_shell.value.to_i64(rt.eng.heap.obj_get(oid, "id")).to_u32()
+                let sdpr = osmund_shell.value.to_i64(rt.eng.heap.obj_get(oid, "devicePixelRatio")).to_i32()
+                for si in 0..rt.eng.screens.len() {
+                    if (!sname.is_empty() && sname != "undefined" && rt.eng.screens[si].name == sname)
+                        || (sid != 0u32 && rt.eng.screens[si].id == sid) {
+                        return (rt.eng.screens[si].id, std.num.max(rt.eng.screens[si].scale, 1i32), rt.eng.screens[si].name.clone())
+                    }
+                }
+                if sid != 0u32 {
+                    return (sid, std.num.max(sdpr, 1i32), if sname == "undefined" { "" } else { sname })
+                }
+            }
+            .Str { v } => {
+                for si in 0..rt.eng.screens.len() {
+                    if rt.eng.screens[si].name == v {
+                        return (rt.eng.screens[si].id, std.num.max(rt.eng.screens[si].scale, 1i32), rt.eng.screens[si].name.clone())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if rt.eng.screens.len() > 0u64 {
+        let sc = rt.eng.screens[0u64]
+        return (0u32, std.num.max(sc.scale, 1i32), sc.name.clone())
+    }
+    (0u32, 1i32, "default")
+}
+
+/// Resolves safe area insets for a specific monitor name (with `primary`/`default`/`*` fallback).
+pub fn ShellRuntime.safe_area_for_monitor(rt: ShellRuntime, mon: str) -> SafeAreaInsets {
+    if !mon.is_empty() {
+        if rt.safe_areas.get_view(mon) is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+    }
+    rt.active_safe_area()
+}
+
 /// Creates/updates/destroys per-window Wayland layer-shell / popup / toplevel / session-lock surfaces
 /// and commits independent per-window rendered ARGB8888 frames with window-local damage tracking.
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
-    ctx: osmund_shell.wl_ffi.OssCtx,
-) needs { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, std.sys.Fs } {
+    mut ctx: osmund_shell.wl_ffi.OssCtx,
+) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs } {
     if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     rt.eng.damage_dirty = false
 
-    // 1. Activate or release ext-session-lock-v1 if any WlSessionLock node toggled `locked`
+    // 1. Activate or release session lock if any WlSessionLock node toggled `locked`
     let locked_sym = rt.eng.intern.intern("locked")
     for i in 0..rt.eng.nodes.len() {
         if rt.eng.nodes[i].kind == .WlSessionLock {
             let want_lock = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(rt.eng.nodes[i].id, locked_sym))
             if want_lock && !rt.eng.session_lock_requested {
-                let _ = osmund_shell.wl_ffi.WaylandClient.session_lock(ctx)
+                let _ = osmund_shell.wl_ffi.session_lock(mut ctx)
                 rt.eng.session_lock_requested = true
             } else if !want_lock && rt.eng.session_lock_requested {
-                osmund_shell.wl_ffi.WaylandClient.session_unlock(ctx)
+                osmund_shell.wl_ffi.session_unlock(mut ctx)
                 rt.eng.session_lock_requested = false
             }
         }
     }
 
-    // 2. Destroy Wayland surfaces & free framebuffers for windows that became hidden or dead!
+    // 2. Destroy surfaces & free framebuffers for windows that became hidden or dead!
     let kept: Vec<SurfaceBinding> = Vec.with_capacity(rt.surfaces.len())
     let old_surfs = std.mem.replace(mut rt.surfaces, Vec.new())
     for sb in move old_surfs {
@@ -1265,7 +1313,7 @@ pub fn ShellRuntime.present_wayland(
             kept.push(move sb)
         } else {
             if sb.wl_surface_id != 0u32 {
-                osmund_shell.wl_ffi.WaylandClient.destroy_surface(ctx, sb.wl_surface_id)
+                osmund_shell.wl_ffi.destroy_surface(mut ctx, sb.wl_surface_id)
             }
             if ni < rt.eng.nodes.len() {
                 rt.eng.nodes[ni].surface_id = 0u32
@@ -1275,7 +1323,7 @@ pub fn ShellRuntime.present_wayland(
     rt.surfaces = move kept
 
     // 3. Ensure each visible PanelWindow / PopupWindow / FloatingWindow / WlSessionLockSurface has
-    //    its own Wayland surface, synced layer props, window-local input mask, and dedicated Renderer!
+    //    its own surface, synced layer props, window-local input mask, and dedicated Renderer!
     let mask_sym = rt.eng.intern.intern("mask")
     for i in 0..rt.eng.nodes.len() {
         let kind = rt.eng.nodes[i].kind
@@ -1299,11 +1347,11 @@ pub fn ShellRuntime.present_wayland(
             m
         }
         let wl_layer = if kind == .PopupWindow { osmund_shell.wl_ffi.LAYER_OVERLAY } else { rt.eng.nodes[i].wlr_layer }
-        // A popup's place counts from the edge of the screen, bars or not
         let wl_ez = if kind == .PopupWindow { -1i32 } else { rt.eng.nodes[i].exclusive_zone }
         let wl_kb = if kind == .PopupWindow { osmund_shell.wl_ffi.KB_ON_DEMAND } else { rt.eng.nodes[i].wlr_kb_focus }
 
-        let sa = rt.active_safe_area()
+        let (wl_out_id, win_scale, win_mon) = rt.resolve_window_screen(nid)
+        let sa = rt.safe_area_for_monitor(win_mon)
         let wl_m: [i32; 4] = if kind == .PopupWindow { [win_y, 0i32, 0i32, win_x] } else {
             [rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top, rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
              rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom, rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left]
@@ -1313,19 +1361,26 @@ pub fn ShellRuntime.present_wayland(
         for si in 0..rt.surfaces.len() {
             if rt.surfaces[si].node_id == nid { s_idx = si; break }
         }
+        if s_idx < rt.surfaces.len() && rt.surfaces[s_idx].output_id != wl_out_id {
+            if rt.surfaces[s_idx].wl_surface_id != 0u32 {
+                osmund_shell.wl_ffi.destroy_surface(mut ctx, rt.surfaces[s_idx].wl_surface_id)
+            }
+            let _ = try rt.surfaces.remove(s_idx)
+            s_idx = rt.surfaces.len()
+        }
         if s_idx == rt.surfaces.len() {
             let created: u32 = if kind == .WlSessionLockSurface {
-                osmund_shell.wl_ffi.WaylandClient.create_lock_surface(ctx, 0u32, win_w, win_h)
+                osmund_shell.wl_ffi.create_lock_surface(mut ctx, wl_out_id, win_w, win_h)
             } else if kind == .PanelWindow {
                 let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
-                osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ns_bytes, ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
+                osmund_shell.wl_ffi.create_layer_surface(
+                    ns_bytes, mut ctx, wl_out_id, wl_layer, wl_anc, win_w, win_h, wl_ez,
                     wl_m[0u64], wl_m[1u64], wl_m[2u64], wl_m[3u64], wl_kb,
                 )
             } else if kind == .PopupWindow {
                 let ns_bytes: [u8] = "osmund-popup"
-                osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ns_bytes, ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
+                osmund_shell.wl_ffi.create_layer_surface(
+                    ns_bytes, mut ctx, wl_out_id, wl_layer, wl_anc, win_w, win_h, wl_ez,
                     win_y, 0i32, 0i32, win_x, wl_kb,
                 )
             } else {
@@ -1333,33 +1388,42 @@ pub fn ShellRuntime.present_wayland(
                 let app_bytes: [u8] = if rt.eng.docs.len() > 0u64 && !rt.eng.docs[0u64].app_id.is_empty() {
                     rt.eng.docs[0u64].app_id
                 } else { "osmund-shell" }
-                osmund_shell.wl_ffi.WaylandClient.create_toplevel_surface(
-                    t_bytes, app_bytes, ctx, win_w, win_h,
+                osmund_shell.wl_ffi.create_toplevel_surface(
+                    t_bytes, app_bytes, mut ctx, win_w, win_h,
                 )
+            }
+            if created != 0u32 && win_scale > 1i32 {
+                osmund_shell.wl_ffi.set_buffer_scale(mut ctx, created, win_scale)
             }
             rt.eng.nodes[i].surface_id = created
             let w_ren = osmund_shell.render.Renderer.new_lazy()
-            w_ren.resize(win_w, win_h)
+            w_ren.resize(win_w * win_scale, win_h * win_scale)
             rt.surfaces.push(SurfaceBinding {
                 node_id: nid
                 wl_surface_id: created
+                output_id: wl_out_id
+                scale: win_scale
                 width: win_w, height: win_h
                 layer: wl_layer, anchors: wl_anc, exclusive_zone: wl_ez, kb_focus: wl_kb
                 margins: wl_m
                 renderer: move w_ren
             })
         } else {
-            // Sync live layer-shell property changes (resize, keyboardFocus, layer, exclusiveZone)
             let changed_props = rt.surfaces[s_idx].width != win_w || rt.surfaces[s_idx].height != win_h
+                || rt.surfaces[s_idx].scale != win_scale
                 || rt.surfaces[s_idx].layer != wl_layer || rt.surfaces[s_idx].anchors != wl_anc
                 || rt.surfaces[s_idx].exclusive_zone != wl_ez || rt.surfaces[s_idx].kb_focus != wl_kb
                 || rt.surfaces[s_idx].margins != wl_m
             if changed_props {
                 if kind == .PanelWindow || kind == .PopupWindow {
-                    osmund_shell.wl_ffi.WaylandClient.update_layer_props(
-                        wl_m, ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
+                    osmund_shell.wl_ffi.update_layer_props(
+                        wl_m, mut ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
                     )
                 }
+                if rt.surfaces[s_idx].scale != win_scale && rt.surfaces[s_idx].wl_surface_id != 0u32 {
+                    osmund_shell.wl_ffi.set_buffer_scale(mut ctx, rt.surfaces[s_idx].wl_surface_id, win_scale)
+                }
+                rt.surfaces[s_idx].scale = win_scale
                 rt.surfaces[s_idx].width = win_w
                 rt.surfaces[s_idx].height = win_h
                 rt.surfaces[s_idx].layer = wl_layer
@@ -1367,12 +1431,11 @@ pub fn ShellRuntime.present_wayland(
                 rt.surfaces[s_idx].exclusive_zone = wl_ez
                 rt.surfaces[s_idx].kb_focus = wl_kb
                 rt.surfaces[s_idx].margins = wl_m
-                rt.surfaces[s_idx].renderer.resize(win_w, win_h)
+                rt.surfaces[s_idx].renderer.resize(win_w * win_scale, win_h * win_scale)
             }
         }
 
         let sid = rt.surfaces[s_idx].wl_surface_id
-        // Apply `mask: Region { Region { item: ... } }` click-through input region in WINDOW-LOCAL coords!
         if sid != 0u32 && rt.eng.nodes[i].props.contains(mask_sym) {
             let mask_v = rt.eng.get_prop_by_sym(nid, mask_sym)
             if mask_v is .NodeRef { id: reg_id } {
@@ -1393,11 +1456,10 @@ pub fn ShellRuntime.present_wayland(
                         }
                     }
                 }
-                osmund_shell.wl_ffi.WaylandClient.set_input_region(rects, ctx, sid, 1u32)
+                osmund_shell.wl_ffi.set_input_region(rects, ctx, sid, 1u32)
             }
         }
 
-        // Render ONLY this window's subtree into its own dedicated ARGB8888 framebuffer!
         if sid != 0u32 {
             rt.win_paint.clear()
             for pi in 0..rt.layout.paint_list.len() {
@@ -1406,13 +1468,13 @@ pub fn ShellRuntime.present_wayland(
                     rt.win_paint.push(pnid)
                 }
             }
-            let dmg = rt.surfaces[s_idx].renderer.render_frame_rich_offset(
+            let dmg = rt.surfaces[s_idx].renderer.render_frame_rich_scaled(
                 rt.eng.nodes, rt.win_paint, 0x00000000u32, false,
-                win_x, win_y, mut rt.font_eng, rt.eng.canvases,
+                win_x, win_y, rt.surfaces[s_idx].scale, mut rt.font_eng, rt.eng.canvases,
             )
             if !dmg.is_empty() {
-                let _ = osmund_shell.wl_ffi.WaylandClient.commit_frame(
-                    rt.surfaces[s_idx].renderer.fb, ctx, sid,
+                let _ = osmund_shell.wl_ffi.commit_frame(
+                    rt.surfaces[s_idx].renderer.fb, mut ctx, sid,
                     rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
                     dmg.x, dmg.y, dmg.w, dmg.h,
                 )
@@ -2107,7 +2169,7 @@ test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, U
 }
 
 test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, Flickable wheel, Mpris/SystemTray/Networking/Easing & rich FreeType render" {
-    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+    provide { std.sys.Host } {
         let src = "ShellRoot {\n  id: root\n  property bool acceptedFired: false\n  property bool servicesOk: Array.isArray(Mpris.players.values) && Array.isArray(SystemTray.items.values) && Array.isArray(UPower.devices.values) && Easing.OutCubic === 6 && TextInput.Password === 2\n  ListModel { id: lm }\n  Canvas {\n    id: cv\n    x: 0; y: 0; width: 32; height: 32\n    onPaint: {\n      const ctx = cv.getContext(\"2d\");\n      ctx.fillStyle = \"#c8102e\";\n      ctx.fillRect(0, 0, 16, 16);\n    }\n  }\n  TextInput {\n    id: inp\n    x: 40; y: 4; width: 200; height: 24\n    focus: true\n    text: \"hi\"\n    onAccepted: root.acceptedFired = true\n  }\n  Flickable {\n    id: fl\n    x: 0; y: 40; width: 200; height: 100\n    contentHeight: 400\n    contentY: 0\n  }\n  Component.onCompleted: {\n    lm.append({ name: \"alpha\" });\n    lm.append({ name: \"beta\" });\n    lm.setProperty(1, \"name\", \"BETA\");\n    cv.requestPaint();\n    Hyprland.dispatch(\"workspace 2\");\n  }\n}"
         let rt = ShellRuntime.new(320i32, 200i32)
         let rid = rt.eng.load_qml_source("full_parity.qml", src)
@@ -2210,16 +2272,16 @@ test "runtime supports signals, Connections, switch, Set, templates, GridLayout,
 }
 
 test "runtime per-window multi-surface rendering, hide/destroy lifecycle, and scene_snapshot_json" {
-    provide { std.sys.Host, osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge } {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
         let src = "ShellRoot {\n  id: root\n  property bool showPopup: false\n  PanelWindow {\n    id: bar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#c8102e\"\n  }\n  PanelWindow {\n    id: dock\n    anchors { bottom: true }\n    implicitWidth: 400; implicitHeight: 48\n    color: \"#012169\"\n  }\n  PopupWindow {\n    id: pop\n    visible: root.showPopup\n    x: 120; y: 40; width: 200; height: 100\n    color: \"#22c55e\"\n  }\n}"
-        let ctx_opt = osmund_shell.wl_ffi.WaylandClient.create(1u32, 1920i32, 1080i32)
-        let .Some(ctx) = ctx_opt else { assert false; return }
-        defer osmund_shell.wl_ffi.WaylandClient.destroy(ctx)
+        let ctx_opt = osmund_shell.wl_ffi.create(1u32, 1920i32, 1080i32)
+        let .Some(ctx) = move ctx_opt else { assert false; return }
+        defer osmund_shell.wl_ffi.destroy(mut ctx)
 
         let rt = ShellRuntime.new(1920i32, 1080i32)
         let rid = rt.eng.load_qml_source("multi_surf.qml", src)
         rt.eng.flush_bindings()
-        rt.present_wayland(ctx)
+        rt.present_wayland(mut ctx)
 
         // Two distinct surfaces with independent framebuffers and pixel contents!
         assert rt.surfaces.len() == 2u64
@@ -2231,7 +2293,7 @@ test "runtime per-window multi-surface rendering, hide/destroy lifecycle, and sc
         // Opening PopupWindow creates surface #3 with its own green pixels at anchored (120, 40)
         rt.eng.set_prop(rid, "showPopup", .Bool { v: true })
         rt.eng.flush_bindings()
-        rt.present_wayland(ctx)
+        rt.present_wayland(mut ctx)
         assert rt.surfaces.len() == 3u64
         assert rt.surfaces[2u64].renderer.fb[4u64 * 200u64 + 4u64] == 0xFF22C55Eu32
         let snap = rt.scene_snapshot_json()
@@ -2240,7 +2302,7 @@ test "runtime per-window multi-surface rendering, hide/destroy lifecycle, and sc
         // Hiding PopupWindow immediately destroys surface #3 and frees its framebuffer!
         rt.eng.set_prop(rid, "showPopup", .Bool { v: false })
         rt.eng.flush_bindings()
-        rt.present_wayland(ctx)
+        rt.present_wayland(mut ctx)
         assert rt.surfaces.len() == 2u64
     }
 }
@@ -2351,7 +2413,7 @@ test "runtime hot-reloads ~/.config/osmund/current/layout.json across osmund, wi
 }
 
 test "renderer visual parity: LinearGradient, PathSvg Shape, Dual-Kawase BackdropBlur, and clip scissor" {
-    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+    provide { std.sys.Host } {
         let src = "ShellRoot {\n  PanelWindow {\n    anchors { top: true; left: true }\n    implicitWidth: 120; implicitHeight: 80\n    color: \"#040b1c\"\n    Rectangle {\n      x: 0; y: 0; width: 40; height: 40\n      Gradient { GradientStop { position: 0.0; color: \"#ff0000\" } GradientStop { position: 1.0; color: \"#0000ff\" } }\n    }\n    Rectangle {\n      x: 40; y: 0; width: 40; height: 40; color: \"#80ffffff\"; blurRadius: 8\n    }\n    Shape {\n      x: 80; y: 0; width: 40; height: 40\n      fillColor: \"#22c55e\"\n      path: \"M 4 4 L 36 4 L 36 36 L 4 36 Z\"\n    }\n    Item {\n      x: 0; y: 40; width: 40; height: 40; clip: true\n      Rectangle { x: 20; y: 0; width: 60; height: 40; color: \"#eab308\" }\n    }\n  }\n}"
         let rt = ShellRuntime.new(120i32, 80i32)
         let rid = rt.eng.load_qml_source("visual_1to1.qml", src)
@@ -2453,7 +2515,7 @@ test "Process doesn't hold up the screen, streams lines, and stops when asked" {
 }
 
 test "components inside components and imported folders load, and long text wraps" {
-    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+    provide { std.sys.Host } {
         let d = "/tmp/oss-nested-test"
         let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
         let _ = try { std.sys.Fs.create_dir("/tmp/oss-nested-parts")? } catch { _ => {} }
@@ -2482,7 +2544,7 @@ test "components inside components and imported folders load, and long text wrap
 }
 
 test "a list that fills up later loads its components" {
-    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+    provide { std.sys.Host } {
         let d = "/tmp/oss-late-test"
         let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
         let _ = try { std.sys.write_text(std.path.join(d, "Tile.qml"), "import QtQuick\nItem { property string label: \"\"; Text { text: \"tile \" + label } }")? } catch { _ => {} }

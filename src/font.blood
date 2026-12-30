@@ -1,32 +1,17 @@
 /// OSmund Shell — Pure Safe Bloodlang TrueType Font Engine (FreeType2 + Fontconfig) & PNG/SVG Image Cache
 ///
-/// Pure safe Bloodlang: calls `csrc/gfx_bridge.c` via a typed `extern service GfxBridge`,
-/// caches resolved font paths, anti-aliased glyph bitmaps, and decoded ARGB8888 images in flat arenas
-/// so steady-state frame rendering stays sub-millisecond with zero per-glyph heap churn.
+/// Calls `csrc/gfx_bridge.c` via a typed `extern service GfxBridge`, and keeps placed lines, letter
+/// pictures and decoded images, so drawing the same thing again needs neither C nor the heap.
 namespace osmund_shell.font
 
 pub extern service GfxBridge {
-    fn font_resolve(
-        family: [u8],
-        weight: i32,
-        italic: i32,
-        mut out_path: [u8],
-    ) -> u32 = "oss_gfx_font_resolve"
+    fn font_open(family: [u8], weight: i32, italic: i32) -> i32 = "oss_gfx_font_open"
 
-    fn glyph_render(
-        font_path: [u8],
-        px_size: i32,
-        codepoint: u32,
-        mut out_alpha: [u8],
-        mut out_metrics: [i32],
-    ) -> i32 = "oss_gfx_glyph_render"
+    fn shape(font: i32, px: i32, weight: i32, utf8: [u8], mut out: [i32], mut metrics: [i32]) -> i32 = "oss_gfx_shape"
 
-    fn text_measure(
-        font_path: [u8],
-        px_size: i32,
-        utf8: [u8],
-        mut out_metrics: [i32],
-    ) -> i32 = "oss_gfx_text_measure"
+    fn glyph(font: i32, px: i32, glyph: u32, sub: i32, mut out: [u32], mut metrics: [i32]) -> i32 = "oss_gfx_glyph"
+
+    fn load_svg(path: [u8], w: i32, h: i32, mut out: [u32]) -> u32 = "oss_gfx_load_svg"
 
     fn load_png(
         path: [u8],
@@ -35,14 +20,23 @@ pub extern service GfxBridge {
     ) -> u32 = "oss_gfx_load_png"
 }
 
+/// One letter's picture: coverage 0-255, or ARGB for emoji.
 pub struct GlyphEntry {
     pub w: i32
     pub h: i32
-    pub bearing_x: i32
-    pub bearing_y: i32
-    pub advance_x: i32
-    pub line_height: i32
-    pub alpha: Vec<u8>
+    pub left: i32
+    pub top: i32
+    pub colour: bool
+    pub pix: Vec<u32>
+}
+
+/// A line of text with every letter placed: font, glyph, x and y for each, in 1/64 px.
+pub struct ShapedLine {
+    pub width: i32
+    pub height: i32
+    pub ascent: i32
+    pub descent: i32
+    pub glyphs: Vec<i32>
 }
 
 pub struct DecodedImage {
@@ -52,30 +46,24 @@ pub struct DecodedImage {
 }
 
 pub struct FontEngine {
-    priv family_cache: Map<str, str>
-    priv glyph_cache: Map<u64, GlyphEntry>
-    priv image_cache: Map<str, DecodedImage>
-    priv default_sans: str
-    priv default_mono: str
-    priv default_symbols: str
-    priv symbols_probed: bool
-    priv scratch_alpha: Vec<u8>
+    priv fonts: Map<u64, i32>
+    priv glyphs: Map<u64, GlyphEntry>
+    priv lines: Map<u64, ShapedLine>
+    priv images: Map<u64, DecodedImage>
+    priv scratch_line: Vec<i32>
+    priv scratch_glyph: Vec<u32>
     priv scratch_png: Vec<u32>
-    pub initialized: bool
 }
 
 pub fn FontEngine.new() -> FontEngine {
     FontEngine {
-        family_cache: Map.new()
-        glyph_cache: Map.new()
-        image_cache: Map.new()
-        default_sans: ""
-        default_mono: ""
-        default_symbols: ""
-        symbols_probed: false
-        scratch_alpha: Vec.filled(16384u64, 0u8)
+        fonts: Map.new()
+        glyphs: Map.new()
+        lines: Map.new()
+        images: Map.new()
+        scratch_line: Vec.filled(4096u64, 0i32)
+        scratch_glyph: Vec.filled(40000u64, 0u32)
         scratch_png: Vec.new()
-        initialized: false
     }
 }
 
@@ -87,12 +75,6 @@ priv fn fnv1a_str(s: str) -> u64 {
         h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
     }
     h
-}
-
-@inline
-priv fn glyph_key(font_path: str, px: i32, cp: u32) -> u64 {
-    let fh = fnv1a_str(font_path) & 0xFFFFFFFFu64
-    (fh << 32u64) ^ ((px.to_u64() & 0xFFu64) << 24u64) ^ (cp.to_u64() & 0xFFFFFFu64)
 }
 
 /// Decodes one UTF-8 codepoint starting at `bytes[pos]`, returning `(codepoint, next_pos)`.
@@ -120,99 +102,117 @@ pub fn decode_utf8_at(bytes: [u8], pos: u64) -> (u32, u64) {
     (0xFFFDu32, pos + 1u64)
 }
 
-pub fn FontEngine.resolve_font(mut fe: FontEngine, family: str, bold: bool, italic: bool) -> str needs { GfxBridge } {
-    let w_tag: i32 = if bold { 700i32 } else { 400i32 }
-    let i_tag: i32 = if italic { 1i32 } else { 0i32 }
-    let key = "${family}|${w_tag}|${i_tag}"
-    if fe.family_cache.get_view(key) is .Some(cached) {
-        return cached.to_owned()
-    }
-    let out: [u8; 256] = [0u8; 256]
-    let fam_b: [u8] = if family.is_empty() { "sans-serif" } else { family }
-    let n = GfxBridge.font_resolve(fam_b, if bold { 700i32 } else { 400i32 }, if italic { 1i32 } else { 0i32 }, mut out)
-    let resolved = if n > 0u32 && n.to_u64() <= 256u64 {
-        std.text.from_utf8_slice(out[0u64..n.to_u64()]) ?? ""
+@inline
+priv fn mix(h: u64, v: u64) -> u64 { (h ^ v).wrapping_mul(1099511628211u64) }
+
+/// The font for a family and weight; -1 if the system has none at all.
+pub fn FontEngine.open_font(mut fe: FontEngine, family: str, weight: i32) -> i32 needs { GfxBridge } {
+    let k = mix(fnv1a_str(family), weight.to_u64())
+    if fe.fonts.get_view(k) is .Some(f) { return f }
+    let fam_b: [u8] = family
+    let f = GfxBridge.font_open(fam_b, weight, 0i32)
+    fe.fonts.insert(k, f)
+    f
+}
+
+/// Places the letters of one line and keeps the result, so drawing it again costs nothing.
+pub fn FontEngine.shape_line(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> u64 needs { GfxBridge } {
+    let k = mix(mix(mix(fnv1a_str(text), fnv1a_str(family)), px.to_u64()), weight.to_u64())
+    if fe.lines.contains(k) { return k }
+    let font = fe.open_font(family, weight)
+    let need = (text.len() + 8u64) * 4u64
+    if fe.scratch_line.len() < need { fe.scratch_line = Vec.filled(need, 0i32) }
+    let m: [i32; 4] = [0i32; 4]
+    let tb: [u8] = text
+    let n = GfxBridge.shape(font, px, weight, tb, mut fe.scratch_line, mut m)
+    let glyphs: Vec<i32> = Vec.new()
+    if n >= 0i32 {
+        glyphs.reserve(n.to_u64() * 4u64)
+        for i in 0..n.to_u64() * 4u64 { glyphs.push(fe.scratch_line[i]) }
     } else {
-        ""
+        m[0u64] = text.len().to_i32() * std.num.max(px * 6i32 / 10i32, 6i32) * 64i32
+        m[1u64] = std.num.max(px + 4i32, 12i32)
+        m[2u64] = px
+        m[3u64] = 4i32
     }
-    fe.family_cache.insert(move key, resolved.clone())
-    resolved
+    if fe.lines.len() > 2048u64 { fe.lines.clear() }
+    fe.lines.insert(k, ShapedLine { width: m[0u64], height: m[1u64], ascent: m[2u64], descent: m[3u64], glyphs: move glyphs })
+    k
 }
 
-pub fn FontEngine.ensure_defaults(mut fe: FontEngine) needs { GfxBridge } {
-    if fe.initialized { return }
-    fe.initialized = true
-    // Fast path: resolve default sans only (hits direct access() probe without invoking FcInit()).
-    // Monospace and Nerd Font Symbols resolve lazily on first actual miss so cold startup & RSS stay minimal.
-    fe.default_sans = fe.resolve_font("Inter", false, false)
-    if fe.default_sans.is_empty() {
-        fe.default_sans = fe.resolve_font("sans-serif", false, false)
-    }
+/// Returns `(width_px, height_px, ascent_px, descent_px)` of one line of text.
+pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> (i32, i32, i32, i32) needs { GfxBridge } {
+    let k = fe.shape_line(family, px, weight, text)
+    let .Some(l) = fe.lines.get_view(k) else { return (0i32, px, px, 0i32) }
+    ((l.width + 63i32) / 64i32, l.height, l.ascent, l.descent)
 }
 
-/// Returns `(width_px, height_px, ascent_px, descent_px)` for UTF-8 text via FreeType2.
-pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px_size: i32, bold: bool, text: str) -> (i32, i32, i32, i32) needs { GfxBridge } {
-    fe.ensure_defaults()
-    let fpath = if !family.is_empty() {
-        fe.resolve_font(family, bold, false)
-    } else if bold {
-        fe.resolve_font("sans-serif", true, false)
-    } else {
-        fe.default_sans.clone()
+/// Cuts a line to fit `width`, with "…" where the cut is. mode: 0 left, 1 right, 2 middle.
+pub fn FontEngine.elide(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str, width: i32, mode: i32) -> str needs { GfxBridge } {
+    if fe.measure_text(family, px, weight, text).0 <= width { return text.clone() }
+    let cuts: Vec<u64> = Vec.new()
+    let tb: [u8] = text
+    let pos: u64 = 0u64
+    while pos < tb.len() { cuts.push(pos); pos = decode_utf8_at(tb, pos).1 }
+    cuts.push(tb.len())
+    let n = cuts.len() - 1u64
+    // The most letters that fit, by halving
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    let best = "…"
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let try_s = if mode == 0i32 { "…${text[cuts[n - mid]..tb.len()]}" }
+            else if mode == 2i32 { "${text[0u64..cuts[(mid + 1u64) / 2u64]]}…${text[cuts[n - mid / 2u64]..tb.len()]}" }
+            else { "${text[0u64..cuts[mid]]}…" }
+        if fe.measure_text(family, px, weight, try_s).0 <= width { lo = mid; best = try_s } else { hi = mid - 1u64 }
     }
-    if fpath.is_empty() {
-        let est_w = (text.len().to_i32() * std.num.max(px_size * 6i32 / 10i32, 6i32))
-        return (est_w, std.num.max(px_size + 4i32, 12i32), px_size, 4i32)
-    }
-    let metrics: [i32; 4] = [0i32; 4]
-    let fp_b: [u8] = fpath
-    let tx_b: [u8] = text
-    let ok = GfxBridge.text_measure(fp_b, px_size, tx_b, mut metrics)
-    if ok == 1i32 {
-        return (metrics[0u64], metrics[1u64], metrics[2u64], metrics[3u64])
-    }
-    let est_w = (text.len().to_i32() * std.num.max(px_size * 6i32 / 10i32, 6i32))
-    (est_w, std.num.max(px_size + 4i32, 12i32), px_size, 4i32)
+    best
 }
 
-/// Fetches or rasterizes a cached anti-aliased glyph bitmap for `(font_path, px_size, codepoint)`.
-priv fn FontEngine.fetch_glyph(mut fe: FontEngine, font_path: str, px_size: i32, cp: u32) -> Option<u64> needs { GfxBridge } {
-    let k = glyph_key(font_path, px_size, cp)
-    if fe.glyph_cache.contains(k) { return .Some(k) }
-
-    let metrics: [i32; 6] = [0i32; 6]
-    let fp_b: [u8] = font_path
-    let ok = GfxBridge.glyph_render(fp_b, px_size, cp, mut fe.scratch_alpha, mut metrics)
-    if ok != 1i32 {
-        if !fe.symbols_probed {
-            fe.symbols_probed = true
-            fe.default_symbols = fe.resolve_font("Symbols Nerd Font", false, false)
+/// Breaks text into lines: at every line break, and at words where `width` > 0 is reached.
+/// mode: 1 between words, 3 anywhere, 4 between words or anywhere if a word is too long.
+pub fn FontEngine.break_lines(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str, width: i32, mode: i32) -> Vec<str> needs { GfxBridge } {
+    let out: Vec<str> = Vec.new()
+    for para in text.split("\n") {
+        if width <= 0i32 || fe.measure_text(family, px, weight, para).0 <= width { out.push(para.clone()); continue }
+        let line = ""
+        for word in para.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if fe.measure_text(family, px, weight, longer).0 <= width { line = longer; continue }
+            if mode != 3i32 && !line.is_empty() { out.push(line.clone()); line = word.clone() } else { line = longer }
+            if mode == 1i32 || fe.measure_text(family, px, weight, line).0 <= width { continue }
+            // Too long even alone: cut it between letters
+            let rest = line.clone()
+            line = ""
+            let rb: [u8] = rest
+            let pos: u64 = 0u64
+            while pos < rb.len() {
+                let next = decode_utf8_at(rb, pos).1
+                let more = "$line${rest[pos..next]}"
+                if !line.is_empty() && fe.measure_text(family, px, weight, more).0 > width {
+                    out.push(line.clone())
+                    line = rest[pos..next].clone()
+                } else { line = more }
+                pos = next
+            }
         }
-        if !fe.default_symbols.is_empty() && fe.default_symbols != font_path {
-            let sym_b: [u8] = fe.default_symbols
-            ok = GfxBridge.glyph_render(sym_b, px_size, cp, mut fe.scratch_alpha, mut metrics)
-        }
+        out.push(line.clone())
     }
-    if ok != 1i32 { return .None }
+    out
+}
 
-    let bw = metrics[0u64]
-    let bh = metrics[1u64]
-    let needed = if bw > 0i32 && bh > 0i32 { (bw * bh).to_u64() } else { 0u64 }
-    let copy_len = std.num.min(needed, fe.scratch_alpha.len())
-    let buf: Vec<u8> = Vec.with_capacity(copy_len)
-    for i in 0..copy_len { buf.push(fe.scratch_alpha[i]) }
-    if fe.glyph_cache.len() > 2048u64 {
-        fe.glyph_cache.clear()
-    }
-    fe.glyph_cache.insert(k, GlyphEntry {
-        w: bw
-        h: bh
-        bearing_x: metrics[2u64]
-        bearing_y: metrics[3u64]
-        advance_x: metrics[4u64]
-        line_height: metrics[5u64]
-        alpha: move buf
-    })
+/// Makes sure a letter's picture is ready.
+priv fn FontEngine.fetch_glyph(mut fe: FontEngine, font: i32, px: i32, glyph: u32, sub: i32) -> Option<u64> needs { GfxBridge } {
+    let k = (font.to_u64() << 48u64) | ((px.to_u64() & 0xFFFu64) << 34u64) | ((sub.to_u64() & 3u64) << 32u64) | glyph.to_u64()
+    if fe.glyphs.contains(k) { return .Some(k) }
+    let m: [i32; 5] = [0i32; 5]
+    let ok = GfxBridge.glyph(font, px, glyph, sub, mut fe.scratch_glyph, mut m)
+    let cnt = if ok == 1i32 { (m[0u64] * m[1u64]).to_u64() } else { 0u64 }
+    let pix: Vec<u32> = Vec.with_capacity(cnt)
+    for i in 0..cnt { pix.push(fe.scratch_glyph[i]) }
+    if fe.glyphs.len() > 4096u64 { fe.glyphs.clear() }
+    fe.glyphs.insert(k, GlyphEntry { w: m[0u64], h: m[1u64], left: m[2u64], top: m[3u64], colour: m[4u64] == 1i32, pix: move pix })
     .Some(k)
 }
 
@@ -235,8 +235,7 @@ priv fn blend_aa(dst: u32, src_rgb: u32, alpha: u32) -> u32 {
     (oa << 24u32) | (or_ << 16u32) | (og << 8u32) | ob
 }
 
-/// Renders anti-aliased UTF-8 text into `fb` using FreeType2 glyphs (with clip rect).
-/// Returns pixels touched, or 0 if no system font was available (allowing 5x7 fallback).
+/// Draws one line of text with its top left corner at (x, y). Returns pixels touched.
 pub fn FontEngine.draw_text_aa(
     mut fe: FontEngine,
     mut fb: [u32],
@@ -244,124 +243,134 @@ pub fn FontEngine.draw_text_aa(
     fb_h: i32,
     x: i32,
     y: i32,
-    max_w: i32,
     family: str,
     px_size: i32,
-    bold: bool,
+    weight: i32,
     text: str,
     argb: u32,
     clip: osmund_shell.layout.Rect,
 ) -> u64 needs { GfxBridge } {
-    fe.ensure_defaults()
-    let fpath = if !family.is_empty() {
-        fe.resolve_font(family, bold, false)
-    } else if bold {
-        fe.resolve_font("sans-serif", true, false)
-    } else {
-        fe.default_sans.clone()
-    }
-    if fpath.is_empty() { return 0u64 }
-
     let base_a = (argb >> 24u32) & 0xFFu32
-    if base_a == 0u32 { return 0u64 }
+    let x0 = std.num.max(clip.x, 0i32)
+    let y0 = std.num.max(clip.y, 0i32)
+    let x1 = std.num.min(clip.x + clip.w, fb_w)
+    let y1 = std.num.min(clip.y + clip.h, fb_h)
+    if base_a == 0u32 || x1 <= x0 || y1 <= y0 { return 0u64 }
 
-    let clip_x0 = std.num.max(clip.x, 0i32)
-    let clip_y0 = std.num.max(clip.y, 0i32)
-    let clip_x1 = std.num.min(clip.x + clip.w, fb_w)
-    let clip_y1 = std.num.min(clip.y + clip.h, fb_h)
-    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 { return 0u64 }
-
-    let pen_x = x
-    let baseline_y = y + (px_size * 85i32 / 100i32)
-    let limit_x = if max_w > 0i32 { x + max_w } else { clip_x1 }
-    let bytes: [u8] = text
-    let pos: u64 = 0u64
+    let lk = fe.shape_line(family, px_size, weight, text)
+    let (ascent, count) = match fe.lines.get_view(lk) {
+        .Some(l) => (l.ascent, l.glyphs.len() / 4u64)
+        .None => (0i32, 0u64)
+    }
     let painted: u64 = 0u64
     let w_u = fb_w.to_u64()
-
-    while pos < bytes.len() && pen_x < limit_x {
-        let dec = decode_utf8_at(bytes, pos)
-        let cp = dec.0
-        pos = dec.1
-        if cp == 10u32 {
-            pen_x = x
-            baseline_y += px_size + 4i32
-            continue
+    for i in 0..count {
+        let font: i32 = 0i32
+        let glyph: i32 = 0i32
+        let gx: i32 = 0i32
+        let gy: i32 = 0i32
+        if fe.lines.get_view(lk) is .Some(l) {
+            font = l.glyphs[i * 4u64]
+            glyph = l.glyphs[i * 4u64 + 1u64]
+            gx = l.glyphs[i * 4u64 + 2u64] + 8i32
+            gy = l.glyphs[i * 4u64 + 3u64]
         }
-        if cp == 13u32 { continue }
-        let gk_opt = fe.fetch_glyph(fpath, px_size, cp)
-        let .Some(gk) = gk_opt else {
-            pen_x += std.num.max(px_size / 2i32, 4i32)
-            continue
-        }
-        if fe.glyph_cache.get_view(gk) is .Some(g) {
-            let gx0 = pen_x + g.bearing_x
-            let gy0 = baseline_y - g.bearing_y
-            let gw = g.w
-            let gh = g.h
-            if gw > 0i32 && gh > 0i32 && g.alpha.len() >= (gw * gh).to_u64() {
-                for ry in 0..gh {
-                    let py = gy0 + ry
-                    if py < clip_y0 || py >= clip_y1 { continue }
-                    let row_off = py.to_u64() * w_u
-                    let g_off = (ry * gw).to_u64()
-                    for rx in 0..gw {
-                        let px = gx0 + rx
-                        if px < clip_x0 || px >= clip_x1 || px >= limit_x { continue }
-                        let ga = g.alpha[g_off + rx.to_u64()].to_u32()
-                        if ga == 0u32 { continue }
-                        let eff_a = (ga * base_a + 128u32) >> 8u32
-                        let idx = row_off + px.to_u64()
-                        fb[idx] = blend_aa(fb[idx], argb, eff_a)
-                        painted += 1u64
-                    }
+        let pen = x + (gx >> 6i32)
+        let .Some(k) = fe.fetch_glyph(font, px_size, glyph.to_u32(), (gx & 63i32) >> 4i32) else { continue }
+        let .Some(g) = fe.glyphs.get_view(k) else { continue }
+        if g.w <= 0i32 || g.h <= 0i32 { continue }
+        let left = pen + g.left
+        let top = y + ascent - g.top - ((gy + 32i32) >> 6i32)
+        for ry in std.num.max(y0 - top, 0i32)..std.num.min(y1 - top, g.h) {
+            let row = (top + ry).to_u64() * w_u
+            let src = (ry * g.w).to_u64()
+            for rx in std.num.max(x0 - left, 0i32)..std.num.min(x1 - left, g.w) {
+                let v = g.pix[src + rx.to_u64()]
+                if v == 0u32 { continue }
+                let di = row + (left + rx).to_u64()
+                if g.colour {
+                    fb[di] = blend_aa(fb[di], v, (((v >> 24u32) & 0xFFu32) * base_a + 127u32) / 255u32)
+                } else {
+                    fb[di] = blend_aa(fb[di], argb, (v * base_a + 127u32) / 255u32)
                 }
+                painted += 1u64
             }
-            pen_x += g.advance_x
         }
     }
     painted
 }
 
-/// Loads & caches a PNG or SVG image from disk (strip `file://` if present) as ARGB8888 pixels.
+@inline
+priv fn image_key(source: str, w: i32, h: i32) -> u64 { mix(mix(fnv1a_str(source), w.to_u64()), h.to_u64()) }
+
+/// Makes a picture smaller, each new pixel the average of the old ones under it.
+priv fn shrink(src: [u32], sw: i32, sh: i32, w: i32, h: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity((w * h).to_u64())
+    for y in 0..h {
+        let y0 = y * sh / h
+        let y1 = std.num.max((y + 1i32) * sh / h, y0 + 1i32)
+        for x in 0..w {
+            let x0 = x * sw / w
+            let x1 = std.num.max((x + 1i32) * sw / w, x0 + 1i32)
+            let a: u32 = 0u32
+            let r: u32 = 0u32
+            let g: u32 = 0u32
+            let b: u32 = 0u32
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let v = src[(yy * sw + xx).to_u64()]
+                    let va = v >> 24u32
+                    a += va
+                    r += ((v >> 16u32) & 255u32) * va / 16u32
+                    g += ((v >> 8u32) & 255u32) * va / 16u32
+                    b += (v & 255u32) * va / 16u32
+                }
+            }
+            if a < 16u32 { out.push(0u32); continue }
+            let n = ((y1 - y0) * (x1 - x0)).to_u32()
+            let k = a / 16u32
+            out.push((a / n << 24u32) | (std.num.min(r / k, 255u32) << 16u32) | (std.num.min(g / k, 255u32) << 8u32) | std.num.min(b / k, 255u32))
+        }
+    }
+    out
+}
+
+/// Gets a PNG or SVG file ready to draw at (target_w, target_h).
 pub fn FontEngine.load_image(mut fe: FontEngine, raw_source: str, target_w: i32, target_h: i32) -> bool needs { GfxBridge, std.sys.Fs } {
     if raw_source.is_empty() { return false }
-    let clean = if raw_source.starts_with("file://") {
-        raw_source[7u64..raw_source.len()].clone()
-    } else { raw_source.clone() }
-    if fe.image_cache.contains(clean) { return true }
-    if !(std.sys.Fs.exists(clean) ?? false) { return false }
-
-    if clean.ends_with(".png") || clean.ends_with(".PNG") {
-        let cap: u64 = 1048576u64 // up to 1024x1024 icon/image
-        if fe.scratch_png.len() < cap {
-            fe.scratch_png = Vec.filled(cap, 0u32)
-        }
-        let dims: [i32; 2] = [0i32; 2]
-        let pb: [u8] = clean
-        let count = GfxBridge.load_png(pb, mut fe.scratch_png, mut dims)
-        if count > 0u32 && dims[0u64] > 0i32 && dims[1u64] > 0i32 {
-            let pix: Vec<u32> = Vec.with_capacity(count.to_u64())
-            for i in 0..count.to_u64() { pix.push(fe.scratch_png[i]) }
-            fe.image_cache.insert(move clean, DecodedImage { width: dims[0u64], height: dims[1u64], pixels: move pix })
-            return true
-        }
-        return false
-    }
-
+    let k = image_key(raw_source, target_w, target_h)
+    if fe.images.get_view(k) is .Some(img) { return img.width > 0i32 }
+    let clean = if raw_source.starts_with("file://") { raw_source[7u64..raw_source.len()].clone() } else { raw_source.clone() }
+    let cap: u64 = 1048576u64 // up to 1024x1024
+    if fe.scratch_png.len() < cap { fe.scratch_png = Vec.filled(cap, 0u32) }
+    let pb: [u8] = clean
+    let w = std.num.clamp(if target_w > 0i32 { target_w } else { 32i32 }, 1i32, 1024i32)
+    let h = std.num.clamp(if target_h > 0i32 { target_h } else { 32i32 }, 1i32, 1024i32)
+    let img = DecodedImage { width: 0i32, height: 0i32, pixels: Vec.new() }
     if clean.ends_with(".svg") || clean.ends_with(".SVG") {
-        try {
-            let svg_txt = std.sys.Fs.read_text(clean)?
-            let rw = std.num.clamp(if target_w > 0i32 { target_w } else { 32i32 }, 8i32, 256i32)
-            let rh = std.num.clamp(if target_h > 0i32 { target_h } else { 32i32 }, 8i32, 256i32)
-            let pix = osmund_shell.canvas.rasterize_svg(svg_txt, rw, rh, 0xFFE6EDF3u32)
-            fe.image_cache.insert(move clean, DecodedImage { width: rw, height: rh, pixels: move pix })
-            return true
-        } catch {
-            _ => { return false }
+        if GfxBridge.load_svg(pb, w, h, mut fe.scratch_png) > 0u32 {
+            img = DecodedImage { width: w, height: h, pixels: fe.scratch_png[0u64..(w * h).to_u64()].to_vec() }
+        } else {
+            let text: Option<str> = try std.sys.Fs.read_text(clean)
+            if move text is .Some(t) {
+                img = DecodedImage { width: w, height: h, pixels: osmund_shell.canvas.rasterize_svg(t, w, h, 0xFFE6EDF3u32) }
+            }
+        }
+    } else {
+        let dims: [i32; 2] = [0i32; 2]
+        if GfxBridge.load_png(pb, mut fe.scratch_png, mut dims) > 0u32 {
+            let sw = dims[0u64]
+            let sh = dims[1u64]
+            let all = fe.scratch_png[0u64..(sw * sh).to_u64()]
+            img = if w < sw && h < sh { DecodedImage { width: w, height: h, pixels: shrink(all, sw, sh, w, h) } }
+                else { DecodedImage { width: sw, height: sh, pixels: all.to_vec() } }
         }
     }
-    false
+    let ok = img.width > 0i32
+    // A file that can't be shown is remembered too, so it isn't tried again every frame
+    if fe.images.len() > 512u64 { fe.images.clear() }
+    fe.images.insert(k, move img)
+    ok
 }
 
 /// Blits a previously cached image scaled cleanly into `(x, y, w, h)` with nearest/bilinear sampling.
@@ -379,10 +388,7 @@ pub fn FontEngine.blit_image(
     clip: osmund_shell.layout.Rect,
 ) -> u64 {
     if w <= 0i32 || h <= 0i32 || opacity_u8 == 0u32 { return 0u64 }
-    let clean = if raw_source.starts_with("file://") {
-        raw_source[7u64..raw_source.len()].clone()
-    } else { raw_source.clone() }
-    let .Some(img) = fe.image_cache.get_view(clean) else { return 0u64 }
+    let .Some(img) = fe.images.get_view(image_key(raw_source, w, h)) else { return 0u64 }
     if img.width <= 0i32 || img.height <= 0i32 || img.pixels.len() == 0u64 { return 0u64 }
 
     let x0 = std.num.max(std.num.max(x, 0i32), clip.x)
@@ -415,18 +421,22 @@ pub fn FontEngine.blit_image(
     painted
 }
 
-test "FontEngine resolves system font, measures UTF-8 text, and rasterizes anti-aliased glyphs" {
+test "text is measured, cut, broken into lines and drawn" {
     provide { GfxBridge } {
         let fe = FontEngine.new()
-        let fpath = fe.resolve_font("sans-serif", false, false)
-        if fpath.is_empty() { return }
-        let m = fe.measure_text("sans-serif", 16i32, false, "OSmund Shell")
-        assert m.0 > 40i32
-        assert m.1 >= 14i32
+        if fe.open_font("Inter", 400i32) < 0i32 { return }
+        let (w, h, _a, _d) = fe.measure_text("Inter", 16i32, 400i32, "OSmund Shell")
+        assert w > 40i32 && h >= 14i32
+        // Heavier letters are wider
+        assert fe.measure_text("Inter", 16i32, 700i32, "OSmund Shell").0 > w
+        let cut = fe.elide("Inter", 16i32, 400i32, "OSmund Shell", w - 20i32, 1i32)
+        assert cut.starts_with("OSm") && cut.ends_with("…")
+        assert fe.measure_text("Inter", 16i32, 400i32, cut).0 <= w - 20i32
+        assert fe.break_lines("Inter", 16i32, 400i32, "OSmund Shell\nis ours", w - 20i32, 1i32).len() == 3u64
 
         let fb: Vec<u32> = Vec.filled((200u64 * 40u64), 0xFF040B1Cu32)
         let clip = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: 200i32, h: 40i32 }
-        let n = fe.draw_text_aa(mut fb, 200i32, 40i32, 4i32, 4i32, 190i32, "sans-serif", 16i32, false, "OSmund", 0xFFF8FAFCu32, clip)
+        let n = fe.draw_text_aa(mut fb, 200i32, 40i32, 4i32, 4i32, "Inter", 16i32, 400i32, "OSmund", 0xFFF8FAFCu32, clip)
         assert n > 50u64
     }
 }

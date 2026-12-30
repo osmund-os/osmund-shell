@@ -102,6 +102,7 @@ pub extern service WaylandClient {
         height: i32,
         exclusive_zone: i32,
         kb_interactivity: u32,
+        margins_trbl: [i32],
     ) = "oss_update_layer_props"
     fn set_input_region(ctx: OssCtx, surface_id: u32, passthrough: u32, rects_xywh: [i32]) = "oss_set_input_region"
     fn commit_frame(

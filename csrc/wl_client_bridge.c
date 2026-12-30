@@ -774,7 +774,8 @@ void oss_destroy_surface(OssContext *ctx, uint32_t surface_id) {
 }
 
 void oss_update_layer_props(OssContext *ctx, uint32_t surface_id, uint32_t layer, uint32_t anchors,
-                            int32_t width, int32_t height, int32_t exclusive_zone, uint32_t kb_interactivity) {
+                            int32_t width, int32_t height, int32_t exclusive_zone, uint32_t kb_interactivity,
+                            const int32_t *margins, size_t margins_len) {
     OssSurface *s = find_surface(ctx, surface_id);
     if (!s || !s->is_layer) return;
     if (width > 0) s->width = width;
@@ -784,6 +785,7 @@ void oss_update_layer_props(OssContext *ctx, uint32_t surface_id, uint32_t layer
     zwlr_layer_surface_v1_set_anchor(s->layer_surf, anchors);
     zwlr_layer_surface_v1_set_size(s->layer_surf, (uint32_t)(width > 0 ? width : 0), (uint32_t)(height > 0 ? height : 0));
     zwlr_layer_surface_v1_set_exclusive_zone(s->layer_surf, exclusive_zone);
+    if (margins && margins_len >= 4) zwlr_layer_surface_v1_set_margin(s->layer_surf, margins[0], margins[1], margins[2], margins[3]);
     zwlr_layer_surface_v1_set_keyboard_interactivity(s->layer_surf, kb_interactivity);
     wl_surface_commit(s->wl_surf);
 }

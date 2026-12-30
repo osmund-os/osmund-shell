@@ -321,9 +321,10 @@ priv fn Parser.parse_assign_expr(mut p: Parser) -> u32 {
         let _ = p.advance() // (
         let params: Vec<str> = Vec.new()
         while !p.at(.RParen) && !p.at(.Eof) {
-            let _ = p.eat(.Spread)
+            // `...rest` keeps its dots, so a call knows to gather what is left into it
+            let rest = p.eat(.Spread)
             if p.at(.Ident) {
-                params.push(p.text().to_owned())
+                params.push(if rest { "...${p.text()}" } else { p.text().to_owned() })
                 let _ = p.advance()
             } else {
                 let _ = p.advance()
@@ -676,9 +677,10 @@ priv fn Parser.parse_param_list(mut p: Parser) -> Vec<str> {
     let params: Vec<str> = Vec.new()
     let _ = p.eat(.LParen)
     while !p.at(.RParen) && !p.at(.Eof) {
-        let _ = p.eat(.Spread)
+        // `...rest` keeps its dots, so a call knows to gather what is left into it
+        let rest = p.eat(.Spread)
         if p.at(.Ident) {
-            params.push(p.text().to_owned())
+            params.push(if rest { "...${p.text()}" } else { p.text().to_owned() })
             let _ = p.advance()
         } else {
             let _ = p.advance()

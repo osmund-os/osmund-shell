@@ -306,8 +306,9 @@ void oss_destroy_surface(OssContext *ctx, uint32_t surface_id) {
 }
 
 void oss_update_layer_props(OssContext *ctx, uint32_t surface_id, uint32_t layer, uint32_t anchors,
-                            int32_t width, int32_t height, int32_t exclusive_zone, uint32_t kb_interactivity) {
-    (void)layer; (void)anchors; (void)exclusive_zone; (void)kb_interactivity;
+                            int32_t width, int32_t height, int32_t exclusive_zone, uint32_t kb_interactivity,
+                            const int32_t *margins, size_t margins_len) {
+    (void)layer; (void)anchors; (void)exclusive_zone; (void)kb_interactivity; (void)margins; (void)margins_len;
     OssWinSurface *s = find_surf(ctx, surface_id);
     if (!s) return;
     if (width > 0) s->width = width;

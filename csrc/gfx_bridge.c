@@ -1,222 +1,25 @@
 #include "gfx_bridge.h"
 
+#include <dlfcn.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 #include <fontconfig/fontconfig.h>
 #include <png.h>
 
-#define MAX_CACHED_FACES 16
-
-typedef struct {
-    char path[256];
-    FT_Face face;
-    int32_t cur_px;
-} CachedFace;
-
 static FT_Library g_ft = NULL;
 static int g_fc_inited = 0;
-static CachedFace g_faces[MAX_CACHED_FACES];
-static int g_face_count = 0;
 
 static int ensure_ft(void) {
     if (g_ft) return 1;
     if (FT_Init_FreeType(&g_ft) != 0) {
         g_ft = NULL;
         return 0;
-    }
-    return 1;
-}
-
-static FT_Face get_face(const char *path, int32_t px_size) {
-    if (!path || !path[0] || !ensure_ft()) return NULL;
-    if (px_size < 6) px_size = 6;
-    if (px_size > 160) px_size = 160;
-
-    for (int i = 0; i < g_face_count; i++) {
-        if (strcmp(g_faces[i].path, path) == 0) {
-            if (g_faces[i].cur_px != px_size) {
-                FT_Set_Pixel_Sizes(g_faces[i].face, 0, (FT_UInt)px_size);
-                g_faces[i].cur_px = px_size;
-            }
-            return g_faces[i].face;
-        }
-    }
-
-    FT_Face face = NULL;
-    if (FT_New_Face(g_ft, path, 0, &face) != 0) {
-        return NULL;
-    }
-    FT_Set_Pixel_Sizes(face, 0, (FT_UInt)px_size);
-
-    int slot = g_face_count;
-    if (slot >= MAX_CACHED_FACES) {
-        slot = MAX_CACHED_FACES - 1;
-        if (g_faces[slot].face) FT_Done_Face(g_faces[slot].face);
-    } else {
-        g_face_count++;
-    }
-    snprintf(g_faces[slot].path, sizeof(g_faces[slot].path), "%s", path);
-    g_faces[slot].face = face;
-    g_faces[slot].cur_px = px_size;
-    return face;
-}
-
-uint32_t oss_gfx_font_resolve(
-    const uint8_t *family, size_t family_len,
-    int32_t weight, int32_t italic,
-    uint8_t *out_path, size_t out_cap
-) {
-    if (!out_path || out_cap < 2) return 0;
-
-    /* Fast path: probe common system TrueType fonts via access() before invoking
-     * Fontconfig's ~3 MB / ~5 ms global font-cache scan on every default boot. */
-    if (!italic) {
-        int is_default_sans = (family == NULL || family_len == 0);
-        int is_mono = 0;
-        if (family && family_len > 0) {
-            if ((family_len == 10 && memcmp(family, "sans-serif", 10) == 0) ||
-                (family_len == 5 && memcmp(family, "Inter", 5) == 0) ||
-                (family_len == 11 && memcmp(family, "DejaVu Sans", 11) == 0)) {
-                is_default_sans = 1;
-            } else if ((family_len == 9 && memcmp(family, "monospace", 9) == 0) ||
-                       (family_len == 14 && memcmp(family, "JetBrains Mono", 14) == 0) ||
-                       (family_len == 16 && memcmp(family, "DejaVu Sans Mono", 16) == 0)) {
-                is_mono = 1;
-            }
-        }
-        if (is_default_sans || is_mono) {
-            static const char *const k_sans_reg[] = {
-                "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-                NULL
-            };
-            static const char *const k_sans_bold[] = {
-                "/usr/share/fonts/truetype/inter/Inter-Bold.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-                NULL
-            };
-            static const char *const k_mono_reg[] = {
-                "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
-                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
-                NULL
-            };
-            const char *const *list = is_mono ? k_mono_reg : (weight >= 600 ? k_sans_bold : k_sans_reg);
-            for (int i = 0; list[i] != NULL; i++) {
-                if (access(list[i], R_OK) == 0) {
-                    size_t len = strlen(list[i]);
-                    if (len >= out_cap) len = out_cap - 1;
-                    memcpy(out_path, list[i], len);
-                    out_path[len] = '\0';
-                    return (uint32_t)len;
-                }
-            }
-        }
-    }
-
-    if (!g_fc_inited) {
-        FcInit();
-        g_fc_inited = 1;
-    }
-
-    char fam_buf[128];
-    if (family && family_len > 0) {
-        uint32_t n = family_len < sizeof(fam_buf) - 1 ? family_len : (uint32_t)(sizeof(fam_buf) - 1);
-        memcpy(fam_buf, family, n);
-        fam_buf[n] = '\0';
-    } else {
-        snprintf(fam_buf, sizeof(fam_buf), "sans-serif");
-    }
-
-    FcPattern *pat = FcNameParse((const FcChar8 *)fam_buf);
-    if (!pat) return 0;
-
-    int fc_weight = FC_WEIGHT_REGULAR;
-    if (weight >= 700) fc_weight = FC_WEIGHT_BOLD;
-    else if (weight >= 600) fc_weight = FC_WEIGHT_SEMIBOLD;
-    else if (weight >= 500) fc_weight = FC_WEIGHT_MEDIUM;
-    else if (weight > 0 && weight <= 300) fc_weight = FC_WEIGHT_LIGHT;
-    FcPatternAddInteger(pat, FC_WEIGHT, fc_weight);
-    FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
-
-    FcConfigSubstitute(NULL, pat, FcMatchPattern);
-    FcDefaultSubstitute(pat);
-
-    FcResult res = FcResultNoMatch;
-    FcPattern *match = FcFontMatch(NULL, pat, &res);
-    uint32_t len = 0;
-    if (match) {
-        FcChar8 *file = NULL;
-        if (FcPatternGetString(match, FC_FILE, 0, &file) == FcResultMatch && file) {
-            size_t flen = strlen((const char *)file);
-            if (flen > 0 && flen < out_cap) {
-                memcpy(out_path, file, flen);
-                out_path[flen] = '\0';
-                len = (uint32_t)flen;
-            }
-        }
-        FcPatternDestroy(match);
-    }
-    FcPatternDestroy(pat);
-    return len;
-}
-
-int32_t oss_gfx_glyph_render(
-    const uint8_t *font_path, size_t path_len,
-    int32_t px_size, uint32_t codepoint,
-    uint8_t *out_alpha, size_t out_cap,
-    int32_t *out_metrics, size_t metrics_len
-) {
-    if (!font_path || path_len == 0 || !out_metrics || metrics_len < 6) return 0;
-    char pbuf[256];
-    uint32_t n = path_len < sizeof(pbuf) - 1 ? path_len : (uint32_t)(sizeof(pbuf) - 1);
-    memcpy(pbuf, font_path, n);
-    pbuf[n] = '\0';
-
-    FT_Face face = get_face(pbuf, px_size);
-    if (!face) return 0;
-
-    FT_UInt gidx = FT_Get_Char_Index(face, codepoint);
-    if (gidx == 0 && codepoint != 32) {
-        return 0;
-    }
-    if (FT_Load_Glyph(face, gidx, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) != 0) {
-        return 0;
-    }
-    FT_GlyphSlot slot = face->glyph;
-    FT_Bitmap *bmp = &slot->bitmap;
-    int32_t bw = (int32_t)bmp->width;
-    int32_t bh = (int32_t)bmp->rows;
-    int32_t bx = slot->bitmap_left;
-    int32_t by = slot->bitmap_top;
-    int32_t adv = (int32_t)((slot->advance.x + 32) >> 6);
-    int32_t lh = (int32_t)((face->size->metrics.height + 32) >> 6);
-    if (lh < px_size) lh = px_size;
-
-    out_metrics[0] = bw;
-    out_metrics[1] = bh;
-    out_metrics[2] = bx;
-    out_metrics[3] = by;
-    out_metrics[4] = adv;
-    out_metrics[5] = lh;
-
-    uint32_t needed = (uint32_t)(bw * bh);
-    if (needed > 0 && out_alpha && needed <= out_cap && bmp->buffer) {
-        int pitch = bmp->pitch;
-        for (int32_t y = 0; y < bh; y++) {
-            const uint8_t *src = (pitch >= 0)
-                ? (bmp->buffer + y * pitch)
-                : (bmp->buffer + (bh - 1 - y) * (-pitch));
-            memcpy(out_alpha + (uint32_t)(y * bw), src, (size_t)bw);
-        }
     }
     return 1;
 }
@@ -243,40 +46,269 @@ static uint32_t decode_utf8_next(const uint8_t *s, uint32_t len, uint32_t *pos) 
     return 0xFFFD;
 }
 
-int32_t oss_gfx_text_measure(
-    const uint8_t *font_path, size_t path_len,
-    int32_t px_size,
-    const uint8_t *utf8, size_t utf8_len,
-    int32_t *out_metrics, size_t metrics_len
-) {
-    if (!font_path || path_len == 0 || !out_metrics || metrics_len < 4) return 0;
-    char pbuf[256];
-    uint32_t n = path_len < sizeof(pbuf) - 1 ? path_len : (uint32_t)(sizeof(pbuf) - 1);
-    memcpy(pbuf, font_path, n);
-    pbuf[n] = '\0';
+/* ---------------------------------------------------------------------------
+ * Text: a face is opened once and known by number after that. HarfBuzz places
+ * the letters (kerning, joined scripts); without it each letter follows the last.
+ * ------------------------------------------------------------------------- */
 
-    FT_Face face = get_face(pbuf, px_size);
-    if (!face) return 0;
+typedef struct { uint32_t codepoint, mask, cluster, v1, v2; } HbInfo;
+typedef struct { int32_t x_adv, y_adv, x_off, y_off; uint32_t v; } HbPos;
 
-    int32_t pen_x = 0;
-    uint32_t pos = 0;
-    while (pos < utf8_len) {
-        uint32_t cp = decode_utf8_next(utf8, utf8_len, &pos);
-        if (cp == '\n' || cp == '\r') continue;
-        FT_UInt gidx = FT_Get_Char_Index(face, cp);
-        if (FT_Load_Glyph(face, gidx, FT_LOAD_DEFAULT) == 0) {
-            pen_x += (int32_t)((face->glyph->advance.x + 32) >> 6);
+static struct {
+    int tried, ok;
+    void *(*blob_from_file)(const char *);
+    void *(*face_create)(void *, unsigned);
+    void *(*font_create)(void *);
+    void (*font_set_scale)(void *, int, int);
+    void *(*buffer_create)(void);
+    void (*buffer_reset)(void *);
+    void (*buffer_add_utf8)(void *, const char *, int, unsigned, int);
+    void (*buffer_guess)(void *);
+    void (*shape)(void *, void *, const void *, unsigned);
+    HbInfo *(*infos)(void *, unsigned *);
+    HbPos *(*positions)(void *, unsigned *);
+    void *buf;
+} g_hb;
+
+static int hb_ready(void) {
+    if (g_hb.tried) return g_hb.ok;
+    g_hb.tried = 1;
+    void *h = dlopen("libharfbuzz.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (!h) return 0;
+#define HB(field, name) do { *(void **)(&g_hb.field) = dlsym(h, name); if (!g_hb.field) return 0; } while (0)
+    HB(blob_from_file, "hb_blob_create_from_file");
+    HB(face_create, "hb_face_create");
+    HB(font_create, "hb_font_create");
+    HB(font_set_scale, "hb_font_set_scale");
+    HB(buffer_create, "hb_buffer_create");
+    HB(buffer_reset, "hb_buffer_reset");
+    HB(buffer_add_utf8, "hb_buffer_add_utf8");
+    HB(buffer_guess, "hb_buffer_guess_segment_properties");
+    HB(shape, "hb_shape");
+    HB(infos, "hb_buffer_get_glyph_infos");
+    HB(positions, "hb_buffer_get_glyph_positions");
+#undef HB
+    g_hb.buf = g_hb.buffer_create();
+    g_hb.ok = g_hb.buf != NULL;
+    return g_hb.ok;
+}
+
+#define MAX_FONTS 48
+typedef struct { char path[256]; int index; FT_Face face; void *hb; int32_t px; } Font;
+typedef struct { char family[64]; int32_t weight, italic, font; } FontAsk;
+typedef struct { uint32_t cp; int32_t weight, font; } CharAsk;
+static Font g_fonts[MAX_FONTS];
+static int g_font_n = 0;
+static FontAsk g_asks[64];
+static int g_ask_n = 0;
+static CharAsk g_chars[512];
+
+static int font_from_file(const char *path, int index) {
+    for (int i = 0; i < g_font_n; i++)
+        if (g_fonts[i].index == index && strcmp(g_fonts[i].path, path) == 0) return i;
+    if (g_font_n >= MAX_FONTS || strlen(path) >= sizeof(g_fonts[0].path) || !ensure_ft()) return -1;
+    FT_Face face;
+    if (FT_New_Face(g_ft, path, index, &face) != 0) return -1;
+    Font *f = &g_fonts[g_font_n];
+    memset(f, 0, sizeof(*f));
+    strcpy(f->path, path);
+    f->index = index;
+    f->face = face;
+    return g_font_n++;
+}
+
+static int fc_weight_of(int32_t w) {
+    return w >= 800 ? FC_WEIGHT_EXTRABOLD : w >= 700 ? FC_WEIGHT_BOLD : w >= 600 ? FC_WEIGHT_SEMIBOLD
+         : w >= 500 ? FC_WEIGHT_MEDIUM : w >= 400 ? FC_WEIGHT_REGULAR : w >= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_THIN;
+}
+
+/* cp != 0: a font that has this letter, whatever the family */
+static int font_from_fc(const char *family, int32_t weight, int32_t italic, uint32_t cp) {
+    if (!g_fc_inited) { FcInit(); g_fc_inited = 1; }
+    FcPattern *pat = FcPatternCreate();
+    if (!pat) return -1;
+    if (family && family[0]) FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)family);
+    FcPatternAddInteger(pat, FC_WEIGHT, fc_weight_of(weight));
+    FcPatternAddInteger(pat, FC_SLANT, italic ? FC_SLANT_ITALIC : FC_SLANT_ROMAN);
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    if (cp) {
+        FcCharSet *cs = FcCharSetCreate();
+        FcCharSetAddChar(cs, cp);
+        FcPatternAddCharSet(pat, FC_CHARSET, cs);
+        FcCharSetDestroy(cs);
+    }
+    FcConfigSubstitute(NULL, pat, FcMatchPattern);
+    FcDefaultSubstitute(pat);
+    FcResult res;
+    FcPattern *m = FcFontMatch(NULL, pat, &res);
+    int id = -1;
+    if (m) {
+        FcChar8 *file = NULL;
+        int index = 0;
+        FcPatternGetInteger(m, FC_INDEX, 0, &index);
+        if (FcPatternGetString(m, FC_FILE, 0, &file) == FcResultMatch) id = font_from_file((const char *)file, index);
+        FcPatternDestroy(m);
+    }
+    FcPatternDestroy(pat);
+    return id;
+}
+
+int32_t oss_gfx_font_open(const uint8_t *family, size_t family_len, int32_t weight, int32_t italic) {
+    char fam[64] = "sans-serif";
+    if (family_len >= sizeof(fam)) family_len = sizeof(fam) - 1;
+    if (family_len > 0) { memcpy(fam, family, family_len); fam[family_len] = '\0'; }
+    for (int i = 0; i < g_ask_n; i++)
+        if (g_asks[i].weight == weight && g_asks[i].italic == italic && strcmp(g_asks[i].family, fam) == 0) return g_asks[i].font;
+
+    int id = -1;
+    /* OSmund's own two fonts are opened where Ubuntu puts them, which saves the
+     * font list (about 3 MB and 5 ms) when nothing else is needed. */
+    int inter = strcmp(fam, "Inter") == 0, mono = strcmp(fam, "JetBrains Mono") == 0;
+    if (!italic && (inter || mono)) {
+        const char *w = weight >= 800 ? "ExtraBold" : weight >= 700 ? "Bold" : weight >= 600 ? "SemiBold"
+                      : weight >= 500 ? "Medium" : weight >= 400 ? "Regular" : "Light";
+        char p[160];
+        snprintf(p, sizeof(p), inter ? "/usr/share/fonts/opentype/inter/Inter-%s.otf"
+                                     : "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-%s.ttf", w);
+        if (access(p, R_OK) == 0) id = font_from_file(p, 0);
+    }
+    if (id < 0) id = font_from_fc(fam, weight, italic, 0);
+    if (g_ask_n < 64) {
+        FontAsk *a = &g_asks[g_ask_n++];
+        strcpy(a->family, fam);
+        a->weight = weight; a->italic = italic; a->font = id;
+    }
+    return id;
+}
+
+static int font_for_char(int font, int32_t weight, uint32_t cp) {
+    if (FT_Get_Char_Index(g_fonts[font].face, cp) != 0) return font;
+    CharAsk *c = &g_chars[(cp * 2654435761u + (uint32_t)weight) >> 23];
+    if (c->cp != cp || c->weight != weight) {
+        c->cp = cp; c->weight = weight;
+        c->font = font_from_fc(g_fonts[font].face->family_name, weight, 0, cp);
+        if (c->font >= 0 && FT_Get_Char_Index(g_fonts[c->font].face, cp) == 0) c->font = -1;
+    }
+    return c->font >= 0 ? c->font : font;
+}
+
+static void font_size(Font *f, int32_t px) {
+    if (f->px == px) return;
+    f->px = px;
+    if (FT_IS_SCALABLE(f->face)) { FT_Set_Pixel_Sizes(f->face, 0, (FT_UInt)px); return; }
+    /* Picture fonts (emoji) come in fixed sizes: take the biggest and scale it when drawn */
+    int best = 0;
+    for (int i = 1; i < f->face->num_fixed_sizes; i++)
+        if (f->face->available_sizes[i].y_ppem > f->face->available_sizes[best].y_ppem) best = i;
+    if (f->face->num_fixed_sizes > 0) FT_Select_Size(f->face, best);
+}
+
+static int joins_last(uint32_t cp) {   /* stays in the font of the letter before it */
+    return cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0x300 && cp <= 0x36F) || (cp >= 0x1F3FB && cp <= 0x1F3FF);
+}
+
+/* out: 4 numbers a glyph (font, glyph, x, y), positions in 1/64 px.
+ * metrics: width (1/64 px), height, ascent, descent. Returns the number of glyphs. */
+int32_t oss_gfx_shape(int32_t font, int32_t px, int32_t weight, const uint8_t *utf8, size_t len,
+                      int32_t *out, size_t out_cap, int32_t *metrics, size_t metrics_len) {
+    if (font < 0 || font >= g_font_n || px <= 0 || metrics_len < 4) return -1;
+    FT_Face base = g_fonts[font].face;
+    double up = FT_IS_SCALABLE(base) && base->units_per_EM ? (double)px / base->units_per_EM : 0;
+    metrics[2] = up > 0 ? (int32_t)(base->ascender * up + 0.5) : px;
+    metrics[1] = up > 0 ? (int32_t)ceil((base->ascender - base->descender) * up - 1e-6) : px * 5 / 4;
+    metrics[3] = metrics[1] - metrics[2];
+
+    int32_t n = 0, pen = 0;
+    uint32_t pos = 0, total = (uint32_t)len;
+    while (pos < total) {
+        uint32_t start = pos, at = pos;
+        int run = -1;
+        while (at < total) {
+            uint32_t next = at, cp = decode_utf8_next(utf8, total, &next);
+            int f = (run >= 0 && joins_last(cp)) ? run : font_for_char(font, weight, cp);
+            if (run >= 0 && f != run) break;
+            run = f;
+            at = next;
+        }
+        pos = at;
+        Font *f = &g_fonts[run];
+        double fixed = 0;                         /* scale for picture fonts */
+        if (!FT_IS_SCALABLE(f->face)) { font_size(f, px); fixed = f->face->size->metrics.y_ppem ? (double)px / f->face->size->metrics.y_ppem : 1; }
+        if (hb_ready() && fixed == 0) {
+            if (!f->hb) f->hb = g_hb.font_create(g_hb.face_create(g_hb.blob_from_file(f->path), (unsigned)f->index));
+            g_hb.font_set_scale(f->hb, px * 64, px * 64);
+            g_hb.buffer_reset(g_hb.buf);
+            g_hb.buffer_add_utf8(g_hb.buf, (const char *)utf8, (int)total, start, (int)(at - start));
+            g_hb.buffer_guess(g_hb.buf);
+            g_hb.shape(f->hb, g_hb.buf, NULL, 0);
+            unsigned cnt = 0;
+            HbInfo *gi = g_hb.infos(g_hb.buf, &cnt);
+            HbPos *gp = g_hb.positions(g_hb.buf, &cnt);
+            for (unsigned i = 0; i < cnt; i++) {
+                if ((size_t)(n + 1) * 4 <= out_cap) {
+                    out[n * 4] = run; out[n * 4 + 1] = (int32_t)gi[i].codepoint;
+                    out[n * 4 + 2] = pen + gp[i].x_off; out[n * 4 + 3] = gp[i].y_off;
+                    n++;
+                }
+                pen += gp[i].x_adv;
+            }
+            continue;
+        }
+        for (uint32_t p = start; p < at;) {
+            uint32_t cp = decode_utf8_next(utf8, total, &p);
+            if (cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F)) continue;
+            FT_UInt g = FT_Get_Char_Index(f->face, cp);
+            if ((size_t)(n + 1) * 4 <= out_cap) { out[n * 4] = run; out[n * 4 + 1] = (int32_t)g; out[n * 4 + 2] = pen; out[n * 4 + 3] = 0; n++; }
+            if (fixed > 0) {
+                if (FT_Load_Glyph(f->face, g, FT_LOAD_DEFAULT) == 0) pen += (int32_t)(f->face->glyph->advance.x * fixed);
+            } else if (FT_Load_Glyph(f->face, g, FT_LOAD_NO_SCALE) == 0) {
+                pen += (int32_t)((double)f->face->glyph->advance.x * px * 64 / f->face->units_per_EM);
+            }
         }
     }
-    int32_t asc = (int32_t)((face->size->metrics.ascender + 32) >> 6);
-    int32_t desc = (int32_t)((-face->size->metrics.descender + 32) >> 6);
-    int32_t lh = (int32_t)((face->size->metrics.height + 32) >> 6);
-    if (lh < px_size) lh = px_size;
+    metrics[0] = pen;
+    return n;
+}
 
-    out_metrics[0] = pen_x;
-    out_metrics[1] = lh;
-    out_metrics[2] = asc;
-    out_metrics[3] = desc;
+/* sub: quarter pixels to the right. metrics: w, h, left, top, colour (1 = out holds ARGB). */
+int32_t oss_gfx_glyph(int32_t font, int32_t px, uint32_t glyph, int32_t sub,
+                      uint32_t *out, size_t out_cap, int32_t *metrics, size_t metrics_len) {
+    if (font < 0 || font >= g_font_n || metrics_len < 5) return 0;
+    Font *f = &g_fonts[font];
+    font_size(f, px);
+    int colour = FT_HAS_COLOR(f->face) && !FT_IS_SCALABLE(f->face);
+    if (FT_Load_Glyph(f->face, glyph, colour ? FT_LOAD_COLOR : FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) return 0;
+    FT_GlyphSlot s = f->face->glyph;
+    if (s->format == FT_GLYPH_FORMAT_OUTLINE && sub) FT_Outline_Translate(&s->outline, sub * 16, 0);
+    if (s->format != FT_GLYPH_FORMAT_BITMAP && FT_Render_Glyph(s, FT_RENDER_MODE_NORMAL) != 0) return 0;
+    FT_Bitmap *b = &s->bitmap;
+    int32_t w = (int32_t)b->width, h = (int32_t)b->rows;
+    if (b->pixel_mode == FT_PIXEL_MODE_BGRA) {
+        double k = f->face->size->metrics.y_ppem ? (double)px / f->face->size->metrics.y_ppem : 1;
+        int32_t ow = (int32_t)(w * k + 0.5), oh = (int32_t)(h * k + 0.5);
+        if (ow < 1 || oh < 1 || (size_t)ow * (size_t)oh > out_cap) return 0;
+        for (int32_t y = 0; y < oh; y++) for (int32_t x = 0; x < ow; x++) {
+            int32_t x0 = x * w / ow, x1 = (x + 1) * w / ow, y0 = y * h / oh, y1 = (y + 1) * h / oh;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (y1 <= y0) y1 = y0 + 1;
+            uint32_t c[4] = {0, 0, 0, 0}, cnt = (uint32_t)((x1 - x0) * (y1 - y0));
+            for (int32_t yy = y0; yy < y1; yy++) for (int32_t xx = x0; xx < x1; xx++) {
+                const uint8_t *p = b->buffer + yy * b->pitch + xx * 4;
+                for (int i = 0; i < 4; i++) c[i] += p[i];
+            }
+            uint32_t a = c[3] / cnt;                  /* FreeType gives colours already times alpha */
+            for (int i = 0; i < 3; i++) { c[i] = c[3] ? c[i] * 255 / c[3] : 0; if (c[i] > 255) c[i] = 255; }
+            out[y * ow + x] = a << 24 | c[2] << 16 | c[1] << 8 | c[0];
+        }
+        metrics[0] = ow; metrics[1] = oh; metrics[2] = (int32_t)(s->bitmap_left * k); metrics[3] = (int32_t)(s->bitmap_top * k + 0.5); metrics[4] = 1;
+        return 1;
+    }
+    if ((size_t)w * (size_t)h > out_cap) return 0;
+    for (int32_t y = 0; y < h; y++) for (int32_t x = 0; x < w; x++) {
+        const uint8_t *row = b->buffer + y * b->pitch;
+        out[y * w + x] = b->pixel_mode == FT_PIXEL_MODE_MONO ? ((row[x >> 3] >> (7 - (x & 7))) & 1 ? 255u : 0u) : row[x];
+    }
+    metrics[0] = w; metrics[1] = h; metrics[2] = s->bitmap_left; metrics[3] = s->bitmap_top; metrics[4] = 0;
     return 1;
 }
 
@@ -362,5 +394,62 @@ uint32_t oss_gfx_load_png(
     fclose(fp);
     out_dims[0] = (int32_t)w;
     out_dims[1] = (int32_t)h;
+    return (uint32_t)(w * h);
+}
+
+/* Drawings (SVG) other programs ship use every corner of the format, so librsvg draws
+ * them when it is there. It is only loaded when the first one is shown. */
+typedef struct { double x, y, w, h; } SvgBox;
+
+uint32_t oss_gfx_load_svg(const uint8_t *path, size_t path_len, int32_t w, int32_t h, uint32_t *out, size_t out_cap) {
+    static struct {
+        int tried;
+        void *(*open)(const char *, void **);
+        int (*draw)(void *, void *, const SvgBox *, void **);
+        void (*unref)(void *);
+        void *(*surface)(unsigned char *, int, int, int, int);
+        void (*flush)(void *);
+        void (*free_surface)(void *);
+        void *(*context)(void *);
+        void (*free_context)(void *);
+    } r;
+    if (!path || path_len == 0 || path_len > 1023 || w < 1 || h < 1 || (size_t)w * (size_t)h > out_cap) return 0;
+    if (!r.tried) {
+        r.tried = 1;
+        void *a = dlopen("librsvg-2.so.2", RTLD_NOW | RTLD_LOCAL), *b = dlopen("libcairo.so.2", RTLD_NOW | RTLD_LOCAL);
+        void *g = dlopen("libgobject-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (a && b && g) {
+            *(void **)&r.draw = dlsym(a, "rsvg_handle_render_document");
+            *(void **)&r.unref = dlsym(g, "g_object_unref");
+            *(void **)&r.surface = dlsym(b, "cairo_image_surface_create_for_data");
+            *(void **)&r.flush = dlsym(b, "cairo_surface_flush");
+            *(void **)&r.free_surface = dlsym(b, "cairo_surface_destroy");
+            *(void **)&r.context = dlsym(b, "cairo_create");
+            *(void **)&r.free_context = dlsym(b, "cairo_destroy");
+            if (r.draw && r.unref && r.surface && r.flush && r.free_surface && r.context && r.free_context)
+                *(void **)&r.open = dlsym(a, "rsvg_handle_new_from_file");
+        }
+    }
+    if (!r.open) return 0;
+    char p[1024];
+    memcpy(p, path, path_len);
+    p[path_len] = '\0';
+    void *err = NULL, *svg = r.open(p, &err);
+    if (!svg) return 0;                       /* the small error record is not worth freeing */
+    memset(out, 0, (size_t)w * (size_t)h * 4);
+    void *surf = r.surface((unsigned char *)out, 0 /* ARGB32 */, w, h, w * 4), *cr = r.context(surf);
+    SvgBox box = { 0, 0, w, h };
+    int ok = r.draw(svg, cr, &box, &err);
+    r.free_context(cr);
+    r.flush(surf);
+    r.free_surface(surf);
+    r.unref(svg);
+    if (!ok) return 0;
+    for (size_t i = 0; i < (size_t)w * (size_t)h; i++) {      /* cairo's colours are times alpha */
+        uint32_t v = out[i], a = v >> 24;
+        if (a == 0 || a == 255) continue;
+        uint32_t R = ((v >> 16 & 255) * 255 + a / 2) / a, G = ((v >> 8 & 255) * 255 + a / 2) / a, B = ((v & 255) * 255 + a / 2) / a;
+        out[i] = a << 24 | (R > 255 ? 255 : R) << 16 | (G > 255 ? 255 : G) << 8 | (B > 255 ? 255 : B);
+    }
     return (uint32_t)(w * h);
 }

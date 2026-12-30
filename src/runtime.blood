@@ -29,6 +29,8 @@ pub struct SurfaceBinding {
     pub anchors: u32
     pub exclusive_zone: i32
     pub kb_focus: u32
+    // Gap to the screen edge: top, right, bottom, left
+    pub margins: [i32; 4]
     pub renderer: osmund_shell.render.Renderer
 }
 
@@ -1058,28 +1060,6 @@ pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
     b.to_str() ?? "{}"
 }
 
-/// Breaks a Text node's words into lines no wider than `width`. A single word that is
-/// too long keeps a line of its own.
-priv fn ShellRuntime.wrap_text(mut rt: ShellRuntime, ni: u64, width: i32) -> Vec<str> needs { osmund_shell.font.GfxBridge } {
-    let family = rt.eng.nodes[ni].font_family.clone()
-    let px = rt.eng.nodes[ni].font_px
-    let bold = rt.eng.nodes[ni].font_bold
-    let lines: Vec<str> = Vec.new()
-    let line = ""
-    for word in rt.eng.nodes[ni].text.clone().split(" ") {
-        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
-        let (w, _h, _a, _d) = rt.font_eng.measure_text(family, px, bold, longer)
-        if w > width && !line.is_empty() {
-            lines.push(line.clone())
-            line = word.clone()
-        } else {
-            line = longer
-        }
-    }
-    lines.push(line.clone())
-    lines
-}
-
 /// Lays the scene out until sizes stop changing: real text widths first, then a
 /// layout, then the bindings that read a size the layout changed. Bounded, so
 /// bindings that disagree with each other can't hang the shell.
@@ -1088,31 +1068,39 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
     while pass < 6u32 {
         pass += 1u32
         for i in 0..rt.eng.nodes.len() {
-            if rt.eng.nodes[i].kind != .Text || !rt.eng.nodes[i].alive || rt.eng.nodes[i].text.is_empty() { continue }
+            let kind = rt.eng.nodes[i].kind
+            if (kind != .Text && kind != .TextInput) || !rt.eng.nodes[i].alive { continue }
             let id = rt.eng.nodes[i].id
-            let wraps = match rt.eng.get_prop(id, "wrapMode") {
-                .Undefined => false
-                .Int { v } => v != 0i64
-                _ => true
-            }
+            let mode = if kind == .Text { rt.eng.nodes[i].wrap } else { 0i32 }
             // The width to wrap to is only known after the first pass
-            let wrap_w = if wraps && rt.eng.nodes[i].seen_w > 0i32 { rt.eng.nodes[i].seen_w } else { 0i32 }
+            let wrap_w = if mode != 0i32 { rt.eng.nodes[i].seen_w } else { 0i32 }
             let key = ((rt.eng.nodes[i].text_hash ^ rt.eng.nodes[i].font_px.to_u64())
                 .wrapping_mul(1099511628211u64) ^ wrap_w.to_u64()).wrapping_mul(1099511628211u64) | 1u64
             if rt.eng.nodes[i].text_key == key { continue }
-            let (tw, th, _a, _d) = rt.font_eng.measure_text(
-                rt.eng.nodes[i].font_family, rt.eng.nodes[i].font_px, rt.eng.nodes[i].font_bold, rt.eng.nodes[i].text,
-            )
             rt.eng.nodes[i].text_key = key
+            let px = rt.eng.nodes[i].font_px
+            let weight = rt.eng.nodes[i].font_weight
+            let lines = rt.font_eng.break_lines(rt.eng.nodes[i].font_family, px, weight, rt.eng.nodes[i].text, wrap_w, mode)
+            let most = rt.eng.nodes[i].max_lines
+            let cut = most > 0i32 && lines.len().to_i32() > most
+            if cut { lines.truncate(most.to_u64()) }
+            // As wide as its longest line would be without wrapping
+            let tw: i32 = 0i32
+            for ln in rt.eng.nodes[i].text.split("\n") {
+                tw = std.num.max(tw, rt.font_eng.measure_text(rt.eng.nodes[i].font_family, px, weight, ln).0)
+            }
+            let (_w, th, _a, _d) = rt.font_eng.measure_text(rt.eng.nodes[i].font_family, px, weight, "")
             rt.eng.nodes[i].implicit_w = tw.to_f64()
-            rt.eng.nodes[i].implicit_h = th.to_f64()
+            rt.eng.nodes[i].implicit_h = (th * lines.len().to_i32()).to_f64()
             rt.eng.nodes[i].wrapped = ""
-            if wrap_w > 0i32 && tw > wrap_w {
-                let lines = rt.wrap_text(i, wrap_w)
-                rt.eng.nodes[i].implicit_h = (th * lines.len().to_i32()).to_f64()
-                let joined = ""
-                for ln in lines { joined = if joined.is_empty() { ln.clone() } else { "$joined\n$ln" } }
-                rt.eng.nodes[i].wrapped = joined
+            if lines.len() > 1u64 || cut {
+                let b = std.bytes.Bytes.with_capacity(rt.eng.nodes[i].text.len() + 8u64)
+                for li in 0..lines.len() {
+                    if li > 0u64 { b.push_str("\n") }
+                    b.push_str(lines[li])
+                }
+                if cut && rt.eng.nodes[i].elide != 3i32 { b.push_str("…") }
+                rt.eng.nodes[i].wrapped = b.to_str() ?? ""
             }
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
@@ -1138,7 +1126,7 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
             }
             if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
                 rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w
-                if rt.eng.nodes[i].kind == .Text { moved = true }
+                if rt.eng.nodes[i].wrap != 0i32 { moved = true }
                 rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_WIDTH)
             }
             if rt.eng.nodes[i].comp_h != rt.eng.nodes[i].seen_h {
@@ -1151,6 +1139,7 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
     }
     rt.laid_out = true
     rt.eng.layout_dirty = false
+    rt.eng.paint_canvases()
 }
 
 /// Creates/updates/destroys per-window Wayland layer-shell / popup / toplevel / session-lock surfaces
@@ -1159,7 +1148,7 @@ pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     ctx: osmund_shell.wl_ffi.OssCtx,
 ) needs { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, std.sys.Fs } {
-    if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() }
+    if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     rt.eng.damage_dirty = false
 
     // 1. Activate or release ext-session-lock-v1 if any WlSessionLock node toggled `locked`
@@ -1221,8 +1210,15 @@ pub fn ShellRuntime.present_wayland(
             m
         }
         let wl_layer = if kind == .PopupWindow { osmund_shell.wl_ffi.LAYER_OVERLAY } else { rt.eng.nodes[i].wlr_layer }
-        let wl_ez = if kind == .PopupWindow { 0i32 } else { rt.eng.nodes[i].exclusive_zone }
+        // A popup's place counts from the edge of the screen, bars or not
+        let wl_ez = if kind == .PopupWindow { -1i32 } else { rt.eng.nodes[i].exclusive_zone }
         let wl_kb = if kind == .PopupWindow { osmund_shell.wl_ffi.KB_ON_DEMAND } else { rt.eng.nodes[i].wlr_kb_focus }
+
+        let sa = rt.active_safe_area()
+        let wl_m: [i32; 4] = if kind == .PopupWindow { [win_y, 0i32, 0i32, win_x] } else {
+            [rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top, rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
+             rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom, rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left]
+        }
 
         let s_idx: u64 = rt.surfaces.len()
         for si in 0..rt.surfaces.len() {
@@ -1233,19 +1229,15 @@ pub fn ShellRuntime.present_wayland(
                 osmund_shell.wl_ffi.WaylandClient.create_lock_surface(ctx, 0u32, win_w, win_h)
             } else if kind == .PanelWindow {
                 let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
-                let sa = rt.active_safe_area()
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
                     ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
-                    rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top,
-                    rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
-                    rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom,
-                    rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left,
+                    wl_m[0u64], wl_m[1u64], wl_m[2u64], wl_m[3u64],
                     wl_kb, ns_bytes,
                 )
             } else if kind == .PopupWindow {
                 let ns_bytes: [u8] = "osmund-popup"
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ctx, 0u32, wl_layer, wl_anc, win_w, win_h, 0i32,
+                    ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
                     win_y, 0i32, 0i32, win_x, wl_kb, ns_bytes,
                 )
             } else {
@@ -1265,6 +1257,7 @@ pub fn ShellRuntime.present_wayland(
                 wl_surface_id: created
                 width: win_w, height: win_h
                 layer: wl_layer, anchors: wl_anc, exclusive_zone: wl_ez, kb_focus: wl_kb
+                margins: wl_m
                 renderer: move w_ren
             })
         } else {
@@ -1272,10 +1265,11 @@ pub fn ShellRuntime.present_wayland(
             let changed_props = rt.surfaces[s_idx].width != win_w || rt.surfaces[s_idx].height != win_h
                 || rt.surfaces[s_idx].layer != wl_layer || rt.surfaces[s_idx].anchors != wl_anc
                 || rt.surfaces[s_idx].exclusive_zone != wl_ez || rt.surfaces[s_idx].kb_focus != wl_kb
+                || rt.surfaces[s_idx].margins != wl_m
             if changed_props {
                 if kind == .PanelWindow || kind == .PopupWindow {
                     osmund_shell.wl_ffi.WaylandClient.update_layer_props(
-                        ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
+                        ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb, wl_m,
                     )
                 }
                 rt.surfaces[s_idx].width = win_w
@@ -1284,6 +1278,7 @@ pub fn ShellRuntime.present_wayland(
                 rt.surfaces[s_idx].anchors = wl_anc
                 rt.surfaces[s_idx].exclusive_zone = wl_ez
                 rt.surfaces[s_idx].kb_focus = wl_kb
+                rt.surfaces[s_idx].margins = wl_m
                 rt.surfaces[s_idx].renderer.resize(win_w, win_h)
             }
         }
@@ -1964,6 +1959,7 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
         assert lm_id != osmund_shell.reactive.INVALID_NODE
         assert osmund_shell.value.to_i64(rt.eng.get_prop(lm_id, "count")) == 2i64
 
+        rt.settle_layout()
         // Verify Canvas2D actually painted OSmund crimson pixels into its buffer!
         let cv_id = rt.eng.nodes[rid.to_u64()].id_map.get_view("cv") ?? osmund_shell.reactive.INVALID_NODE
         assert rt.eng.canvases.contains(cv_id)

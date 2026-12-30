@@ -10,22 +10,15 @@ extern "C" {
 
 // Bloodlang FFI passes slices `[T]` / `mut [T]` as `(T *ptr, size_t len)`.
 
-uint32_t oss_gfx_font_resolve(
-    const uint8_t *family, size_t family_len,
-    int32_t weight, int32_t italic,
-    uint8_t *out_path, size_t out_cap);
+int32_t oss_gfx_font_open(const uint8_t *family, size_t family_len, int32_t weight, int32_t italic);
 
-int32_t oss_gfx_glyph_render(
-    const uint8_t *font_path, size_t path_len,
-    int32_t px_size, uint32_t codepoint,
-    uint8_t *out_alpha, size_t out_cap,
-    int32_t *out_metrics, size_t metrics_len);
+int32_t oss_gfx_shape(int32_t font, int32_t px, int32_t weight, const uint8_t *utf8, size_t len,
+                      int32_t *out, size_t out_cap, int32_t *metrics, size_t metrics_len);
 
-int32_t oss_gfx_text_measure(
-    const uint8_t *font_path, size_t path_len,
-    int32_t px_size,
-    const uint8_t *utf8, size_t utf8_len,
-    int32_t *out_metrics, size_t metrics_len);
+int32_t oss_gfx_glyph(int32_t font, int32_t px, uint32_t glyph, int32_t sub,
+                      uint32_t *out, size_t out_cap, int32_t *metrics, size_t metrics_len);
+
+uint32_t oss_gfx_load_svg(const uint8_t *path, size_t path_len, int32_t w, int32_t h, uint32_t *out, size_t out_cap);
 
 uint32_t oss_gfx_load_png(
     const uint8_t *path, size_t path_len,

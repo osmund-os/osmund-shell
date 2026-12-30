@@ -74,6 +74,8 @@ pub struct LayoutEngine {
     // Columns and rows of the layout being worked on
     priv cols: Vec<Track>
     priv rows: Vec<Track>
+    // Children in stacking order, only used where one sets `z`
+    priv order: Vec<u32>
     pub safe_top: i32
     pub safe_right: i32
     pub safe_bottom: i32
@@ -89,6 +91,7 @@ pub fn LayoutEngine.new() -> LayoutEngine {
         stack: Vec.with_capacity(512u64)
         cols: Vec.with_capacity(512u64)
         rows: Vec.with_capacity(512u64)
+        order: Vec.with_capacity(512u64)
         safe_top: 0i32
         safe_right: 0i32
         safe_bottom: 0i32
@@ -145,7 +148,7 @@ priv fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
         | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation
         | .ListModel | .Shortcut | .WheelHandler | .TapHandler | .HoverHandler
         | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock
-        | .HyprlandFocusGrab | .Gradient | .GradientStop | .Repeater => true
+        | .HyprlandFocusGrab | .Gradient | .GradientStop | .Repeater | .Transform => true
         _ => false
     }
 }
@@ -235,14 +238,14 @@ priv fn lay_margins(n: osmund_shell.reactive.SceneNode, vert: bool) -> (f64, f64
 priv fn lay_min(n: osmund_shell.reactive.SceneNode, vert: bool) -> f64 {
     let m = if vert { n.layout_min_h } else { n.layout_min_w }
     if m > 0.0 { return m }
-    if is_layout_kind(n.kind) { return if vert { n.min_h } else { n.min_w } }
+    if is_layout_kind(n.kind) { return std.num.min(if vert { n.min_h } else { n.min_w }, lay_pref(n, vert)) }
     0.0
 }
 
 priv fn lay_max(n: osmund_shell.reactive.SceneNode, vert: bool) -> f64 {
     let m = if vert { n.layout_max_h } else { n.layout_max_w }
     if m < NO_MAX { return m }
-    if is_layout_kind(n.kind) { return if vert { n.max_h } else { n.max_w } }
+    if is_layout_kind(n.kind) { return std.num.max(if vert { n.max_h } else { n.max_w }, lay_pref(n, vert)) }
     NO_MAX
 }
 
@@ -259,7 +262,10 @@ priv fn lay_pref(n: osmund_shell.reactive.SceneNode, vert: bool) -> f64 {
         else if n.meas_w > 0i32 { n.meas_w.to_f64() }
         else { node_intrinsic_w(n).to_f64() }
     }
-    std.num.max(std.num.min(p, lay_max(n, vert)), lay_min(n, vert))
+    // Only a limit that was asked for holds it back, not one worked out from the children
+    let lo = if vert { n.layout_min_h } else { n.layout_min_w }
+    let hi = if vert { n.layout_max_h } else { n.layout_max_w }
+    std.num.max(std.num.min(p, hi), lo)
 }
 
 /// Adds what one item needs to the row or column it is in.
@@ -519,6 +525,44 @@ priv fn place_line(mut nodes: [osmund_shell.reactive.SceneNode], ni: u64, row: b
     }
 }
 
+/// Queues the children of `ni` so they are painted in order: by `z`, then as written.
+priv fn LayoutEngine.push_children(mut le: LayoutEngine, nodes: [osmund_shell.reactive.SceneNode], ni: u64, entry: WalkEntry) {
+    let n = nodes[ni].children.len()
+    let flat = true
+    for i in 0..n {
+        let c = nodes[ni].children[i].to_u64()
+        if c < nodes.len() && nodes[c].z != 0.0 { flat = false; break }
+    }
+    let e = entry
+    if flat {
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            e.node_id = nodes[ni].children[i]
+            le.stack.push(e)
+        }
+        return
+    }
+    le.order.clear()
+    for i in 0..n {
+        let id = nodes[ni].children[i]
+        if id.to_u64() >= nodes.len() { continue }
+        le.order.push(id)
+        let k = le.order.len() - 1u64
+        while k > 0u64 && nodes[le.order[k - 1u64].to_u64()].z > nodes[id.to_u64()].z {
+            le.order[k] = le.order[k - 1u64]
+            k -= 1u64
+        }
+        le.order[k] = id
+    }
+    let i = le.order.len()
+    while i > 0u64 {
+        i -= 1u64
+        e.node_id = le.order[i]
+        le.stack.push(e)
+    }
+}
+
 /// Computes layout geometry for the entire tree rooted at `root_id` inside `(vp_w, vp_h)`.
 /// Zero heap allocations once `paint_list` and `stack` have capacity!
 pub fn LayoutEngine.compute(
@@ -543,6 +587,26 @@ pub fn LayoutEngine.compute(
     let sv_y = std.num.clamp(le.safe_top, 0i32, std.num.max(vp_h - 1i32, 0i32))
     let sv_w = std.num.max(vp_w - sv_x - std.num.max(le.safe_right, 0i32), 1i32)
     let sv_h = std.num.max(vp_h - sv_y - std.num.max(le.safe_bottom, 0i32), 1i32)
+
+    // The edges that bars keep for themselves; other panels go inside them
+    let bar_l: i32 = 0i32
+    let bar_r: i32 = 0i32
+    let bar_t: i32 = 0i32
+    let bar_b: i32 = 0i32
+    for i in 0..nodes.len() {
+        if nodes[i].kind != .PanelWindow || nodes[i].exclusive_zone <= 0i32 || !nodes[i].visible || !nodes[i].alive { continue }
+        let z = nodes[i].exclusive_zone
+        let a = nodes[i].anchors_mask
+        let across = (a & osmund_shell.reactive.ANC_LEFT) != 0u32 && (a & osmund_shell.reactive.ANC_RIGHT) != 0u32
+        let along = (a & osmund_shell.reactive.ANC_TOP) != 0u32 && (a & osmund_shell.reactive.ANC_BOTTOM) != 0u32
+        if along && !across {
+            if (a & osmund_shell.reactive.ANC_LEFT) != 0u32 { bar_l = std.num.max(bar_l, z) }
+            else if (a & osmund_shell.reactive.ANC_RIGHT) != 0u32 { bar_r = std.num.max(bar_r, z) }
+        } else if !along {
+            if (a & osmund_shell.reactive.ANC_TOP) != 0u32 { bar_t = std.num.max(bar_t, z) }
+            else if (a & osmund_shell.reactive.ANC_BOTTOM) != 0u32 { bar_b = std.num.max(bar_b, z) }
+        }
+    }
 
     le.stack.push(WalkEntry {
         node_id: root_id
@@ -605,35 +669,40 @@ pub fn LayoutEngine.compute(
                 w = entry.parent_w
                 h = entry.parent_h
             } else if kind == .PanelWindow {
+                let inside = nodes[ni].exclusive_zone == 0i32
+                let px = sv_x + (if inside { bar_l } else { 0i32 })
+                let py = sv_y + (if inside { bar_t } else { 0i32 })
+                let pw = if inside { std.num.max(sv_w - bar_l - bar_r, 1i32) } else { sv_w }
+                let ph = if inside { std.num.max(sv_h - bar_t - bar_b, 1i32) } else { sv_h }
                 let has_l = (anc & osmund_shell.reactive.ANC_LEFT) != 0u32
                 let has_r = (anc & osmund_shell.reactive.ANC_RIGHT) != 0u32
                 let has_t = (anc & osmund_shell.reactive.ANC_TOP) != 0u32
                 let has_b = (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32
                 if has_l && has_r {
-                    x = sv_x + m_l
-                    w = std.num.max(sv_w - m_l - m_r, 1i32)
+                    x = px + m_l
+                    w = std.num.max(pw - m_l - m_r, 1i32)
                 } else if has_r {
                     if w <= 0i32 { w = 340i32 }
-                    x = sv_x + sv_w - w - m_r
+                    x = px + pw - w - m_r
                 } else if has_l {
                     if w <= 0i32 { w = 340i32 }
-                    x = sv_x + m_l
+                    x = px + m_l
                 } else {
-                    if w <= 0i32 { w = sv_w }
-                    x = sv_x + (sv_w - w) / 2i32
+                    if w <= 0i32 { w = pw }
+                    x = px + (pw - w) / 2i32
                 }
                 if has_t && has_b {
-                    y = sv_y + m_t
-                    h = std.num.max(sv_h - m_t - m_b, 1i32)
+                    y = py + m_t
+                    h = std.num.max(ph - m_t - m_b, 1i32)
                 } else if has_b {
                     if h <= 0i32 { h = 48i32 }
-                    y = sv_y + sv_h - h - m_b
+                    y = py + ph - h - m_b
                 } else if has_t {
                     if h <= 0i32 { h = 24i32 }
-                    y = sv_y + m_t
+                    y = py + m_t
                 } else {
-                    if h <= 0i32 { h = sv_h }
-                    y = sv_y + (sv_h - h) / 2i32
+                    if h <= 0i32 { h = ph }
+                    y = py + (ph - h) / 2i32
                 }
             } else if kind == .FloatingWindow || kind == .PopupWindow {
                 if w <= 0i32 { w = if kind == .FloatingWindow { 760i32 } else { 260i32 } }
@@ -694,6 +763,14 @@ pub fn LayoutEngine.compute(
             nodes[ni].comp_h = std.num.max(h, 0i32)
         }
 
+        // `transform: Translate {}` moves an item and everything in it
+        for ci in 0..nodes[ni].children.len() {
+            let c = nodes[ni].children[ci].to_u64()
+            if c < nodes.len() && nodes[c].kind == .Transform {
+                nodes[ni].abs_x += nodes[c].x.to_i32()
+                nodes[ni].abs_y += nodes[c].y.to_i32()
+            }
+        }
         let cur_x = nodes[ni].abs_x
         let cur_y = nodes[ni].abs_y
         let cur_w = nodes[ni].comp_w
@@ -744,30 +821,22 @@ pub fn LayoutEngine.compute(
                 nodes[cid].comp_h = std.num.max(h, 0i32)
                 k += 1u64
             }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                le.stack.push(WalkEntry {
-                    node_id: nodes[ni].children[rev]
-                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else if kind == .Row || kind == .Column {
             place_line(mut nodes, ni, kind == .Row)
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                le.stack.push(WalkEntry {
-                    node_id: nodes[ni].children[rev]
-                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else if kind == .Loader || kind == .LazyLoader {
             // What a Loader made is as big as the Loader
             for ci in 0..n_ch {
@@ -778,17 +847,13 @@ pub fn LayoutEngine.compute(
                 nodes[cid].comp_w = cur_w
                 nodes[cid].comp_h = cur_h
             }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                le.stack.push(WalkEntry {
-                    node_id: nodes[ni].children[rev]
-                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else if kind == .ListView {
             let sp = nodes[ni].spacing.to_i32()
             let scroll_y = nodes[ni].content_y.to_i32()
@@ -805,18 +870,13 @@ pub fn LayoutEngine.compute(
                 nodes[cid].comp_h = std.num.max(ch, 0i32)
                 cursor_y += ch + sp
             }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                let cid = nodes[ni].children[rev]
-                le.stack.push(WalkEntry {
-                    node_id: cid
-                    parent_x: cur_x, parent_y: cur_y - scroll_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y - scroll_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else if kind == .GridView {
             let cell_w = std.num.max(nodes[ni].cell_w, 32i32)
             let cell_h = std.num.max(nodes[ni].cell_h, 32i32)
@@ -836,18 +896,13 @@ pub fn LayoutEngine.compute(
                 nodes[cid].comp_h = if ih > 0i32 { std.num.min(ih, cell_h) } else { cell_h }
                 vis_idx += 1i32
             }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                let cid = nodes[ni].children[rev]
-                le.stack.push(WalkEntry {
-                    node_id: cid
-                    parent_x: cur_x, parent_y: cur_y - scroll_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y - scroll_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else if kind == .Grid {
             let (cell_w, cell_h, _cnt) = grid_cell(nodes, ni)
             let sp = nodes[ni].spacing.to_i32()
@@ -865,18 +920,13 @@ pub fn LayoutEngine.compute(
                 nodes[cid].comp_h = std.num.max(node_intrinsic_h(nodes[cid]), 0i32)
                 vis_idx += 1i32
             }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                let cid = nodes[ni].children[rev]
-                le.stack.push(WalkEntry {
-                    node_id: cid
-                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else if kind == .Flow {
             let sp = nodes[ni].spacing.to_i32()
             let cx = cur_x
@@ -899,34 +949,24 @@ pub fn LayoutEngine.compute(
                 cx += cw + sp
                 if ch > row_h { row_h = ch }
             }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                let cid = nodes[ni].children[rev]
-                le.stack.push(WalkEntry {
-                    node_id: cid
-                    parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: true
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x, parent_y: cur_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: true
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         } else {
             // Free / anchored children (Flickable applies scroll offset `-contentX, -contentY`)
             let off_x = if kind == .Flickable { -nodes[ni].content_x.to_i32() } else { 0i32 }
             let off_y = if kind == .Flickable { -nodes[ni].content_y.to_i32() } else { 0i32 }
-            let rev = n_ch
-            while rev > 0u64 {
-                rev -= 1u64
-                let cid = nodes[ni].children[rev]
-                le.stack.push(WalkEntry {
-                    node_id: cid
-                    parent_x: cur_x + off_x, parent_y: cur_y + off_y, parent_w: cur_w, parent_h: cur_h
-                    parent_vis: true, assigned_pos: false
-                    parent_opacity: ch_op, has_clip: ch_has_clip
-                    clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
-                })
-            }
+            le.push_children(nodes, ni, WalkEntry {
+                node_id: osmund_shell.reactive.INVALID_NODE
+                parent_x: cur_x + off_x, parent_y: cur_y + off_y, parent_w: cur_w, parent_h: cur_h
+                parent_vis: true, assigned_pos: false
+                parent_opacity: ch_op, has_clip: ch_has_clip
+                clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
+            })
         }
     }
 

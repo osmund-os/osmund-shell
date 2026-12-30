@@ -437,7 +437,7 @@ priv fn Renderer.compute_damage_offset(
                 color: n.color, border_color: n.border_color
                 border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
                 opacity_u8: std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
-                text_hash: n.text_hash
+                text_hash: n.text_hash ^ (n.paint_no.to_u64() << 32u64)
             })
         }
         return full
@@ -453,7 +453,7 @@ priv fn Renderer.compute_damage_offset(
             color: n.color, border_color: n.border_color
             border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
             opacity_u8: std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
-            text_hash: n.text_hash
+            text_hash: n.text_hash ^ (n.paint_no.to_u64() << 32u64)
         }
         let prev = r.prev_snaps[i]
         if cur != prev {
@@ -695,6 +695,20 @@ priv fn kawase_blur_region(
     }
 }
 
+/// Fills and outlines one path of a Shape.
+priv fn draw_shape_path(mut c: osmund_shell.canvas.Canvas2D, n: osmund_shell.reactive.SceneNode, path: str, opacity: u32) {
+    c.fill_argb = n.color
+    c.stroke_argb = n.stroke_color
+    c.line_width = n.stroke_w
+    c.alpha = opacity.to_f64() / 255.0
+    c.cap = n.line_cap
+    c.join = n.line_join
+    c.begin_path()
+    c.add_svg_path(path)
+    if (n.color >> 24u32) > 0u32 { c.fill() }
+    if (n.stroke_color >> 24u32) > 0u32 && n.stroke_w > 0.0 { c.stroke() }
+}
+
 /// Rich production frame renderer with window-local `(origin_x, origin_y)` translation,
 /// ancestor `clip: true` scissor clipping, inherited `eff_opacity`, FreeType2 anti-aliased
 /// TrueType & Nerd Font glyphs with alignment/family/bold, `Gradient` fills, `Shape`/`PathSvg`
@@ -796,56 +810,35 @@ pub fn Renderer.render_frame_rich_offset(
                     for _ci in 0..n.text.len() { mb.push_str("*") }
                     mb.to_str() ?? n.text.clone()
                 } else { n.text.clone() }
-                let need_measure = (n.h_align & 6i32) != 0i32 || (n.v_align & 192i32) != 0i32 || (n.kind == .TextInput && n.active_focus)
-                let tw: i32 = 0i32
-                let th: i32 = 0i32
-                if need_measure {
-                    let (mw, mh, _asc, _desc) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, disp_txt)
-                    tw = mw; th = mh
-                }
-                let tx = if (n.h_align & 4i32) != 0i32 && n.comp_w > tw {
-                    lx + (n.comp_w - tw) / 2i32
-                } else if (n.h_align & 2i32) != 0i32 && n.comp_w > tw {
-                    lx + (n.comp_w - tw)
-                } else { lx }
-                let ty = if (n.v_align & 128i32) != 0i32 && n.comp_h > th {
-                    ly + (n.comp_h - th) / 2i32
-                } else if (n.v_align & 64i32) != 0i32 && n.comp_h > th {
-                    ly + (n.comp_h - th)
-                } else { ly }
-                if !n.wrapped.is_empty() {
-                    let (_lw, line_h, _la, _ld) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, disp_txt)
-                    let line_y = ly
-                    for ln in n.wrapped.split("\n") {
-                        let (lw, _lh, _a2, _d2) = font_eng.measure_text(n.font_family, n.font_px, n.font_bold, ln)
-                        let line_x = if (n.h_align & 4i32) != 0i32 { lx + (n.comp_w - lw) / 2i32 }
-                            else if (n.h_align & 2i32) != 0i32 { lx + (n.comp_w - lw) } else { lx }
-                        px_count += font_eng.draw_text_aa(
-                            mut r.fb, r.width, r.height, line_x, line_y, n.comp_w,
-                            n.font_family, n.font_px, n.font_bold, ln, tc, eff_clip,
-                        )
-                        line_y += line_h
+                let multi = !n.wrapped.is_empty()
+                let (tw, line_h, _asc, _desc) = font_eng.measure_text(n.font_family, n.font_px, n.font_weight, if multi { "" } else { disp_txt })
+                let line_n = if multi { n.wrapped.split("\n").len().to_i32() } else { 1i32 }
+                let th = line_h * line_n
+                let ty = if (n.v_align & 128i32) != 0i32 { ly + (n.comp_h - th) / 2i32 }
+                    else if (n.v_align & 64i32) != 0i32 { ly + (n.comp_h - th) }
+                    else { ly }
+                let line_y = ty
+                for li in 0..line_n {
+                    let part = if multi { n.wrapped.split("\n")[li.to_u64()].clone() } else { disp_txt.clone() }
+                    if n.elide != 3i32 && n.kind == .Text && n.comp_w > 0i32 && (multi || tw > n.comp_w) {
+                        part = font_eng.elide(n.font_family, n.font_px, n.font_weight, part, n.comp_w, n.elide)
                     }
-                    continue
-                }
-                let aa_px = font_eng.draw_text_aa(
-                    mut r.fb, r.width, r.height,
-                    tx, ty, n.comp_w,
-                    n.font_family, n.font_px, n.font_bold, disp_txt, tc, eff_clip,
-                )
-                if aa_px > 0u64 {
-                    px_count += aa_px
-                } else {
-                    px_count += draw_text(mut r.fb, r.width, r.height, tx, ty, disp_txt, n.font_px, tc, eff_clip)
-                }
-                // Render 2px focus caret for active TextInput / TextEdit
-                if n.kind == .TextInput && n.active_focus {
-                    let caret_x = tx + tw + 1i32
-                    let caret_h = if th > 0i32 { th } else { n.font_px + 2i32 }
-                    px_count += draw_rounded_rect(
-                        mut r.fb, r.width, r.height,
-                        caret_x, ty, 2i32, caret_h, 0i32, tc, 0i32, 0u32, eff_clip,
+                    let lw = font_eng.measure_text(n.font_family, n.font_px, n.font_weight, part).0
+                    let line_x = if (n.h_align & 4i32) != 0i32 { lx + (n.comp_w - lw) / 2i32 }
+                        else if (n.h_align & 2i32) != 0i32 { lx + (n.comp_w - lw) }
+                        else { lx }
+                    px_count += font_eng.draw_text_aa(
+                        mut r.fb, r.width, r.height, line_x, line_y,
+                        n.font_family, n.font_px, n.font_weight, part, tc, eff_clip,
                     )
+                    // The caret of the field being typed in
+                    if n.kind == .TextInput && n.active_focus {
+                        px_count += draw_rounded_rect(
+                            mut r.fb, r.width, r.height,
+                            line_x + lw, line_y, 1i32, line_h, 0i32, tc, 0i32, 0u32, eff_clip,
+                        )
+                    }
+                    line_y += line_h
                 }
             }
             .Image => {
@@ -862,33 +855,42 @@ pub fn Renderer.render_frame_rich_offset(
                 }
             }
             .Shape => {
-                if !n.svg_path.is_empty() && n.comp_w > 0i32 && n.comp_h > 0i32 {
-                    let sw = std.num.min(n.comp_w, 512i32)
-                    let sh = std.num.min(n.comp_h, 512i32)
-                    let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
-                    c2d.fill_argb = col
-                    c2d.stroke_argb = n.stroke_color
-                    c2d.line_width = if n.stroke_w > 0.0 { n.stroke_w } else { 1.0 }
-                    c2d.begin_path()
-                    c2d.add_svg_path(n.svg_path)
-                    if ((col >> 24u32) & 0xFFu32) > 0u32 { c2d.fill() }
-                    if ((n.stroke_color >> 24u32) & 0xFFu32) > 0u32 { c2d.stroke() }
-                    let w_u = r.width.to_u64()
-                    let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
-                    let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
-                    let x1 = std.num.min(std.num.min(lx + sw, r.width), eff_clip.x + eff_clip.w)
-                    let y1 = std.num.min(std.num.min(ly + sh, r.height), eff_clip.y + eff_clip.h)
-                    for py in y0..y1 {
-                        let sy = (py - ly).to_u64() * sw.to_u64()
-                        let dy = py.to_u64() * w_u
-                        for px in x0..x1 {
-                            let sp = c2d.pixels[sy + (px - lx).to_u64()]
-                            let sp_a = (sp >> 24u32) & 0xFFu32
-                            let sa = if op_f >= 255u32 { sp_a } else { (sp_a * op_f + 127u32) / 255u32 }
-                            if sa > 0u32 {
-                                r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
-                                px_count += 1u64
-                            }
+                // Lines inside a Shape are drawn with it
+                let up = n.parent.to_u64()
+                if n.comp_w <= 0i32 || n.comp_h <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { continue }
+                let sw = std.num.min(n.comp_w, 2048i32)
+                let sh = std.num.min(n.comp_h, 2048i32)
+                let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
+                for ci in 0..n.children.len() {
+                    let ti = n.children[ci].to_u64()
+                    if ti < nodes.len() && nodes[ti].kind == .Transform { c2d.sx *= nodes[ti].scale_x; c2d.sy *= nodes[ti].scale_y }
+                }
+                if !n.svg_path.is_empty() { draw_shape_path(mut c2d, n, n.svg_path, op_f) }
+                for ci in 0..n.children.len() {
+                    let pi = n.children[ci].to_u64()
+                    if pi >= nodes.len() || nodes[pi].kind != .Shape || !nodes[pi].alive { continue }
+                    if !nodes[pi].svg_path.is_empty() { draw_shape_path(mut c2d, nodes[pi], nodes[pi].svg_path, op_f) }
+                    for gi in 0..nodes[pi].children.len() {
+                        let g = nodes[pi].children[gi].to_u64()
+                        if g < nodes.len() && nodes[g].alive && !nodes[g].svg_path.is_empty() {
+                            draw_shape_path(mut c2d, nodes[pi], nodes[g].svg_path, op_f)
+                        }
+                    }
+                }
+                let w_u = r.width.to_u64()
+                let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
+                let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
+                let x1 = std.num.min(std.num.min(lx + sw, r.width), eff_clip.x + eff_clip.w)
+                let y1 = std.num.min(std.num.min(ly + sh, r.height), eff_clip.y + eff_clip.h)
+                for py in y0..y1 {
+                    let sy = (py - ly).to_u64() * sw.to_u64()
+                    let dy = py.to_u64() * w_u
+                    for px in x0..x1 {
+                        let sp = c2d.pixels[sy + (px - lx).to_u64()]
+                        let sa = (sp >> 24u32) & 0xFFu32
+                        if sa > 0u32 {
+                            r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
+                            px_count += 1u64
                         }
                     }
                 }

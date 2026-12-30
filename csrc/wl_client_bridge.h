@@ -107,7 +107,8 @@ void oss_update_layer_props(OssContext *ctx,
                             int32_t  width,
                             int32_t  height,
                             int32_t  exclusive_zone,
-                            uint32_t kb_interactivity);
+                            uint32_t kb_interactivity,
+                            const int32_t *margins, size_t margins_len);
 
 /* Input mask region (empty rect list = full surface; pass count=0, passthrough=1 for full click-through) */
 void oss_set_input_region(OssContext *ctx,

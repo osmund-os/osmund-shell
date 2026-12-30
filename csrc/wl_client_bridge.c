@@ -111,23 +111,6 @@ uint64_t oss_monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)(ts.tv_nsec / 1000000ull);
 }
 
-/* Wall clock minus the monotonic clock: add it to monotonic time to get Unix time */
-int64_t oss_wall_offset_ms(void) {
-    struct timespec w, m;
-    clock_gettime(CLOCK_MONOTONIC, &m);
-    clock_gettime(CLOCK_REALTIME, &w);
-    return ((int64_t)w.tv_sec - (int64_t)m.tv_sec) * 1000 + ((int64_t)w.tv_nsec - (int64_t)m.tv_nsec) / 1000000;
-}
-
-/* Local time minus UTC, now (follows summer time and a changed /etc/localtime) */
-int64_t oss_tz_offset_ms(void) {
-    time_t t = time(NULL);
-    struct tm tmv;
-    tzset();
-    if (!localtime_r(&t, &tmv)) return 0;
-    return (int64_t)tmv.tm_gmtoff * 1000;
-}
-
 static OssSurface *find_surface_by_wl(OssContext *ctx, struct wl_surface *wl) {
     if (!ctx || !wl) return NULL;
     for (int i = 0; i < OSS_MAX_SURFACES; i++) {

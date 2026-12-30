@@ -215,7 +215,16 @@ pub fn clear_rect_simd(
     }
 }
 
-/// Rounded rectangle + optional border with SIMD interior fill and fast integer corner test.
+/// How much of a pixel lies inside a circle: 255 = all of it. `dx`, `dy` run from the circle's
+/// middle to the pixel's middle.
+@inline
+priv fn circle_cover(dx: f64, dy: f64, r: f64) -> u32 {
+    let d = r + 0.5 - std.f64.sqrt(dx * dx + dy * dy)
+    if d >= 1.0 { 255u32 } else if d <= 0.0 { 0u32 } else { (d * 255.0 + 0.5).to_i64().to_u32() }
+}
+
+/// Rounded rectangle with an optional border inside its edge. Corners have smooth edges;
+/// everything between them is filled in whole runs.
 pub fn draw_rounded_rect(
     mut fb: [u32],
     fb_w: i32,
@@ -224,15 +233,14 @@ pub fn draw_rounded_rect(
     y: i32,
     w: i32,
     h: i32,
-    radius_in: i32,
+    radius_in: f64,
     fill_argb: u32,
     border_w: i32,
     border_argb: u32,
     clip: osmund_shell.layout.Rect,
 ) -> u64 {
-    let max_r = std.num.min(w / 2i32, h / 2i32)
-    let r = std.num.clamp(radius_in, 0i32, max_r)
-    if r <= 0i32 && border_w <= 0i32 {
+    let rad = std.num.clamp(radius_in, 0.0, std.num.min(w, h).to_f64() / 2.0)
+    if rad <= 0.0 && border_w <= 0i32 {
         return fill_rect_simd(mut fb, fb_w, fb_h, x, y, w, h, fill_argb, clip)
     }
 
@@ -243,51 +251,56 @@ pub fn draw_rounded_rect(
     if x1 <= x0 || y1 <= y0 { return 0u64 }
 
     let w_u = fb_w.to_u64()
-    let r2 = r * r
-    let inner_r = std.num.max(r - border_w, 0i32)
-    let inner_r2 = inner_r * inner_r
+    let r = std.f64.ceil(rad).to_i64().to_i32()
+    let bw = std.num.min(std.num.max(border_w, 0i32), std.num.min(w, h) / 2i32)
+    let inner = std.num.max(rad - bw.to_f64(), 0.0)
     let fill_a = (fill_argb >> 24u32) & 0xFFu32
-    let bord_a = (border_argb >> 24u32) & 0xFFu32
+    let bord_a = if bw > 0i32 { (border_argb >> 24u32) & 0xFFu32 } else { 0u32 }
 
     for yy in y0..y1 {
         let ly = yy - y
         let row_off = yy.to_u64() * w_u
-        let in_mid_y = ly >= r && ly < h - r
-        if in_mid_y && border_w <= 0i32 {
-            fill_span_simd(mut fb, row_off, x0.to_u64(), x1.to_u64(), fill_argb)
-            continue
+        let corner = ly < r || ly >= h - r
+        // The straight part of the row: between the corners, or all of it
+        let sx0 = if corner { std.num.max(x + r, x0) } else { x0 }
+        let sx1 = if corner { std.num.min(x + w - r, x1) } else { x1 }
+        if sx1 > sx0 {
+            if bw > 0i32 && (ly < bw || ly >= h - bw) {
+                if bord_a > 0u32 { fill_span_simd(mut fb, row_off, sx0.to_u64(), sx1.to_u64(), border_argb) }
+            } else {
+                let lb = std.num.clamp(x + bw, sx0, sx1)
+                let rb = std.num.clamp(x + w - bw, lb, sx1)
+                if lb > sx0 && bord_a > 0u32 { fill_span_simd(mut fb, row_off, sx0.to_u64(), lb.to_u64(), border_argb) }
+                if rb > lb && fill_a > 0u32 { fill_span_simd(mut fb, row_off, lb.to_u64(), rb.to_u64(), fill_argb) }
+                if sx1 > rb && bord_a > 0u32 { fill_span_simd(mut fb, row_off, rb.to_u64(), sx1.to_u64(), border_argb) }
+            }
         }
-        if in_mid_y && border_w > 0i32 {
-            // Left border, SIMD middle fill, right border
-            let lb_end = std.num.min(x + border_w, x1)
-            let rb_start = std.num.max(x + w - border_w, x0)
-            if lb_end > x0 && bord_a > 0u32 { fill_span_simd(mut fb, row_off, x0.to_u64(), lb_end.to_u64(), border_argb) }
-            if rb_start > lb_end && fill_a > 0u32 { fill_span_simd(mut fb, row_off, lb_end.to_u64(), rb_start.to_u64(), fill_argb) }
-            if x1 > rb_start && bord_a > 0u32 { fill_span_simd(mut fb, row_off, rb_start.to_u64(), x1.to_u64(), border_argb) }
-            continue
-        }
-        // Top / bottom rounded corner bands
-        let cy = if ly < r { r } else { h - 1i32 - r }
-        let dy = ly - cy
-        let dy2 = dy * dy
-        for xx in x0..x1 {
-            let lx = xx - x
-            let is_border = (ly < border_w) || (ly >= h - border_w) || (lx < border_w) || (lx >= w - border_w)
-            let in_corner_x = (lx < r) || (lx >= w - r)
-            if in_corner_x {
-                let cx = if lx < r { r } else { w - 1i32 - r }
-                let dx = lx - cx
-                let dist2 = dx * dx + dy2
-                if dist2 > r2 { continue }
-                if border_w > 0i32 && dist2 >= inner_r2 {
-                    if bord_a > 0u32 { fb[row_off + xx.to_u64()] = blend_pixel(fb[row_off + xx.to_u64()], border_argb, bord_a) }
+        if !corner { continue }
+        let cy = if ly < r { rad } else { h.to_f64() - rad }
+        let dy = ly.to_f64() + 0.5 - cy
+        for side in 0..2 {
+            let from = if side == 0 { x0 } else { std.num.max(x + w - r, std.num.max(x + r, x0)) }
+            let to = if side == 0 { std.num.min(x + r, x1) } else { x1 }
+            for xx in from..to {
+                let lx = xx - x
+                let mid = lx.to_f64() + 0.5
+                let cx = if side == 0 { rad } else { w.to_f64() - rad }
+                // Past the middle of the circle the edge is straight
+                let dx = if side == 0 { std.num.min(mid - cx, 0.0) } else { std.num.max(mid - cx, 0.0) }
+                let ey = if ly < r { std.num.min(dy, 0.0) } else { std.num.max(dy, 0.0) }
+                let outer = circle_cover(dx, ey, rad)
+                if outer == 0u32 { continue }
+                let pi = row_off + xx.to_u64()
+                if bw <= 0i32 {
+                    let a = (fill_a * outer + 127u32) / 255u32
+                    if a > 0u32 { fb[pi] = blend_pixel(fb[pi], fill_argb, a) }
                     continue
                 }
-            }
-            if is_border && border_w > 0i32 {
-                if bord_a > 0u32 { fb[row_off + xx.to_u64()] = blend_pixel(fb[row_off + xx.to_u64()], border_argb, bord_a) }
-            } else if fill_a > 0u32 {
-                fb[row_off + xx.to_u64()] = blend_pixel(fb[row_off + xx.to_u64()], fill_argb, fill_a)
+                let in_edge = lx < bw || lx >= w - bw || ly < bw || ly >= h - bw
+                let core = if in_edge { 0u32 } else { std.num.min(circle_cover(dx, ey, inner), outer) }
+                if core > 0u32 && fill_a > 0u32 { fb[pi] = blend_pixel(fb[pi], fill_argb, (fill_a * core + 127u32) / 255u32) }
+                let ring = outer - core
+                if ring > 0u32 && bord_a > 0u32 { fb[pi] = blend_pixel(fb[pi], border_argb, (bord_a * ring + 127u32) / 255u32) }
             }
         }
     }
@@ -595,7 +608,7 @@ pub fn Renderer.render_frame(
                 px_count += draw_rounded_rect(
                     mut r.fb, r.width, r.height,
                     n.abs_x, n.abs_y, n.comp_w, n.comp_h,
-                    n.radius.to_i32(), col, n.border_w.to_i32(), n.border_color, dmg,
+                    n.radius, col, n.border_w.to_i32(), n.border_color, dmg,
                 )
             }
             .Text => {
@@ -792,14 +805,14 @@ pub fn Renderer.render_frame_rich_offset(
                         px_count += draw_rounded_rect(
                             mut r.fb, r.width, r.height,
                             lx, ly, n.comp_w, n.comp_h,
-                            n.radius.to_i32(), 0u32, n.border_w.to_i32(), n.border_color, eff_clip,
+                            n.radius, 0u32, n.border_w.to_i32(), n.border_color, eff_clip,
                         )
                     }
                 } else {
                     px_count += draw_rounded_rect(
                         mut r.fb, r.width, r.height,
                         lx, ly, n.comp_w, n.comp_h,
-                        n.radius.to_i32(), col, n.border_w.to_i32(), n.border_color, eff_clip,
+                        n.radius, col, n.border_w.to_i32(), n.border_color, eff_clip,
                     )
                 }
             }
@@ -835,7 +848,7 @@ pub fn Renderer.render_frame_rich_offset(
                     if n.kind == .TextInput && n.active_focus {
                         px_count += draw_rounded_rect(
                             mut r.fb, r.width, r.height,
-                            line_x + lw, line_y, 1i32, line_h, 0i32, tc, 0i32, 0u32, eff_clip,
+                            line_x + lw, line_y, 1i32, line_h, 0.0, tc, 0i32, 0u32, eff_clip,
                         )
                     }
                     line_y += line_h

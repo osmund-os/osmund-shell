@@ -42,11 +42,20 @@ pub struct ShellRuntime {
     pub laid_out: bool
     pub hypr_sock_cmd: str
     priv hypr_seen: str
-    pub nodes_loaded: u64
     priv apps_seen: str
     priv apps_checked_ms: u64
-    priv battery_checked_ms: u64
-    priv network_checked_ms: u64
+    priv asked_ms: [u64; 8]
+    /// Announced, not looked at yet
+    priv told: u32
+    /// Longest sleep when nothing is planned. 250 where nothing can wake the shell for files and programs
+    pub idle_ms: u64
+    priv watched_paths: Set<str>
+    priv watched_docs: u64
+    /// Programs whose end can't be announced
+    pub unheard: bool
+    /// What to be woken for, and what is being announced already
+    pub wants: osmund_shell.wake.Wants
+    pub hears: u32
     pub vp_width: i32
     pub vp_height: i32
     pub watched_qml: Vec<WatchedFile>
@@ -85,11 +94,16 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         laid_out: false
         hypr_sock_cmd: ""
         hypr_seen: ""
-        nodes_loaded: 0u64
         apps_seen: ""
         apps_checked_ms: 0u64
-        battery_checked_ms: 0u64
-        network_checked_ms: 0u64
+        asked_ms: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        told: 0u32
+        idle_ms: 250u64
+        watched_paths: Set.new()
+        watched_docs: 0u64
+        unheard: false
+        wants: osmund_shell.wake.Wants.new()
+        hears: 0u32
         vp_width: vp_w
         vp_height: vp_h
         watched_qml: Vec.new()
@@ -307,27 +321,24 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
     }
     rt.eng.expand_repeaters()
 
-    rt.load_new_components(0u64)
+    rt.load_new_components()
     rt.record_watched_docs()
 }
 
 /// Loads the files of components among the nodes from `start` on. Lists that grow while the shell
 /// runs make new ones, so this is called again whenever nodes have been added.
-pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime, start: u64) needs { std.sys.Fs } {
-    // Hydrate top-level custom QML components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`,
-    // `SetupWizard`, `UiDescribe`, `ComputerOverlay`, etc.) cleanly in 1 fast pass (zero O(N^2) blowup on hidden sub-controls)
+pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs } {
     // Each round looks only at nodes the round before created, so a component used inside
     // another component loads too without going over the whole tree again
-    let from: u64 = start
     let round: u32 = 0u32
-    while from < rt.eng.nodes.len() && round < osmund_shell.reactive.MAX_COMPONENT_DEPTH {
+    while rt.eng.new_nodes.len() > 0u64 && round < osmund_shell.reactive.MAX_COMPONENT_DEPTH {
         round += 1u32
-        let upto = rt.eng.nodes.len()
-        for i in from..upto {
-            if rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
+        let batch = std.mem.replace(mut rt.eng.new_nodes, Vec.new())
+        for nid in batch {
+            let i = nid.to_u64()
+            if !rt.eng.nodes[i].alive || rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
             let tname = rt.eng.nodes[i].type_name.clone()
             let fdoc = rt.eng.nodes[i].doc_id
-            let nid = rt.eng.nodes[i].id
             if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
                 let cdoc = rt.eng.load_document(comp_path)
                 if cdoc != osmund_shell.reactive.INVALID_NODE {
@@ -340,9 +351,7 @@ pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime, start: u64) needs 
         }
         rt.eng.expand_repeaters()
         if rt.eng.nodes.len() > MAX_NODES { break }
-        from = upto
     }
-    rt.nodes_loaded = rt.eng.nodes.len()
 }
 
 /// Checks if any `LazyLoader` became `active` or `loading` (e.g. via `Timer`), hydrating its subtree on demand.
@@ -487,6 +496,7 @@ pub fn ShellRuntime.poll_file_views(mut rt: ShellRuntime) -> u64 needs { std.sys
                 if was_loaded {
                     rt.eng.invoke_handler(nid, "onFileChanged", empty_args)
                 }
+                rt.eng.mark_dependents_dirty(nid, osmund_shell.intern.SYM_TEXT)
                 rt.eng.invoke_handler(nid, "onLoaded", empty_args)
                 changed += 1u64
             }
@@ -751,7 +761,9 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
     if rt.eng.anims.active.len() > 0u64 {
         return 8i32
     }
-    let best: u64 = 250u64
+    let best: u64 = rt.idle_ms
+    if rt.told != 0u32 { best = 120u64 }
+    if rt.unheard { best = std.num.min(best, 30u64) }
     for i in 0..rt.eng.timers.len() {
         if !rt.eng.timers[i].running { continue }
         let nf = rt.eng.timers[i].next_fire_ms
@@ -765,7 +777,7 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
             if rem < best { best = rem }
         }
     }
-    std.num.clamp(best, 1u64, 250u64).to_i32()
+    std.num.clamp(best, 1u64, 60_000u64).to_i32()
 }
 
 /// Fires due `Timer` nodes based on monotonic millisecond clock.
@@ -902,6 +914,7 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
         rt.eng.processes[i].started = true
         let begun: Option<std.sys.IoChild> = try { .Some(start_process(argv, input)?) } catch { _ => .None }
         if move begun is .Some(ch) {
+            if rt.idle_ms > 250u64 { rt.wants.pids.push(ch.pid()) }
             table.items.push_linear(RunningProc { node_id: nid, child: move ch, out: std.bytes.Bytes.with_capacity(256u64) })
         } else {
             let nothing = std.bytes.Bytes.with_capacity(0u64)
@@ -1516,10 +1529,14 @@ priv fn apps_signature() -> str needs { std.sys.Fs, std.sys.Env } {
     out
 }
 
-/// Notices new apps, battery changes and network changes, each only if something on screen shows it.
-pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    if rt.eng.desktop_scanned && now_ms >= rt.apps_checked_ms + 2_000u64 {
+/// Notices new apps and changes of battery, network, sound, Bluetooth and media, each only if
+/// something on screen shows it. `woke` says what the system announced; what it can't announce
+/// here is looked at now and then instead.
+pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64, woke: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let told = (rt.told | woke)
+    if rt.eng.desktop_scanned && ((told & osmund_shell.wake.FILES) != 0u32 || now_ms >= rt.apps_checked_ms + 60_000u64 || rt.idle_ms <= 250u64 && now_ms >= rt.apps_checked_ms + 2_000u64) {
         rt.apps_checked_ms = now_ms
+        told = told & (osmund_shell.wake.FILES ^ 0xFFFFFFFFu32)
         let sig = apps_signature()
         if sig != rt.apps_seen {
             rt.apps_seen = move sig
@@ -1527,8 +1544,8 @@ pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64) needs { std.
             rt.eng.service_changed("DesktopEntries")
         }
     }
-    if rt.eng.service_used("UPower") && now_ms >= rt.battery_checked_ms + 10_000u64 {
-        rt.battery_checked_ms = now_ms
+    // The battery's level isn't announced, only the charger is
+    if rt.eng.service_used("UPower") && rt.due(osmund_shell.wake.POWER, mut told, now_ms, 30_000u64, 10_000u64) {
         let b = osmund_shell.services.read_battery_info()
         if b.percentage != rt.eng.battery.percentage || b.state != rt.eng.battery.state || b.present != rt.eng.battery.present {
             rt.eng.battery = move b
@@ -1536,14 +1553,88 @@ pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64) needs { std.
             rt.eng.service_changed("UPower")
         }
     }
-    if rt.enable_processes && rt.eng.service_used("Networking") && now_ms >= rt.network_checked_ms + 5_000u64 {
-        rt.network_checked_ms = now_ms
-        let n = osmund_shell.services_live.probe_network()
-        if n.connected != rt.eng.net_state.connected || n.wifi_enabled != rt.eng.net_state.wifi_enabled || n.ssid != rt.eng.net_state.ssid {
-            rt.eng.net_state = move n
-            rt.eng.service_changed("Networking")
+    if rt.enable_processes {
+        if rt.eng.service_used("Pipewire") && rt.due(osmund_shell.wake.AUDIO, mut told, now_ms, 60_000u64, 3_000u64) {
+            let _ = rt.eng.update_audio(osmund_shell.services_live.probe_audio(rt.eng.audio_nodes))
+        }
+        if rt.eng.service_used("Networking") && rt.due(osmund_shell.wake.NETWORK, mut told, now_ms, 60_000u64, 5_000u64) {
+            let n = osmund_shell.services_live.probe_network()
+            if n.connected != rt.eng.net_state.connected || n.wifi_enabled != rt.eng.net_state.wifi_enabled || n.ssid != rt.eng.net_state.ssid {
+                rt.eng.net_state = move n
+                rt.eng.service_changed("Networking")
+            }
+        }
+        if rt.eng.service_used("Bluetooth") && rt.due(osmund_shell.wake.BLUETOOTH, mut told, now_ms, 60_000u64, 5_000u64) {
+            rt.eng.bt_state = osmund_shell.services_live.probe_bluetooth()
+            rt.eng.bt_enabled = rt.eng.bt_state.enabled
+            rt.eng.service_changed("Bluetooth")
+        }
+        if rt.eng.service_used("Mpris") && rt.due(osmund_shell.wake.MEDIA, mut told, now_ms, 60_000u64, 5_000u64) {
+            rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
+            rt.eng.service_changed("Mpris")
         }
     }
+    rt.told = told
+    if rt.eng.dirty_queue.len() > 0u64 { rt.eng.flush_bindings() }
+}
+
+/// Whether to ask a service again: it announced a change (several at once count as one), or it
+/// is time to look anyway. `rarely` is for services that announce their changes.
+priv fn ShellRuntime.due(mut rt: ShellRuntime, kind: u32, mut told: u32, now_ms: u64, rarely: u64, often: u64) -> bool {
+    let slot = kind.trailing_zeros().to_u64()
+    let last = rt.asked_ms[slot]
+    rt.wants.services = rt.wants.services | kind
+    let hears = (rt.hears & kind) != 0u32
+    let since = now_ms - std.num.min(last, now_ms)
+    let ask = last == 0u64 || since >= (if hears { rarely } else { often }) || (told & kind) != 0u32 && since >= 120u64
+    if ask {
+        rt.asked_ms[slot] = std.num.max(now_ms, 1u64)
+        told = told & (kind ^ 0xFFFFFFFFu32)
+    }
+    ask
+}
+
+/// Puts every file the shell reads on the list that wakes it.
+pub fn ShellRuntime.watch_files(mut rt: ShellRuntime) needs { std.sys.Env } {
+    for i in 0..rt.eng.file_views.len() {
+        let p = rt.eng.file_views[i].path.clone()
+        if !p.is_empty() && p != "undefined" { rt.watch_file(p) }
+    }
+    if rt.watched_docs == rt.watched_qml.len() { return }
+    rt.watched_docs = rt.watched_qml.len()
+    for i in 0..rt.watched_qml.len() {
+        let p = rt.watched_qml[i].path.clone()
+        rt.watch_file(p)
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    for rel in ["osmund/current/layout.json", "obuntu/current/layout.json", "osmund/display-safe-areas.json", "obuntu/display-safe-areas.json"] {
+        rt.watch_file(std.path.join(xdg, rel))
+    }
+    rt.watch_file("/run/osmund/display-safe-areas.json")
+    rt.watch_file(std.path.join(home, ".local/share/applications"))
+    // Any app added or removed also changes this list
+    for f in ["/usr/share/applications/mimeinfo.cache", "/usr/local/share/applications/mimeinfo.cache"] { rt.watch_file(f) }
+}
+
+priv fn ShellRuntime.watch_file(mut rt: ShellRuntime, path: str) {
+    if rt.watched_paths.contains(path) { return }
+    // Nothing in there announces a change, the slow look covers them
+    if !path.starts_with("/sys/") && !path.starts_with("/proc/") { rt.wants.files.push(path.clone()) }
+    let _ = rt.watched_paths.insert(path.clone())
+}
+
+/// A file or program is waiting for its first look.
+pub fn ShellRuntime.has_new_work(rt: ShellRuntime) -> bool {
+    for i in 0..rt.eng.file_views.len() {
+        if !rt.eng.file_views[i].loaded_once && !rt.eng.file_views[i].path.is_empty() && rt.eng.file_views[i].path != "undefined" { return true }
+    }
+    if !rt.enable_processes { return false }
+    for i in 0..rt.eng.processes.len() {
+        if rt.eng.processes[i].running && !rt.eng.processes[i].started && rt.eng.processes[i].command.len() > 0u64 { return true }
+        if !rt.eng.processes[i].running && rt.eng.processes[i].started { return true }
+    }
+    false
 }
 
 /// Sends queued `Hyprland.dispatch(cmd)` calls over the window manager's socket.
@@ -1560,14 +1651,12 @@ pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Pro
     rt.flush_dispatches()
 
     if rt.enable_processes && rt.eng.services_requested {
-        rt.eng.pw_state = osmund_shell.services_live.probe_pipewire()
-        rt.eng.audio_vol = rt.eng.pw_state.sink_vol
-        rt.eng.audio_muted = rt.eng.pw_state.sink_muted
+        let _ = rt.eng.update_audio(osmund_shell.services_live.probe_audio(rt.eng.audio_nodes))
         rt.eng.bt_state = osmund_shell.services_live.probe_bluetooth()
         rt.eng.bt_enabled = rt.eng.bt_state.enabled
         rt.eng.net_state = osmund_shell.services_live.probe_network()
         rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
-        for name in ["Pipewire", "Bluetooth", "Networking", "Mpris"] { rt.eng.service_changed(name) }
+        for name in ["Bluetooth", "Networking", "Mpris"] { rt.eng.service_changed(name) }
         rt.eng.flush_bindings()
         rt.eng.services_requested = false
     }
@@ -1912,7 +2001,7 @@ test "runtime executes ALL 3 real OSmund JS helper libraries (BatteryHelper, Ric
 
 test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, UiDescribe IPC, Array.from)" {
     provide { std.sys.Host } {
-        let src = "ShellRoot {\n  id: root\n  property bool arrFromOk: Array.from(\"ok\").join(\"-\") === \"o-k\"\n  property bool finOk: isFinite(42) && !isFinite(Infinity) && !Number.isFinite(NaN)\n  property bool upowerOk: typeof UPower.displayDevice.percentage === \"number\"\n  property bool pipewireOk: typeof Pipewire.defaultAudioSink.audio.volume === \"number\"\n  property bool hyprOk: Array.isArray(Hyprland.workspaces.values) && Array.isArray(Hyprland.toplevels.values)\n  property int desktopCount: DesktopEntries.applications.values.length\n  IpcHandler { target: \"probe\"; property string status: \"ready\"; function ping() { return \"pong\"; } }\n}"
+        let src = "ShellRoot {\n  id: root\n  property bool arrFromOk: Array.from(\"ok\").join(\"-\") === \"o-k\"\n  property bool finOk: isFinite(42) && !isFinite(Infinity) && !Number.isFinite(NaN)\n  property bool upowerOk: typeof UPower.displayDevice.percentage === \"number\"\n  property bool pipewireOk: Pipewire.defaultAudioSink === null && Pipewire.nodes.values.length === 0\n  property bool hyprOk: Array.isArray(Hyprland.workspaces.values) && Array.isArray(Hyprland.toplevels.values)\n  property int desktopCount: DesktopEntries.applications.values.length\n  IpcHandler { target: \"probe\"; property string status: \"ready\"; function ping() { return \"pong\"; } }\n}"
         let rt = ShellRuntime.new(1280i32, 720i32)
         rt.eng.battery = osmund_shell.services.read_battery_info()
     rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
@@ -2333,10 +2422,95 @@ test "a list that fills up later loads its components" {
         rt.eng.set_prop(rt.eng.root_node, "names", .Array { id: aid })
         rt.eng.flush_bindings()
         rt.eng.expand_repeaters()
-        rt.load_new_components(rt.nodes_loaded)
+        rt.load_new_components()
         rt.eng.flush_bindings()
         let seen = false
         for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].text == "tile one" { seen = true } }
         assert seen
+    }
+}
+
+/// Reads the summer-time changes from ten years back to ten years ahead.
+pub fn ShellRuntime.load_time_zone(mut rt: ShellRuntime) needs { std.sys.Clock } {
+    let now = (std.perf.now_ns() / 1000000u64).to_i64() + rt.eng.wall_off_ms
+    let week = 604800000i64
+    let at = now - 522i64 * week
+    let off = zone_offset_ms(at)
+    rt.eng.tz_off_ms = zone_offset_ms(now)
+    rt.eng.tz_steps.clear()
+    rt.eng.tz_steps.push((-9000000000000000i64, off))
+    for _w in 0..1044 {
+        let next = at + week
+        let o = zone_offset_ms(next)
+        if o != off {
+            let lo = at
+            let hi = next
+            while hi - lo > 1000i64 {
+                let mid = lo + (hi - lo) / 2i64
+                if zone_offset_ms(mid) == off { lo = mid } else { hi = mid }
+            }
+            rt.eng.tz_steps.push((hi / 1000i64 * 1000i64, o))
+            off = o
+        }
+        at = next
+    }
+}
+
+/// How far local time is ahead of UTC at a moment.
+priv fn zone_offset_ms(ms: i64) -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1_000_000i64 })? * 1_000i64 } catch { _ => 0i64 }
+}
+
+priv fn shown_count(rt: ShellRuntime, t: str) -> u64 {
+    let n = 0u64
+    for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].alive && rt.eng.nodes[i].text == t { n += 1u64 } }
+    n
+}
+
+test "Lists keep what is still there, changed rows show, and removed items are given back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("osmund-shell-lists")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let main = std.path.join(tmp.path(), "shell.qml")
+        std.sys.write_text(main, "ShellRoot { id: r; property var rows: []; property int ticks: 0\n function fill(n, tag) { const a = []; for (let i = 0; i < n; i++) a.push({ name: tag + i }); r.rows = a; }\n ListModel { id: lm }\n function addRows() { lm.append({ key: \"a\" }); lm.append({ key: \"b\" }); lm.append({ key: \"c\" }); }\n function moveRow() { lm.move(2, 0, 1); }\n PanelWindow { width: 400; height: 400\n Repeater { model: r.rows; delegate: Text { required property var modelData; text: modelData.name + r.ticks } }\n Repeater { model: lm; delegate: Text { text: \"k\" + key } } } }")?
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        let root = rt.eng.root_node
+        let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 3i64 }, .Str { v: "x" }])
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        assert shown_count(rt, "x20") == 1u64
+        // As many rows, other contents
+        let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 3i64 }, .Str { v: "y" }])
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        assert shown_count(rt, "x20") == 0u64 && shown_count(rt, "y20") == 1u64
+
+        let _ = rt.eng.invoke_method(root, "addRows", [])
+        rt.eng.expand_repeaters()
+        assert shown_count(rt, "ka") == 1u64 && shown_count(rt, "kc") == 1u64
+        let c_node = 0u64
+        for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].alive && rt.eng.nodes[i].text == "kc" { c_node = i } }
+        let _ = rt.eng.invoke_method(root, "moveRow", [])
+        rt.eng.expand_repeaters()
+        assert rt.eng.nodes[c_node].text == "kc"
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(c_node.to_u32(), "index")) == 0i64
+
+        // Growing and emptying a list again and again takes no more room
+        let nodes_after = 0u64
+        let heap_after = 0u64
+        for round in 0..40 {
+            let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 30i64 }, .Str { v: "z" }])
+            rt.eng.flush_bindings()
+            rt.eng.expand_repeaters()
+            let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 0i64 }, .Str { v: "z" }])
+            rt.eng.flush_bindings()
+            rt.eng.expand_repeaters()
+            rt.eng.collect()
+            if round == 2 { nodes_after = rt.eng.nodes.len(); heap_after = rt.eng.heap.objects.len() + rt.eng.heap.arrays.len() }
+        }
+        assert rt.eng.nodes.len() == nodes_after
+        assert rt.eng.heap.objects.len() + rt.eng.heap.arrays.len() == heap_after
+        assert rt.eng.nodes[c_node].text == "kc"
     }
 }

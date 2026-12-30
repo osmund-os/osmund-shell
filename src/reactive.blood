@@ -613,8 +613,14 @@ pub struct Engine {
 
     pub nodes: Vec<SceneNode>
     pub root_node: u32
+    /// Made since the runtime last looked; some still need their component's file
+    pub new_nodes: Vec<u32>
+    pub dead_nodes: Vec<u32>
+    priv free_nodes: Vec<u32>
+    priv free_bindings: Vec<u32>
     pub wall_off_ms: i64 // wall clock minus monotonic clock
     pub tz_off_ms: i64   // local time minus UTC
+    pub tz_steps: Vec<(i64, i64)>   // when that changes: (from, offset), oldest first
     pub singletons: Map<str, u32>
     pub ns_singletons: Map<str, Map<str, u32>> // e.g. "Commons" -> { "Color": nid, "Style": nid }
     pub js_libs: Map<str, u32> // alias -> object_id in ValueHeap
@@ -624,7 +630,8 @@ pub struct Engine {
     pub desktop_requested: bool
     pub battery: osmund_shell.services.BatteryInfo
     pub power_devices: Vec<osmund_shell.services_live.PowerDevice>
-    pub pw_state: osmund_shell.services_live.PipewireState
+    /// Speakers and microphones, with the objects scripts hold on to
+    pub audio_nodes: Vec<osmund_shell.services_live.AudioNode>
     pub bt_state: osmund_shell.services_live.BluetoothState
     pub net_state: osmund_shell.services_live.NetworkState
     pub mpris_players: Vec<osmund_shell.services_live.MprisPlayer>
@@ -638,8 +645,6 @@ pub struct Engine {
     pub session_lock_requested: bool
     pub services_requested: bool
     pub now_ms: u64
-    pub audio_vol: f64
-    pub audio_muted: bool
     pub bt_enabled: bool
     pub power_profile: i64
     pub shell_layout: ShellLayoutState
@@ -703,8 +708,13 @@ pub fn Engine.new() -> Engine {
         entry_path: ""
         nodes: Vec.with_capacity(256u64)
         root_node: INVALID_NODE
+        new_nodes: Vec.new()
+        dead_nodes: Vec.new()
+        free_nodes: Vec.new()
+        free_bindings: Vec.new()
         wall_off_ms: 0i64
         tz_off_ms: 0i64
+        tz_steps: Vec.new()
         singletons: Map.new()
         ns_singletons: Map.new()
         js_libs: Map.new()
@@ -714,10 +724,7 @@ pub fn Engine.new() -> Engine {
         desktop_requested: false
         battery: osmund_shell.services.BatteryInfo { present: false, percentage: 1.0, state: 4i64, status_str: "Full" }
         power_devices: Vec.new()
-        pw_state: osmund_shell.services_live.PipewireState {
-            sink_vol: 0.75, sink_muted: false, source_vol: 0.75, source_muted: false,
-            sink_name: "Default Output", source_name: "Default Microphone"
-        }
+        audio_nodes: Vec.new()
         bt_state: osmund_shell.services_live.BluetoothState {
             enabled: true, powered: true, discovering: false, adapter_name: "hci0", devices: Vec.new()
         }
@@ -742,8 +749,6 @@ pub fn Engine.new() -> Engine {
         session_lock_requested: false
         services_requested: false
         now_ms: 0u64
-        audio_vol: 0.75
-        audio_muted: false
         bt_enabled: true
         power_profile: 1i64
         shell_layout: ShellLayoutState.from_preset("osmund")
@@ -1322,8 +1327,11 @@ priv fn Engine.instantiate_object(
     let tname = e.docs[di].arena.objects[obj_id.to_u64()].type_name.clone()
     let qid = e.docs[di].arena.objects[obj_id.to_u64()].id_name.clone()
     let kind = classify_type(tname)
+    // `component Slider: Item {}` wins over a built-in of the same name
+    if kind != .Custom && e.own_component(scope_root_in, tname) is .Some(_) { kind = .Custom }
 
-    let nid = e.nodes.len().to_u32()
+    let again: Option<u32> = try e.free_nodes.pop()
+    let nid = again ?? e.nodes.len().to_u32()
     let around = if scope_root_in == INVALID_NODE { nid } else { scope_root_in }
     // Every copy of a delegate has its own ids, and its root's properties are plain names inside it
     let own = e.fresh_scope
@@ -1332,7 +1340,8 @@ priv fn Engine.instantiate_object(
     let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
     node.own_scope = own
     node.qml_id = qid.clone()
-    e.nodes.push(move node)
+    if again is .Some(_) { e.nodes[nid.to_u64()] = move node } else { e.nodes.push(move node) }
+    e.new_nodes.push(nid)
 
     if parent != INVALID_NODE && parent.to_u64() < e.nodes.len() {
         e.nodes[parent.to_u64()].children.push(nid)
@@ -1500,23 +1509,167 @@ priv fn Engine.instantiate_object(
 
     // 6. If this is an inline `component Foo: Bar {}` instance, hydrate its base definition now
     if kind == .Custom {
-        let at = sroot
-        let ups: u32 = 0u32
-        while at != INVALID_NODE && at.to_u64() < e.nodes.len() && ups < MAX_COMPONENT_DEPTH {
-            if e.nodes[at.to_u64()].inline_comps.get_view(tname) is .Some(ic_pair) {
-                let ic_doc = ic_pair.0
-                let ic_obj = ic_pair.1
-                e.hydrate_node_from_ast(nid, ic_doc, ic_obj, depth + 1u32)
-                break
-            }
-            let up = e.nodes[at.to_u64()].scope_root
-            if up == at { break }
-            at = up
-            ups += 1u32
+        if e.own_component(sroot, tname) is .Some(ic) {
+            let (ic_doc, ic_obj) = ic
+            e.hydrate_node_from_ast(nid, ic_doc, ic_obj, depth + 1u32)
         }
     }
 
     nid
+}
+
+/// A `component Name: Base {}` written in this file or in one it is used from.
+priv fn Engine.own_component(e: Engine, scope: u32, tname: str) -> Option<(u32, u32)> {
+    let at = scope
+    let ups: u32 = 0u32
+    while at != INVALID_NODE && at.to_u64() < e.nodes.len() && ups < MAX_COMPONENT_DEPTH {
+        if e.nodes[at.to_u64()].inline_comps.get_view(tname) is .Some(ic) { return .Some((ic.0, ic.1)) }
+        let up = e.nodes[at.to_u64()].scope_root
+        if up == at { break }
+        at = up
+        ups += 1u32
+    }
+    .None
+}
+
+/// Takes an item and everything in it out of use: no more timers, bindings or handlers.
+/// `collect` gives its memory back.
+pub fn Engine.remove_node(mut e: Engine, nid: u32) {
+    if nid.to_u64() >= e.nodes.len() || !e.nodes[nid.to_u64()].alive { return }
+    let stack: Vec<u32> = Vec.with_capacity(16u64)
+    stack.push(nid)
+    let at = 0u64
+    while at < stack.len() {
+        let ni = stack[at].to_u64()
+        at += 1u64
+        for ci in 0..e.nodes[ni].children.len() {
+            let c = e.nodes[ni].children[ci]
+            if c.to_u64() < e.nodes.len() && e.nodes[c.to_u64()].alive { stack.push(c) }
+        }
+        if e.nodes[ni].handlers.contains("Component.onDestruction") {
+            let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.invoke_handler(ni.to_u32(), "Component.onDestruction", none)
+        }
+    }
+    for id in stack {
+        let ni = id.to_u64()
+        e.nodes[ni].alive = false
+        e.nodes[ni].visible = false
+        e.nodes[ni].computed_visible = false
+        e.dead_nodes.push(id)
+        if e.active_focus_node == id { e.active_focus_node = INVALID_NODE }
+        if e.pressed_mouse_area == id { e.pressed_mouse_area = INVALID_NODE }
+        if e.last_click_node == id { e.last_click_node = INVALID_NODE }
+    }
+    for i in 0..e.timers.len() {
+        if e.timers[i].running && !e.nodes[e.timers[i].node_id.to_u64()].alive { e.timers[i].running = false }
+    }
+    // A program whose `Process` is gone is stopped, as Quickshell does
+    for i in 0..e.processes.len() {
+        if e.processes[i].running && !e.nodes[e.processes[i].node_id.to_u64()].alive { e.processes[i].running = false }
+    }
+}
+
+/// Worth calling `collect` now.
+pub fn Engine.wants_collect(e: Engine) -> bool {
+    e.dead_nodes.len() > 256u64 || e.heap.made > 20_000u64
+}
+
+/// Gives back values and removed items nothing refers to any more. Only call it between events,
+/// when no script is running.
+pub fn Engine.collect(mut e: Engine) {
+    if e.scopes.len() > 0u64 || e.flushing || e.active_binding != INVALID_NODE { return }
+    if e.dead_nodes.len() > 0u64 { e.forget_dead_nodes() }
+
+    let m = osmund_shell.value.Marks.new(e.heap, e.nodes.len())
+    for i in 0..e.nodes.len() {
+        if !e.nodes[i].alive { continue }
+        let vals = e.nodes[i].props.values_view()
+        for k in 0..vals.len() { m.value(vals[k]) }
+        m.node_ref(e.nodes[i].scope_root)
+        m.node_ref(e.nodes[i].parent)
+        for line in [e.nodes[i].anc_top, e.nodes[i].anc_bottom, e.nodes[i].anc_left, e.nodes[i].anc_right, e.nodes[i].anc_hc, e.nodes[i].anc_vc] {
+            if line >= 0i64 { m.node_ref((line & 0xFFFFFFFFi64).to_u32()) }
+        }
+    }
+    for v in e.deferred_calls { m.value(v) }
+    let libs = e.js_libs.values_view()
+    for k in 0..libs.len() { m.object(libs[k]) }
+    for id in [e.hypr_workspaces_arr, e.hypr_toplevels_arr, e.hypr_monitors_arr, e.screen_arr_id] { m.array(id) }
+    for n in e.audio_nodes { m.object(n.oid) }
+    m.follow(e.heap)
+    let _ = e.heap.sweep(m)
+
+    let still: Vec<u32> = Vec.new()
+    for id in e.dead_nodes {
+        if m.node[id.to_u64()] { still.push(id) } else { e.free_nodes.push(id) }
+    }
+    e.dead_nodes = move still
+}
+
+/// Drops the bindings, timers and other records of removed items, and empties the items.
+priv fn Engine.forget_dead_nodes(mut e: Engine) {
+    let kept_t: Vec<TimerState> = Vec.with_capacity(e.timers.len())
+    let old_t = std.mem.replace(mut e.timers, Vec.new())
+    for t in move old_t { if e.nodes[t.node_id.to_u64()].alive { kept_t.push(move t) } }
+    e.timers = move kept_t
+    let kept_f: Vec<FileViewState> = Vec.with_capacity(e.file_views.len())
+    let old_f = std.mem.replace(mut e.file_views, Vec.new())
+    for t in move old_f { if e.nodes[t.node_id.to_u64()].alive { kept_f.push(move t) } }
+    e.file_views = move kept_f
+    // One that is still being stopped goes next time
+    let kept_p: Vec<ProcessState> = Vec.with_capacity(e.processes.len())
+    let old_p = std.mem.replace(mut e.processes, Vec.new())
+    for t in move old_p { if e.nodes[t.node_id.to_u64()].alive || t.started { kept_p.push(move t) } }
+    e.processes = move kept_p
+    let kept_i: Vec<IpcTargetRec> = Vec.with_capacity(e.ipc_targets.len())
+    let old_i = std.mem.replace(mut e.ipc_targets, Vec.new())
+    for t in move old_i { if e.nodes[t.node_id.to_u64()].alive { kept_i.push(move t) } }
+    e.ipc_targets = move kept_i
+    let kept_c: Vec<u32> = Vec.with_capacity(e.connections.len())
+    for c in e.connections { if e.nodes[c.to_u64()].alive { kept_c.push(c) } }
+    e.connections = move kept_c
+    let kept_a: Vec<osmund_shell.animation.ActiveAnim> = Vec.with_capacity(e.anims.active.len())
+    let old_a = std.mem.replace(mut e.anims.active, Vec.new())
+    for a in move old_a { if e.nodes[a.node_id.to_u64()].alive { kept_a.push(move a) } }
+    e.anims.active = move kept_a
+
+    // Bindings of removed items, and what waited for them
+    let gone: Vec<bool> = Vec.filled(e.bindings.len(), false)
+    let any = false
+    for i in 0..e.bindings.len() {
+        let n = e.bindings[i].node_id
+        if n == INVALID_NODE || e.nodes[n.to_u64()].alive { continue }
+        gone[i] = true
+        any = true
+        e.bindings[i].node_id = INVALID_NODE
+        e.bindings[i].dirty = false
+        e.bindings[i].prop_name = ""
+        e.free_bindings.push(i.to_u32())
+    }
+    let old_e = std.mem.replace(mut e.dep_edges, Map.new())
+    let keys = old_e.keys_view()
+    let lists = old_e.values_view()
+    let next: Map<u64, Vec<u32>> = Map.with_capacity(keys.len())
+    for k in 0..keys.len() {
+        let n = keys[k] >> 32u64
+        if n < e.nodes.len() && !e.nodes[n].alive { continue }
+        let list: Vec<u32> = Vec.with_capacity(lists[k].len())
+        for b in lists[k] { if !any || !gone[b.to_u64()] { list.push(b) } }
+        if list.len() > 0u64 { next.insert(keys[k], move list) }
+    }
+    e.dep_edges = move next
+
+    for id in e.dead_nodes {
+        let _ = e.canvases.remove(id)
+        let blank = SceneNode.new(id, .Custom, "", 0u32, INVALID_NODE, INVALID_NODE)
+        blank.alive = false
+        blank.visible = false
+        blank.computed_visible = false
+        blank.hydrated = true
+        blank.completed_fired = true
+        e.nodes[id.to_u64()] = move blank
+    }
 }
 
 /// Upgrades a `.Custom` node in-place using a loaded component's root AST object
@@ -1673,7 +1826,7 @@ priv fn Engine.dispatch_connections(mut e: Engine, target_node: u32, handler_nam
     for i in 0..n {
         let cid = e.connections[i]
         let ci = cid.to_u64()
-        if ci >= e.nodes.len() { continue }
+        if ci >= e.nodes.len() || !e.nodes[ci].alive { continue }
         let tv = e.nodes[ci].props.get_view(osmund_shell.intern.SYM_TARGET)
         if tv is .Some(v) {
             if v is .NodeRef { id: tid } {
@@ -1726,8 +1879,7 @@ priv fn Engine.register_binding(
             return
         }
     }
-    let bid = e.bindings.len().to_u32()
-    e.bindings.push(BindingRec {
+    let rec = BindingRec {
         node_id: node_id
         sym_id: sym_id
         prop_name: prop_name.clone()
@@ -1735,7 +1887,10 @@ priv fn Engine.register_binding(
         expr_id: expr_id
         scope_root: scope_root
         dirty: true
-    })
+    }
+    let old_place: Option<u32> = try e.free_bindings.pop()
+    let bid = old_place ?? e.bindings.len().to_u32()
+    if old_place is .Some(_) { e.bindings[bid.to_u64()] = move rec } else { e.bindings.push(move rec) }
     e.dirty_queue.push(bid)
     e.subsystems_dirty = true
 }
@@ -1768,6 +1923,7 @@ priv fn Engine.settle_bindings(mut e: Engine) {
             e.bindings[bi].dirty = false
 
             let nid = e.bindings[bi].node_id
+            if nid == INVALID_NODE || !e.nodes[nid.to_u64()].alive { continue }
             let sym = e.bindings[bi].sym_id
             let doc_id = e.bindings[bi].doc_id
             let expr_id = e.bindings[bi].expr_id
@@ -1904,79 +2060,82 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
             _ => {}
         }
 
-        // Fingerprint current model (length + per-item FNV-1a) so steady frames skip in O(N) with 0 node churn
-        let h: u64 = 14695981039346656037u64 ^ items.len()
-        for k in 0..items.len() {
-            let s = osmund_shell.value.to_string(items[k])
-            let sb: [u8] = s
-            for b in sb { h = (h ^ b.to_u64()).wrapping_mul(1099598103u64) }
-            h = (h ^ (k + 17u64)).wrapping_mul(1099511628211u64)
+        // Same things in the same order: nothing to do
+        let old_items: Vec<osmund_shell.value.QmlVal> = if e.nodes[i].props.get_view(sig_sym) is .Some(ov) {
+            if ov is .Array { id: oid } { e.heap.arrays[oid.to_u64()].clone() } else { Vec.new() }
+        } else { Vec.new() }
+        let first = !e.nodes[i].props.contains(sig_sym)
+        if !first && old_items.len() == items.len() {
+            let same = true
+            for k in 0..items.len() {
+                if !osmund_shell.value.same_value(e.heap, old_items[k], items[k], 6u32) { same = false; break }
+            }
+            if same { continue }
         }
-        let sig_i = h.to_i64()
-        if e.nodes[i].props.get_view(sig_sym) is .Some(prev_sv) {
-            if osmund_shell.value.to_i64(prev_sv) == sig_i {
-                continue
+        let old_nodes: Vec<u32> = Vec.with_capacity(old_items.len())
+        if e.nodes[i].props.get_view(gen_sym) is .Some(ov) {
+            if ov is .Array { id: oid } {
+                for v in e.heap.arrays[oid.to_u64()] { if v is .NodeRef { id } { old_nodes.push(id) } }
             }
         }
 
-        // Deactivate & detach previous generated children if re-expanding dynamically
-        if e.nodes[i].props.get_view(gen_sym) is .Some(old_gv) {
-            if old_gv is .Array { id: old_aid } {
-                let old_n = e.heap.arr_len(old_aid)
-                for oi in 0..old_n {
-                    if e.heap.arr_get(old_aid, oi) is .NodeRef { id: old_cid } {
-                        if old_cid.to_u64() < e.nodes.len() {
-                            e.nodes[old_cid.to_u64()].alive = false
-                            e.nodes[old_cid.to_u64()].visible = false
-                            e.nodes[old_cid.to_u64()].computed_visible = false
-                        }
-                    }
-                }
-                if parent_for_del.to_u64() < e.nodes.len() {
-                    let kept_c: Vec<u32> = Vec.with_capacity(e.nodes[parent_for_del.to_u64()].children.len())
-                    for ci in 0..e.nodes[parent_for_del.to_u64()].children.len() {
-                        let cid = e.nodes[parent_for_del.to_u64()].children[ci]
-                        if cid.to_u64() < e.nodes.len() && e.nodes[cid.to_u64()].alive {
-                            kept_c.push(cid)
-                        }
-                    }
-                    e.nodes[parent_for_del.to_u64()].children = move kept_c
-                }
+        // What was there stays: first by being the same thing (a ListModel's rows can move), then
+        // by place, with new contents. Only the rest is made new.
+        let made: Vec<u32> = Vec.filled(items.len(), INVALID_NODE)
+        let used: Vec<bool> = Vec.filled(old_nodes.len(), false)
+        for k in 0..items.len() {
+            let .Object { id: want } = items[k] else { continue }
+            for step in 0..old_nodes.len() {
+                let o = (k + step) % old_nodes.len()
+                if used[o] || o >= old_items.len() { continue }
+                if old_items[o] is .Object { id: have } && have == want { made[k] = old_nodes[o]; used[o] = true; break }
             }
         }
+        for k in 0..items.len() {
+            if made[k] == INVALID_NODE && k < old_nodes.len() && !used[k] { made[k] = old_nodes[k]; used[k] = true }
+        }
+        for o in 0..old_nodes.len() { if !used[o] { e.remove_node(old_nodes[o]) } }
 
         let instances: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(items.len())
+        let is_list_model = model_v is .NodeRef { .. }
         for k in 0..items.len() {
-            e.fresh_scope = true
-            let child_nid = e.instantiate_object(doc_id, tmpl_obj, parent_for_del, sroot, 1u32)
-            if child_nid != INVALID_NODE {
-                e.set_prop_by_sym(child_nid, osmund_shell.intern.SYM_INDEX, .Int { v: k.to_i64() })
-                e.set_prop_by_sym(child_nid, osmund_shell.intern.SYM_MODEL_DATA, items[k].clone())
-                instances.push(.NodeRef { id: child_nid })
+            if made[k] == INVALID_NODE {
+                e.fresh_scope = true
+                made[k] = e.instantiate_object(doc_id, tmpl_obj, parent_for_del, sroot, 1u32)
             }
+            let c = made[k]
+            if c == INVALID_NODE { continue }
+            e.set_prop_by_sym(c, osmund_shell.intern.SYM_INDEX, .Int { v: k.to_i64() })
+            e.set_prop_by_sym(c, osmund_shell.intern.SYM_MODEL_DATA, items[k].clone())
+            if is_list_model && items[k] is .Object { id: row } { e.fill_roles(c, row) }
+            instances.push(.NodeRef { id: c })
         }
-        // What a Repeater makes goes where the Repeater is, not after everything else
-        if kind == .Repeater && instances.len() > 0u64 && parent_for_del != nid {
-            let pi = parent_for_del.to_u64()
+        // They go where the Repeater is, not after everything else
+        let pi = parent_for_del.to_u64()
+        if pi < e.nodes.len() {
+            let mine: Set<u32> = Set.new()
+            for c in made { let _ = mine.insert(c) }
             let old = std.mem.replace(mut e.nodes[pi].children, Vec.new())
-            let n_old = old.len() - std.num.min(instances.len(), old.len())
-            let order: Vec<u32> = Vec.with_capacity(old.len())
-            let placed = false
-            for ci in 0..n_old {
-                if old[ci] == nid {
-                    for k in n_old..old.len() { order.push(old[k]) }
+            let order: Vec<u32> = Vec.with_capacity(old.len() + made.len())
+            let placed = kind != .Repeater || parent_for_del == nid
+            let at_end = placed
+            for c in old {
+                if c == nid && !placed {
+                    for m in made { if m != INVALID_NODE { order.push(m) } }
                     placed = true
                 }
-                order.push(old[ci])
+                if !mine.contains(c) && e.nodes[c.to_u64()].alive { order.push(c) }
             }
-            if !placed { for k in n_old..old.len() { order.push(old[k]) } }
+            if at_end || !placed { for m in made { if m != INVALID_NODE { order.push(m) } } }
             e.nodes[pi].children = move order
         }
         let inst_arr = e.heap.alloc_array(move instances)
+        let n_items = items.len()
         e.set_prop(nid, "instances", .Array { id: inst_arr })
-        e.set_prop_by_sym(nid, cnt_sym, .Int { v: items.len().to_i64() })
+        e.set_prop_by_sym(nid, cnt_sym, .Int { v: n_items.to_i64() })
         e.nodes[i].props.insert(gen_sym, .Array { id: inst_arr })
-        e.nodes[i].props.insert(sig_sym, .Int { v: sig_i })
+        let item_arr = e.heap.alloc_array(move items)
+        e.nodes[i].props.insert(sig_sym, .Array { id: item_arr })
         any_changed = true
     }
     if any_changed {
@@ -1984,6 +2143,86 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
         e.fire_completed_handlers()
         e.layout_dirty = true
         e.damage_dirty = true
+    }
+}
+
+/// Moves the keyboard to an item: only one has it at a time.
+pub fn Engine.give_focus(mut e: Engine, node: u32) {
+    let old = e.active_focus_node
+    if old != node && old != INVALID_NODE && old.to_u64() < e.nodes.len() && e.nodes[old.to_u64()].alive {
+        e.set_prop_by_sym(old, osmund_shell.intern.SYM_ACTIVE_FOCUS, .Bool { v: false })
+    }
+    e.active_focus_node = node
+    e.set_prop_by_sym(node, osmund_shell.intern.SYM_ACTIVE_FOCUS, .Bool { v: true })
+    e.damage_dirty = true
+}
+
+/// The item Tab goes to from `from` (Shift+Tab when not `forward`): visible, enabled items with
+/// `activeFocusOnTab`, in the order they are written, going round within the window. `from`
+/// itself when there is no other.
+pub fn Engine.next_in_focus_chain(mut e: Engine, from: u32, forward: bool) -> u32 {
+    let root = from
+    let hops: u32 = 0u32
+    while hops < 512u32 {
+        let k = e.nodes[root.to_u64()].kind
+        let up = e.nodes[root.to_u64()].parent
+        if k == .PanelWindow || k == .PopupWindow || k == .FloatingWindow || up == INVALID_NODE || up.to_u64() >= e.nodes.len() { break }
+        root = up
+        hops += 1u32
+    }
+    let tab_sym = e.intern.intern("activeFocusOnTab")
+    let en_sym = e.intern.intern("enabled")
+    // Every item in order, with whether Tab may stop there
+    let order: Vec<(u32, bool)> = Vec.new()
+    let todo: Vec<(u32, bool)> = Vec.new()
+    todo.push((root, true))
+    while todo.len() > 0u64 {
+        let next: Option<(u32, bool)> = try { .Some(todo.pop()?) } catch { _ => .None }
+        let .Some((n, open)) = next else { break }
+        let i = n.to_u64()
+        if i >= e.nodes.len() || !e.nodes[i].alive { continue }
+        let usable = open
+        if usable && n != root {
+            if e.get_prop_by_sym(n, osmund_shell.intern.SYM_VISIBLE) is .Bool { v } && !v { usable = false }
+            if e.get_prop_by_sym(n, en_sym) is .Bool { v } && !v { usable = false }
+        }
+        order.push((n, usable && n != root && osmund_shell.value.to_bool(e.get_prop_by_sym(n, tab_sym))))
+        let c = e.nodes[i].children.len()
+        while c > 0u64 {
+            c -= 1u64
+            todo.push((e.nodes[i].children[c], usable))
+        }
+    }
+    let at: u64 = 0u64
+    for i in 0..order.len() { if order[i].0 == from { at = i } }
+    for step in 1..order.len() {
+        let i = if forward { (at + step) % order.len() } else { (at + order.len() - step) % order.len() }
+        if order[i].1 { return order[i].0 }
+    }
+    from
+}
+
+/// Hands a ListModel row's values to the delegate properties declared for them.
+priv fn Engine.fill_roles(mut e: Engine, node: u32, row: u32) {
+    let keys = e.heap.obj_keys(row)
+    for k in keys {
+        let sym = e.intern.lookup(k)
+        if sym == osmund_shell.intern.SYM_INVALID || e.nodes[node.to_u64()].bound_syms.contains(sym) { continue }
+        if !e.nodes[node.to_u64()].props.contains(sym) { continue }
+        e.set_prop_by_sym(node, sym, e.heap.obj_get(row, k))
+    }
+}
+
+/// A row of a list changed in place: whatever shows it is worked out again.
+priv fn Engine.row_changed(mut e: Engine, row: u32) {
+    for i in 0..e.nodes.len() {
+        if !e.nodes[i].alive { continue }
+        if e.nodes[i].props.get_view(osmund_shell.intern.SYM_MODEL_DATA) is .Some(v) {
+            if v is .Object { id } && id == row {
+                e.fill_roles(i.to_u32(), row)
+                e.mark_dependents_dirty(i.to_u32(), osmund_shell.intern.SYM_MODEL_DATA)
+            }
+        }
     }
 }
 
@@ -2021,11 +2260,7 @@ pub fn Engine.sync_loaders(mut e: Engine) {
             }
         } else {
             if cur_item is .NodeRef { id: old_id } {
-                if old_id.to_u64() < e.nodes.len() {
-                    e.nodes[old_id.to_u64()].alive = false
-                    e.nodes[old_id.to_u64()].visible = false
-                    e.nodes[old_id.to_u64()].computed_visible = false
-                }
+                e.remove_node(old_id)
                 let kept_c: Vec<u32> = Vec.with_capacity(e.nodes[i].children.len())
                 for ci in 0..e.nodes[i].children.len() {
                     let cid = e.nodes[i].children[ci]
@@ -2063,6 +2298,7 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         else if keysym == 0xFF0Du32 { 0x01000004i64 }               // Return
         else if keysym == 0xFF8Du32 { 0x01000005i64 }               // KP_Enter
         else if keysym == 0xFF09u32 { 0x01000001i64 }               // Tab
+        else if keysym == 0xFE20u32 { 0x01000002i64 }               // Shift+Tab
         else if keysym == 0xFF08u32 { 0x01000003i64 }               // Backspace
         else if keysym == 0xFFFFu32 { 0x01000007i64 }               // Delete
         else if keysym == 0xFF51u32 { 0x01000012i64 }               // Left
@@ -2162,6 +2398,7 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
     // Bubble `Keys.on*Pressed` from focused target up through ancestors
     let cur_k = target
     let steps_k: u32 = 0u32
+    let taken = false
     while cur_k != INVALID_NODE && cur_k.to_u64() < e.nodes.len() && steps_k < 32u32 {
         let ci = cur_k.to_u64()
         let handled = false
@@ -2174,13 +2411,24 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         } else if qt_key == 0x01000005i64 && e.nodes[ci].handlers.contains("Keys.onEnterPressed") {
             e.invoke_handler(cur_k, "Keys.onEnterPressed", kargs)
             handled = true
+        } else if qt_key == 0x01000001i64 && e.nodes[ci].handlers.contains("Keys.onTabPressed") {
+            e.invoke_handler(cur_k, "Keys.onTabPressed", kargs)
+            handled = true
+        } else if qt_key == 0x01000002i64 && e.nodes[ci].handlers.contains("Keys.onBacktabPressed") {
+            e.invoke_handler(cur_k, "Keys.onBacktabPressed", kargs)
+            handled = true
         } else if e.nodes[ci].handlers.contains("Keys.onPressed") {
             e.invoke_handler(cur_k, "Keys.onPressed", kargs)
-            handled = true
+            // This one has to say it took the key, or the item around it gets its turn
+            handled = osmund_shell.value.to_bool(e.heap.obj_get(ev_oid, "accepted"))
         }
-        if handled { break }
+        if handled { taken = true; break }
         cur_k = e.nodes[ci].parent
         steps_k += 1u32
+    }
+    if !taken && target != INVALID_NODE && target.to_u64() < e.nodes.len() && (qt_key == 0x01000001i64 || qt_key == 0x01000002i64) {
+        let next = e.next_in_focus_chain(target, qt_key == 0x01000001i64)
+        if next != target { e.give_focus(next) }
     }
     e.flush_bindings()
 }
@@ -2350,9 +2598,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
                     && py >= e.nodes[ti].abs_y && py < e.nodes[ti].abs_y + e.nodes[ti].comp_h
                 if inside {
                     let tnid = e.nodes[ti].id
-                    e.active_focus_node = tnid
-                    e.set_prop(tnid, "activeFocus", .Bool { v: true })
-                    e.damage_dirty = true
+                    e.give_focus(tnid)
                     break
                 }
             }
@@ -2550,6 +2796,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
     // Builtin QML object methods
     if e.nodes[ni].kind == .FileView {
         if method_name == "text" {
+            e.record_dep(node_id, osmund_shell.intern.SYM_TEXT)
             for fi in 0..e.file_views.len() {
                 if e.file_views[fi].node_id == node_id {
                     return .Str { v: e.file_views[fi].loaded_text.clone() }
@@ -2599,9 +2846,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         }
     }
     if method_name == "forceActiveFocus" {
-        e.active_focus_node = node_id
-        e.set_prop(node_id, "activeFocus", .Bool { v: true })
-        e.damage_dirty = true
+        e.give_focus(node_id)
         return .Undefined
     }
     if method_name == "requestPaint" {
@@ -2632,8 +2877,11 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
                 nid_arr
             }
         }
+        if method_name != "get" { e.layout_dirty = true }
         if method_name == "append" && args.len() >= 1u64 {
-            e.heap.arr_push(arr_id, args[0u64].clone())
+            if args[0u64] is .Array { id: more } {
+                for k in 0..e.heap.arr_len(more) { e.heap.arr_push(arr_id, e.heap.arr_get(more, k)) }
+            } else { e.heap.arr_push(arr_id, args[0u64].clone()) }
             e.set_prop_by_sym(node_id, cnt_sym, .Int { v: e.heap.arr_len(arr_id).to_i64() })
             return .Undefined
         }
@@ -2641,6 +2889,33 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
             let ai = arr_id.to_u64()
             if ai < e.heap.arrays.len() { e.heap.arrays[ai].clear() }
             e.set_prop_by_sym(node_id, cnt_sym, .Int { v: 0i64 })
+            return .Undefined
+        }
+        if method_name == "insert" && args.len() >= 2u64 {
+            let ai = arr_id.to_u64()
+            let at = std.num.clamp(osmund_shell.value.to_i64(args[0u64]), 0i64, e.heap.arr_len(arr_id).to_i64()).to_u64()
+            let _ = try { e.heap.arrays[ai].insert(at, args[1u64].clone())?; true } catch { _ => false }
+            e.set_prop_by_sym(node_id, cnt_sym, .Int { v: e.heap.arr_len(arr_id).to_i64() })
+            return .Undefined
+        }
+        if method_name == "move" && args.len() >= 2u64 {
+            let ai = arr_id.to_u64()
+            let len = e.heap.arr_len(arr_id).to_i64()
+            let from = osmund_shell.value.to_i64(args[0u64])
+            let to = osmund_shell.value.to_i64(args[1u64])
+            let n = if args.len() >= 3u64 { osmund_shell.value.to_i64(args[2u64]) } else { 1i64 }
+            if n <= 0i64 || from < 0i64 || to < 0i64 || from + n > len || to + n > len || from == to { return .Undefined }
+            let rows = e.heap.arrays[ai].clone()
+            let rest: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(rows.len())
+            for k in 0..rows.len() {
+                if k.to_i64() < from || k.to_i64() >= from + n { rest.push(rows[k].clone()) }
+            }
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(rows.len())
+            for k in 0..rest.len() + 1u64 {
+                if k.to_i64() == to { for q in 0..n { out.push(rows[(from + q).to_u64()].clone()) } }
+                if k < rest.len() { out.push(rest[k].clone()) }
+            }
+            e.heap.arrays[ai] = move out
             return .Undefined
         }
         if method_name == "get" && args.len() >= 1u64 {
@@ -2662,6 +2937,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
                 let item = e.heap.arr_get(arr_id, idx.to_u64())
                 if item is .Object { id: oid } {
                     e.heap.obj_set(oid, osmund_shell.value.to_string(args[1u64]), args[2u64].clone())
+                    e.row_changed(oid)
                 }
             }
             return .Undefined
@@ -2715,10 +2991,8 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         return .Null
     }
     if method_name == "nextItemInFocusChain" {
-        if e.nodes[ni].children.len() > 0u64 {
-            return .NodeRef { id: e.nodes[ni].children[0u64] }
-        }
-        return .NodeRef { id: node_id }
+        let forward = args.len() == 0u64 || osmund_shell.value.to_bool(args[0u64])
+        return .NodeRef { id: e.next_in_focus_chain(node_id, forward) }
     }
     if method_name == "getContext" {
         let cw = if e.nodes[ni].comp_w > 0i32 { e.nodes[ni].comp_w } else if e.nodes[ni].w > 0.0 { e.nodes[ni].w.to_i32() } else { 64i32 }
@@ -2912,6 +3186,22 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
         if e.nodes[outer.to_u64()].methods.get_view(name) is .Some(m) {
             return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: outer, module_oid: osmund_shell.value.INVALID_REF }
         }
+    }
+    // 5c. A list row's own names, and the row itself as `model`
+    let at = node_id
+    let climbed: u32 = 0u32
+    while at != INVALID_NODE && at.to_u64() < e.nodes.len() && climbed < MAX_COMPONENT_DEPTH {
+        let row: Option<u32> = if e.nodes[at.to_u64()].props.get_view(osmund_shell.intern.SYM_MODEL_DATA) is .Some(v) {
+            if v is .Object { id } { .Some(id) } else { .None }
+        } else { .None }
+        if row is .Some(id) {
+            if name == "model" || e.heap.obj_has(id, name) {
+                e.record_dep(at, osmund_shell.intern.SYM_MODEL_DATA)
+                return if name == "model" { .Object { id } } else { e.heap.obj_get(id, name) }
+            }
+        }
+        at = e.nodes[at.to_u64()].parent
+        climbed += 1u32
     }
     // 6. Fallback singleton / lowercase JS library alias
     if e.singletons.get_view(name) is .Some(snid) {
@@ -3121,44 +3411,15 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
     }
     if gname == "Pipewire" {
         e.services_requested = true
-        if prop == "defaultAudioSink" || prop == "preferredDefaultAudioSink" {
-            let a_oid = e.heap.alloc_object()
-            e.heap.obj_set(a_oid, "volume", .Num { v: e.pw_state.sink_vol })
-            e.heap.obj_set(a_oid, "muted", .Bool { v: e.pw_state.sink_muted })
-            let s_oid = e.heap.alloc_object()
-            e.heap.obj_set(s_oid, "audio", .Object { id: a_oid })
-            e.heap.obj_set(s_oid, "description", .Str { v: e.pw_state.sink_name.clone() })
-            return .Object { id: s_oid }
+        if prop == "defaultAudioSink" || prop == "preferredDefaultAudioSink" || prop == "defaultAudioSource" || prop == "preferredDefaultAudioSource" {
+            let sink = prop.ends_with("Sink")
+            for n in e.audio_nodes { if n.is_sink == sink && n.is_default { return .Object { id: n.oid } } }
+            return .Null
         }
-        if prop == "defaultAudioSource" || prop == "preferredDefaultAudioSource" {
-            let a_oid = e.heap.alloc_object()
-            e.heap.obj_set(a_oid, "volume", .Num { v: e.pw_state.source_vol })
-            e.heap.obj_set(a_oid, "muted", .Bool { v: e.pw_state.source_muted })
-            let s_oid = e.heap.alloc_object()
-            e.heap.obj_set(s_oid, "audio", .Object { id: a_oid })
-            e.heap.obj_set(s_oid, "description", .Str { v: e.pw_state.source_name.clone() })
-            return .Object { id: s_oid }
-        }
+        if prop == "ready" { return .Bool { v: e.audio_nodes.len() > 0u64 } }
         if prop == "nodes" {
-            let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(2u64)
-            let sa = e.heap.alloc_object()
-            e.heap.obj_set(sa, "volume", .Num { v: e.pw_state.sink_vol })
-            e.heap.obj_set(sa, "muted", .Bool { v: e.pw_state.sink_muted })
-            let sn = e.heap.alloc_object()
-            e.heap.obj_set(sn, "isSink", .Bool { v: true })
-            e.heap.obj_set(sn, "isStream", .Bool { v: false })
-            e.heap.obj_set(sn, "audio", .Object { id: sa })
-            e.heap.obj_set(sn, "description", .Str { v: e.pw_state.sink_name.clone() })
-            arr.push(.Object { id: sn })
-            let ma = e.heap.alloc_object()
-            e.heap.obj_set(ma, "volume", .Num { v: e.pw_state.source_vol })
-            e.heap.obj_set(ma, "muted", .Bool { v: e.pw_state.source_muted })
-            let mn = e.heap.alloc_object()
-            e.heap.obj_set(mn, "isSink", .Bool { v: false })
-            e.heap.obj_set(mn, "isStream", .Bool { v: false })
-            e.heap.obj_set(mn, "audio", .Object { id: ma })
-            e.heap.obj_set(mn, "description", .Str { v: e.pw_state.source_name.clone() })
-            arr.push(.Object { id: mn })
+            let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(e.audio_nodes.len())
+            for n in e.audio_nodes { arr.push(.Object { id: n.oid }) }
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "values", .Array { id: e.heap.alloc_array(move arr) })
             return .Object { id: oid }
@@ -3675,7 +3936,7 @@ priv fn Engine.eval_builtin_call(
                 else if method == "formatDate" { "yyyy-MM-dd" }
                 else if method == "formatTime" { "HH:mm" }
                 else { "yyyy-MM-dd HH:mm" }
-            return .Str { v: osmund_shell.value.qt_format_datetime(ms + e.tz_off_ms, fmt) }
+            return .Str { v: osmund_shell.value.qt_format_datetime(ms + e.tz_at(ms), fmt) }
         }
         if method == "atob" && args.len() >= 1u64 {
             return .Str { v: osmund_shell.value.qt_atob(osmund_shell.value.to_string(args[0u64])) }
@@ -3829,6 +4090,8 @@ priv fn Engine.eval_builtin_call(
         }
     }
     if gname == "Date" {
+        if method == "UTC" { return .Num { v: osmund_shell.value.date_from_parts(date_args(args)).to_f64() } }
+        if method == "parse" && args.len() >= 1u64 { return e.new_date(args[0u64..1u64], true) }
         if method == "now" {
             return .Int { v: (std.perf.now_ns() / 1000000u64).to_i64() + e.wall_off_ms }
         }
@@ -3900,8 +4163,18 @@ priv fn Engine.eval_method_on_val(
             .Undefined
         }
         .Date { ms } => {
-            if method == "getTime" { return .Int { v: ms } }
-            if method == "getTimezoneOffset" { return .Int { v: -(e.tz_off_ms / 60000i64) } }
+            if method == "getTime" || method == "valueOf" { return .Int { v: ms } }
+            if date_field(method) is .Some(f) {
+                let (idx, utc) = f
+                return .Int { v: osmund_shell.value.date_parts(if utc { ms } else { ms + e.tz_at(ms) })[idx] }
+            }
+            if method == "toISOString" || method == "toJSON" {
+                let p = osmund_shell.value.date_parts(ms)
+                let frac = p[6u64] + 1000i64
+                return .Str { v: "${osmund_shell.value.qt_format_datetime(ms, "yyyy-MM-dd'T'HH:mm:ss")}.${"$frac"[1u64..4u64]}Z" }
+            }
+            if method == "toDateString" { return .Str { v: osmund_shell.value.qt_format_datetime(ms + e.tz_at(ms), "ddd MMM dd yyyy") } }
+            if method == "getTimezoneOffset" { return .Int { v: -(e.tz_at(ms) / 60000i64) } }
             .Undefined
         }
         .Str { v } => {
@@ -4825,8 +5098,7 @@ priv fn Engine.eval_expr(
             if is_new {
                 if cexpr is .Ident { name } {
                     if name == "Date" {
-                        let ms = if eval_args.len() >= 1u64 { osmund_shell.value.to_i64(eval_args[0u64]) } else { (std.perf.now_ns() / 1000000u64).to_i64() + e.wall_off_ms }
-                        return .Date { ms: ms }
+                        return e.new_date(eval_args, false)
                     }
                     if name == "Set" {
                         let oid = e.heap.alloc_object()
@@ -4858,20 +5130,23 @@ priv fn Engine.eval_expr(
             // Method call `obj.method(args)`
             if cexpr is .Member { obj, prop, .. } {
                 let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+                // `d.setDate(3)` changes the variable itself
+                if base is .Date { ms } && prop.starts_with("set") && eval_args.len() >= 1u64 {
+                    let to = e.date_set(ms, prop, eval_args)
+                    let oexpr = e.docs[di].arena.exprs[obj.to_u64()].clone()
+                    if oexpr is .Ident { name } { let _ = e.assign_local(name, .Date { ms: to }) }
+                    return .Int { v: to }
+                }
                 return e.eval_method_on_val(base, prop, eval_args)
             }
             // Direct function call `foo(args)`
             if cexpr is .Ident { name } {
                 if name == "parseInt" && eval_args.len() >= 1u64 {
-                    let s = osmund_shell.value.to_string(eval_args[0u64]).trim()
-                    let pi: Option<i64> = try std.num.parse_i64(s)
-                    if pi is .Some(iv) { return .Int { v: iv } }
-                    return .Num { v: 0.0 / 0.0 }
+                    let radix = if eval_args.len() >= 2u64 { osmund_shell.value.to_i64(eval_args[1u64]) } else { 0i64 }
+                    return parse_int_prefix(osmund_shell.value.to_string(eval_args[0u64]), radix)
                 }
                 if name == "parseFloat" && eval_args.len() >= 1u64 {
-                    let s = osmund_shell.value.to_string(eval_args[0u64]).trim()
-                    if (try std.num.parse_f64(s)) is .Ok(fv) { return .Num { v: fv } }
-                    return .Num { v: 0.0 / 0.0 }
+                    return parse_float_prefix(osmund_shell.value.to_string(eval_args[0u64]))
                 }
                 if name == "isNaN" && eval_args.len() >= 1u64 {
                     let f = osmund_shell.value.to_f64(eval_args[0u64])
@@ -4928,6 +5203,139 @@ priv fn Engine.eval_expr(
             e.call_func_val(fv, eval_args)
         }
     }
+}
+
+/// Local time minus UTC at a moment, so a summer date reads right in winter.
+priv fn Engine.tz_at(e: Engine, ms: i64) -> i64 {
+    let i = e.tz_steps.len()
+    while i > 0u64 {
+        i -= 1u64
+        let (from, off) = e.tz_steps[i]
+        if ms >= from { return off }
+    }
+    e.tz_off_ms
+}
+
+/// A local time as a moment.
+priv fn Engine.from_local(e: Engine, local: i64) -> i64 {
+    let guess = local - e.tz_at(local - e.tz_off_ms)
+    local - e.tz_at(guess)
+}
+
+/// `new Date(...)`, or `Date.parse(text)` as a number.
+priv fn Engine.new_date(e: Engine, args: [osmund_shell.value.QmlVal], as_number: bool) -> osmund_shell.value.QmlVal {
+    let now = (std.perf.now_ns() / 1000000u64).to_i64() + e.wall_off_ms
+    let ms = if args.len() == 0u64 { now }
+        else if args.len() >= 2u64 { e.from_local(osmund_shell.value.date_from_parts(date_args(args))) }
+        else if args[0u64] is .Str { v } {
+            match osmund_shell.value.parse_iso_date(v) {
+                .Some(r) => {
+                    let (at, zoned) = r
+                    if zoned { at } else { e.from_local(at) }
+                }
+                // Not a date: stays "not a number", which is what isNaN() looks for
+                .None => { return .Num { v: 0.0 / 0.0 } }
+            }
+        }
+        else {
+            let f = osmund_shell.value.to_f64(args[0u64])
+            if f != f { return .Num { v: f } }
+            osmund_shell.value.to_i64(args[0u64])
+        }
+    if as_number { .Num { v: ms.to_f64() } } else { .Date { ms: ms } }
+}
+
+priv fn Engine.date_set(e: Engine, ms: i64, method: str, args: [osmund_shell.value.QmlVal]) -> i64 {
+    if method == "setTime" { return osmund_shell.value.to_i64(args[0u64]) }
+    let getter = "get${method[3u64..method.len()]}"
+    let .Some(f) = date_field(getter) else { return ms }
+    let (idx, utc) = f
+    let p = osmund_shell.value.date_parts(if utc { ms } else { ms + e.tz_at(ms) })
+    let k = 0u64
+    while k < args.len() && idx + k < 7u64 {
+        p[idx + k] = osmund_shell.value.to_i64(args[k])
+        k += 1u64
+    }
+    let t = osmund_shell.value.date_from_parts(p)
+    if utc { t } else { e.from_local(t) }
+}
+
+/// Which part of a date a getter reads, and whether it reads it in UTC.
+priv fn date_field(method: str) -> Option<(u64, bool)> {
+    if !method.starts_with("get") { return .None }
+    let utc = method.starts_with("getUTC")
+    let what = if utc { method[6u64..method.len()] } else { method[3u64..method.len()] }
+    let idx = if what == "FullYear" { 0u64 } else if what == "Month" { 1u64 } else if what == "Date" { 2u64 }
+        else if what == "Hours" { 3u64 } else if what == "Minutes" { 4u64 } else if what == "Seconds" { 5u64 }
+        else if what == "Milliseconds" { 6u64 } else if what == "Day" { 7u64 } else { return .None }
+    .Some((idx, utc))
+}
+
+/// `(year, month, day, hours, minutes, seconds, ms)`; what is left out is the first or zero.
+priv fn date_args(args: [osmund_shell.value.QmlVal]) -> [i64; 8] {
+    let p: [i64; 8] = [1970i64, 0i64, 1i64, 0i64, 0i64, 0i64, 0i64, 0i64]
+    let k = 0u64
+    while k < args.len() && k < 7u64 {
+        p[k] = osmund_shell.value.to_i64(args[k])
+        k += 1u64
+    }
+    p
+}
+
+/// `parseInt`: the number a text starts with ("80%" is 80), or not-a-number.
+priv fn parse_int_prefix(s: str, radix_in: i64) -> osmund_shell.value.QmlVal {
+    let b: [u8] = s
+    let at = 0u64
+    while at < b.len() && b[at] <= 32u8 { at += 1u64 }
+    let neg = at < b.len() && b[at] == 45u8
+    if at < b.len() && (b[at] == 45u8 || b[at] == 43u8) { at += 1u64 }
+    let radix = radix_in
+    if (radix == 0i64 || radix == 16i64) && at + 2u64 <= b.len() && b[at] == 48u8 && (b[at + 1u64] == 120u8 || b[at + 1u64] == 88u8) {
+        radix = 16i64
+        at += 2u64
+    }
+    if radix == 0i64 { radix = 10i64 }
+    let v = 0.0
+    let any = false
+    while at < b.len() {
+        let c = b[at]
+        let d = if c >= 48u8 && c <= 57u8 { c.to_i64() - 48i64 } else if c >= 97u8 && c <= 122u8 { c.to_i64() - 87i64 }
+            else if c >= 65u8 && c <= 90u8 { c.to_i64() - 55i64 } else { 99i64 }
+        if d >= radix { break }
+        v = v * radix.to_f64() + d.to_f64()
+        any = true
+        at += 1u64
+    }
+    if !any { return .Num { v: 0.0 / 0.0 } }
+    if neg { v = -v }
+    if v < 9007199254740992.0 && v > -9007199254740992.0 { .Int { v: v.to_i64() } } else { .Num { v: v } }
+}
+
+/// `parseFloat`: the same for a number with a fraction or exponent.
+priv fn parse_float_prefix(s: str) -> osmund_shell.value.QmlVal {
+    let b: [u8] = s
+    let from = 0u64
+    while from < b.len() && b[from] <= 32u8 { from += 1u64 }
+    let at = from
+    if at < b.len() && (b[at] == 45u8 || b[at] == 43u8) { at += 1u64 }
+    let digits = 0u64
+    while at < b.len() && b[at] >= 48u8 && b[at] <= 57u8 { at += 1u64; digits += 1u64 }
+    if at < b.len() && b[at] == 46u8 {
+        at += 1u64
+        while at < b.len() && b[at] >= 48u8 && b[at] <= 57u8 { at += 1u64; digits += 1u64 }
+    }
+    if digits == 0u64 { return .Num { v: 0.0 / 0.0 } }
+    if at < b.len() && (b[at] == 101u8 || b[at] == 69u8) {
+        let k = at + 1u64
+        if k < b.len() && (b[k] == 45u8 || b[k] == 43u8) { k += 1u64 }
+        if k < b.len() && b[k] >= 48u8 && b[k] <= 57u8 {
+            while k < b.len() && b[k] >= 48u8 && b[k] <= 57u8 { k += 1u64 }
+            at = k
+        }
+    }
+    let txt = s[from..at]
+    let f: Option<f64> = try std.num.parse_f64(if txt.ends_with(".") { txt[0u64..txt.len() - 1u64] } else { txt })
+    .Num { v: f ?? (0.0 / 0.0) }
 }
 
 /// Two texts in order: -1, 0 or 1.
@@ -4988,6 +5396,95 @@ priv fn eval_binop_values(
     }
 }
 
+/// Takes a new list of audio devices. Returns whether anything is different.
+pub fn Engine.update_audio(mut e: Engine, move now: Vec<osmund_shell.services_live.AudioNode>) -> bool {
+    let changed = now.len() != e.audio_nodes.len()
+    for i in 0..now.len() {
+        for k in 0..e.audio_nodes.len() {
+            if e.audio_nodes[k].id != now[i].id { continue }
+            now[i].oid = e.audio_nodes[k].oid
+            now[i].audio_oid = e.audio_nodes[k].audio_oid
+            if e.audio_nodes[k].volume != now[i].volume || e.audio_nodes[k].muted != now[i].muted
+                || e.audio_nodes[k].is_default != now[i].is_default || k != i { changed = true }
+        }
+        if now[i].oid == osmund_shell.value.INVALID_REF {
+            changed = true
+            now[i].oid = e.heap.alloc_object()
+            now[i].audio_oid = e.heap.alloc_object()
+            let o = now[i].oid
+            e.heap.obj_set(o, "id", .Int { v: now[i].id })
+            e.heap.obj_set(o, "name", .Str { v: now[i].name.clone() })
+            e.heap.obj_set(o, "description", .Str { v: now[i].description.clone() })
+            e.heap.obj_set(o, "nickname", .Str { v: "" })
+            e.heap.obj_set(o, "isSink", .Bool { v: now[i].is_sink })
+            e.heap.obj_set(o, "isStream", .Bool { v: false })
+            e.heap.obj_set(o, "ready", .Bool { v: true })
+            e.heap.obj_set(o, "audio", .Object { id: now[i].audio_oid })
+        }
+        e.heap.obj_set(now[i].audio_oid, "volume", .Num { v: now[i].volume })
+        e.heap.obj_set(now[i].audio_oid, "muted", .Bool { v: now[i].muted })
+    }
+    e.audio_nodes = move now
+    if changed { e.service_changed("Pipewire") }
+    changed
+}
+
+/// `node.audio.volume = 0.5` and `node.audio.muted = true` reach PipeWire.
+priv fn Engine.set_audio(mut e: Engine, oid: u32, prop: str, val: osmund_shell.value.QmlVal) -> bool {
+    for i in 0..e.audio_nodes.len() {
+        if e.audio_nodes[i].audio_oid != oid { continue }
+        let id = e.audio_nodes[i].id
+        let cmd: Vec<str> = Vec.with_capacity(4u64)
+        cmd.push("wpctl")
+        if prop == "volume" {
+            let v = std.num.clamp(osmund_shell.value.to_f64(val), 0.0, 1.5)
+            if v == e.audio_nodes[i].volume { return true }
+            e.audio_nodes[i].volume = v
+            e.heap.obj_set(oid, "volume", .Num { v: v })
+            cmd.push("set-volume")
+            cmd.push("$id")
+            cmd.push(format_fixed(v, 3i64))
+            // Dragging sends many: only the newest one still waiting matters
+            let n = e.detached_cmds.len()
+            if n > 0u64 && e.detached_cmds[n - 1u64].len() == 4u64 && e.detached_cmds[n - 1u64][1u64] == "set-volume" && e.detached_cmds[n - 1u64][2u64] == cmd[2u64] {
+                e.detached_cmds.truncate(n - 1u64)
+            }
+        } else if prop == "muted" {
+            let m = osmund_shell.value.to_bool(val)
+            if m == e.audio_nodes[i].muted { return true }
+            e.audio_nodes[i].muted = m
+            e.heap.obj_set(oid, "muted", .Bool { v: m })
+            cmd.push("set-mute")
+            cmd.push("$id")
+            cmd.push(if m { "1" } else { "0" })
+        } else { return false }
+        e.detached_cmds.push(move cmd)
+        e.service_changed("Pipewire")
+        return true
+    }
+    false
+}
+
+/// `Pipewire.preferredDefaultAudioSink = node`.
+priv fn Engine.choose_audio(mut e: Engine, oid: u32, sink: bool) {
+    let found = false
+    for i in 0..e.audio_nodes.len() {
+        if e.audio_nodes[i].oid == oid && e.audio_nodes[i].is_sink == sink {
+            found = true
+            let cmd: Vec<str> = Vec.with_capacity(3u64)
+            cmd.push("wpctl")
+            cmd.push("set-default")
+            cmd.push("${e.audio_nodes[i].id}")
+            e.detached_cmds.push(move cmd)
+        }
+    }
+    if !found { return }
+    for i in 0..e.audio_nodes.len() {
+        if e.audio_nodes[i].is_sink == sink { e.audio_nodes[i].is_default = e.audio_nodes[i].oid == oid }
+    }
+    e.service_changed("Pipewire")
+}
+
 priv fn Engine.eval_assign_target(
     mut e: Engine,
     doc_id: u32,
@@ -5011,8 +5508,13 @@ priv fn Engine.eval_assign_target(
             let base = e.eval_expr(doc_id, node_id, scope_root, obj)
             match base {
                 .NodeRef { id } => e.set_prop(id, prop, move val)
-                .Object { id } => e.heap.obj_set(id, prop, move val)
+                .Object { id } => {
+                    if !e.set_audio(id, prop, val) { e.heap.obj_set(id, prop, move val) }
+                }
                 .Str { v } => {
+                    if v == "__GLOBAL__Pipewire" && prop.starts_with("preferredDefaultAudio") {
+                        if val is .Object { id } { e.choose_audio(id, prop.ends_with("Sink")) }
+                    }
                     if v == "__GLOBAL__PowerProfiles" && prop == "profile" {
                         let pv = osmund_shell.value.to_i64(val)
                         e.power_profile = pv

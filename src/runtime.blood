@@ -66,6 +66,8 @@ pub struct ShellRuntime {
     priv layout_cfg_path: str
     priv layout_cfg_mtime_ns: i64
     priv layout_cfg_size: u64
+    pub active_layout_pkg: str
+    pub active_layout_pkg_dir: str
     pub safe_areas: Map<str, SafeAreaInsets>
     priv safe_area_cfg_path: str
     priv safe_area_cfg_mtime_ns: i64
@@ -114,6 +116,8 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         layout_cfg_path: ""
         layout_cfg_mtime_ns: -1i64
         layout_cfg_size: 0u64
+        active_layout_pkg: ""
+        active_layout_pkg_dir: ""
         safe_areas: Map.new()
         safe_area_cfg_path: ""
         safe_area_cfg_mtime_ns: -1i64
@@ -251,6 +255,20 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
         return .Some(cached.to_owned())
     }
     let fname = "${type_name}.qml"
+    // Check active modular layout package (`osmund-layout-windows`, `osmund-layout-macos`, etc.) first
+    // so installed 1:1 layout packages cleanly supply or override QML modules on switch.
+    if !rt.active_layout_pkg_dir.is_empty() {
+        let pkg_c0 = std.path.join(rt.active_layout_pkg_dir, fname)
+        if std.sys.Fs.exists(pkg_c0) ?? false {
+            rt.qml_path_cache.insert(move cache_key, pkg_c0.clone())
+            return .Some(pkg_c0)
+        }
+        let pkg_qml = std.path.join(std.path.join(rt.active_layout_pkg_dir, "qml"), fname)
+        if std.sys.Fs.exists(pkg_qml) ?? false {
+            rt.qml_path_cache.insert(move cache_key, pkg_qml.clone())
+            return .Some(pkg_qml)
+        }
+    }
     let c0 = std.path.join(doc_dir, fname)
     if std.sys.Fs.exists(c0) ?? false {
         rt.qml_path_cache.insert(move cache_key, c0.clone())
@@ -670,9 +688,39 @@ pub fn ShellRuntime.poll_safe_area_config(mut rt: ShellRuntime) -> bool needs { 
     false
 }
 
+/// Resolves the on-disk QML module directory for an installed modular layout package
+/// (`osmund-layout-windows`, `osmund-layout-macos`, etc.), returning `""` if not installed.
+priv fn resolve_layout_package_dir(pkg_name: str, explicit_dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if !explicit_dir.is_empty() && explicit_dir != "undefined" && (std.sys.Fs.exists(explicit_dir) ?? false) {
+        return explicit_dir.clone()
+    }
+    if pkg_name.is_empty() || pkg_name == "undefined" { return "" }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? std.path.join(std.path.join(home, ".local"), "share")
+    let xdg_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    let candidates: [str; 3] = [
+        std.path.join(std.path.join(std.path.join(xdg_data, "osmund"), "layouts"), pkg_name),
+        std.path.join("/usr/share/osmund/layouts", pkg_name),
+        std.path.join(std.path.join(std.path.join(xdg_cfg, "osmund"), "layouts"), pkg_name),
+    ]
+    for c in candidates {
+        if std.sys.Fs.exists(c) ?? false { return c.clone() }
+    }
+    ""
+}
+
+/// Clears all cached QML paths, `qmldir` module registries, and decoded image/line assets
+/// when switching or uninstalling a modular layout package so zero stale bloat stays in RAM.
+pub fn ShellRuntime.purge_layout_package_caches(mut rt: ShellRuntime) {
+    rt.qml_path_cache.clear()
+    rt.loaded_qmldirs.clear()
+    rt.font_eng.clear_asset_caches()
+}
+
 /// Watches `~/.config/osmund/current/layout.json` (with `~/.config/obuntu/current/layout.json` fallback)
 /// and hot-reloads declarative desktop layout presets (`osmund`, `windows-11`, `omarchy`, `ubuntu`, `macos`)
-/// in place with zero extra binaries or restarts.
+/// plus modular install-on-switch / uninstall-on-change layout packages (`osmund-layout-windows`,
+/// `osmund-layout-macos`), purging previous package caches on switch.
 pub fn ShellRuntime.poll_layout_config(mut rt: ShellRuntime) -> bool needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
@@ -694,7 +742,8 @@ pub fn ShellRuntime.poll_layout_config(mut rt: ShellRuntime) -> bool needs { std
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Object { id } {
             let p_str = osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "preset"))
-            let next = osmund_shell.reactive.ShellLayoutState.from_preset(if p_str.is_empty() || p_str == "undefined" { "osmund" } else { p_str })
+            let eff_preset = if p_str.is_empty() || p_str == "undefined" { "osmund" } else { p_str }
+            let next = osmund_shell.reactive.ShellLayoutState.from_preset(eff_preset.clone())
             if rt.eng.heap.obj_has(id, "topBarVisible") { next.top_bar_visible = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "topBarVisible")) }
             if rt.eng.heap.obj_has(id, "topBarHeight") { next.top_bar_height = osmund_shell.value.to_i64(rt.eng.heap.obj_get(id, "topBarHeight")).to_i32() }
             if rt.eng.heap.obj_has(id, "dockVisible") { next.dock_visible = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "dockVisible")) }
@@ -704,6 +753,31 @@ pub fn ShellRuntime.poll_layout_config(mut rt: ShellRuntime) -> bool needs { std
             if rt.eng.heap.obj_has(id, "taskbarMode") { next.taskbar_mode = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "taskbarMode")) }
             if rt.eng.heap.obj_has(id, "startMenuButton") { next.start_menu_button = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "startMenuButton")) }
             if rt.eng.heap.obj_has(id, "rightTray") { next.right_tray = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "rightTray")) }
+
+            // Resolve modular layout package (`osmund-layout-windows`, `osmund-layout-macos`, or explicit `package`/`qmlModuleDir`)
+            let explicit_pkg = if rt.eng.heap.obj_has(id, "package") {
+                osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "package"))
+            } else if eff_preset == "windows-11" {
+                "osmund-layout-windows"
+            } else if eff_preset == "macos" {
+                "osmund-layout-macos"
+            } else { "" }
+            let explicit_dir = if rt.eng.heap.obj_has(id, "qmlModuleDir") {
+                osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "qmlModuleDir"))
+            } else if rt.eng.heap.obj_has(id, "qmlDir") {
+                osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "qmlDir"))
+            } else { "" }
+            let next_pkg_dir = resolve_layout_package_dir(explicit_pkg.clone(), explicit_dir)
+            let pkg_changed = next_pkg_dir != rt.active_layout_pkg_dir || explicit_pkg != rt.active_layout_pkg
+            if pkg_changed {
+                rt.purge_layout_package_caches()
+                rt.active_layout_pkg = explicit_pkg
+                rt.active_layout_pkg_dir = next_pkg_dir
+                if !rt.eng.entry_path.is_empty() {
+                    rt.eng.reload_requested = true
+                }
+            }
+
             rt.eng.shell_layout = move next
             let lsym = rt.eng.intern.intern("__osmund_layout")
             rt.eng.mark_dependents_dirty(0u32, lsym)
@@ -716,13 +790,17 @@ pub fn ShellRuntime.poll_layout_config(mut rt: ShellRuntime) -> bool needs { std
     false
 }
 
-/// Checks if any loaded `.qml` or `.js` file changed on disk; if so, performs full hot-reload
-/// and records `last_reload_us`.
+/// Checks if any loaded `.qml` or `.js` file changed (or was uninstalled) on disk; if so, performs
+/// full hot-reload, purging previous layout/asset caches and recording `last_reload_us`.
 pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let needs_reload = rt.eng.reload_requested
     if !needs_reload {
         for i in 0..rt.watched_qml.len() {
             let p = rt.watched_qml[i].path.clone()
+            if !(std.sys.Fs.exists(p) ?? false) {
+                needs_reload = true
+                break
+            }
             try {
                 let st = std.sys.Fs.stat(p)?
                 if st.modified.ns != rt.watched_qml[i].mtime_ns || st.len != rt.watched_qml[i].size {
@@ -730,7 +808,7 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
                     break
                 }
             } catch {
-                _ => {}
+                _ => { needs_reload = true; break }
             }
         }
     }
@@ -742,10 +820,10 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
     let vp_h = rt.vp_height
     let screen_name = if rt.eng.screens.len() > 0u64 { rt.eng.screens[0u64].name.clone() } else { "HEADLESS-1" }
 
-    // Rebuild engine cleanly (deterministic hot-reload with zero leaked state)
+    // Rebuild engine & purge cached QML/assets cleanly (zero leaked state from uninstalled layout packages)
     rt.eng = osmund_shell.reactive.Engine.new()
-    rt.loaded_qmldirs.clear()
-    rt.qml_path_cache.clear()
+    rt.purge_layout_package_caches()
+    rt.watched_qml.clear()
     rt.eng.set_default_screen(vp_w, vp_h, screen_name)
     let ok = rt.boot(entry, false)
     rt.last_reload_us = (std.perf.now_ns() - t0) / 1000u64
@@ -2508,5 +2586,38 @@ test "Lists keep what is still there, changed rows show, and removed items are g
         assert rt.eng.nodes.len() == nodes_after
         assert rt.eng.heap.objects.len() + rt.eng.heap.arrays.len() == heap_after
         assert rt.eng.nodes[c_node].text == "kc"
+    }
+}
+
+test "modular layout package switch loads active package QML and purges uninstalled package caches on live reload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("osmund-layout-pkg")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+
+        let shell_qml = std.path.join(tmp.path(), "shell.qml")
+        std.sys.write_text(shell_qml, "ShellRoot { id: root; PanelWindow { anchors { bottom: true; left: true; right: true } implicitHeight: 48; Taskbar {} } }")?
+
+        // 1. Install `osmund-layout-windows` modular package with a custom `Taskbar.qml`
+        let win_pkg = std.path.join(tmp.path(), "osmund-layout-windows")
+        std.sys.Fs.make_dir_all(win_pkg)?
+        let win_tb = std.path.join(win_pkg, "Taskbar.qml")
+        std.sys.write_text(win_tb, "Item { property string pkgTag: \"win11-taskbar\" }")?
+
+        let rt = ShellRuntime.new(1920i32, 1080i32)
+        rt.active_layout_pkg = "osmund-layout-windows"
+        rt.active_layout_pkg_dir = win_pkg.clone()
+        assert rt.boot(shell_qml, false)
+        assert rt.resolve_local_qml(0u32, "Taskbar") is .Some(resolved) && resolved == win_tb
+
+        // 2. Uninstall `osmund-layout-windows` from disk and switch back to built-in `osmund`
+        std.sys.Fs.remove(win_tb)?
+        rt.purge_layout_package_caches()
+        rt.active_layout_pkg = ""
+        rt.active_layout_pkg_dir = ""
+        rt.eng.reload_requested = true
+        assert rt.poll_hot_reload()
+        assert rt.resolve_local_qml(0u32, "Taskbar") is .None
+        assert rt.font_eng.cached_image_count() == 0u64
+        assert rt.hot_reload_count == 1u64
     }
 }

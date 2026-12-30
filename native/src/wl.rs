@@ -502,6 +502,7 @@ impl Ctx {
         };
         let id = self.ui.next_surface + 1;
         let wl = comp.create_surface(&q, ());
+        wl.set_opaque_region(None);
         let xs = base.get_xdg_surface(&wl, &q, id);
         let top = xs.get_toplevel(&q, id);
         if !title.is_empty() { top.set_title(title.into()) }
@@ -644,6 +645,7 @@ fn oss_create_layer_surface(
         let Ok(on) = layer_shell::Layer::try_from(layer) else { return 0 };
         let id = c.ui.next_surface + 1;
         let wl = comp.create_surface(&q, ());
+        wl.set_opaque_region(None);
         let ls = shell.get_layer_surface(&wl, c.ui.screen(output), on, ns, &q, id);
         dress(&ls, anchors, w, h, zone, [top, right, bottom, left], keys);
         wl.commit();
@@ -727,6 +729,7 @@ fn oss_commit_frame(pixels: c_slice::Ref<'_, u32>, ctx: u64, id: u32, w: i32, h:
         let n = pixels.len().min(w as usize * h as usize);
         if p.file.write_all_at(bytemuck::cast_slice(&pixels[..n]), 0).is_err() { return -1 }
         p.busy.store(true, Relaxed);
+        wl.set_opaque_region(None);
         wl.attach(Some(&p.buffer), 0, 0);
         if dw > 0 && dh > 0 { wl.damage_buffer(dx, dy, dw, dh) } else { wl.damage_buffer(0, 0, w, h) }
         wl.commit();

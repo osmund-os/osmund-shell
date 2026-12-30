@@ -1164,3 +1164,25 @@ test "scale grows an item and what is in it around its own point, and a click fi
         std.test.assert_eq("shrunk back", (ren.fb[12u64 * 100u64 + 12u64], ren.fb[21u64 * 100u64 + 21u64]), (0xFF000000u32, 0xFFFF0000u32))
     }
 }
+
+test "transparent floating menu overlay preserves pure alpha-0 backdrop around floating card (Linux/Windows 1:1)" {
+    let src = "ShellRoot {\n  PanelWindow {\n    anchors { top: true; bottom: true; left: true; right: true }\n    color: \"transparent\"\n    Rectangle { id: card; x: 100; y: 40; width: 120; height: 80; radius: 12; color: \"#e0040b1c\"; border.width: 1; border.color: \"#33ffffff\" }\n  }\n}"
+    let eng = osmund_shell.reactive.Engine.new()
+    let rid = eng.load_qml_source("menu_overlay.qml", src)
+    let le = osmund_shell.layout.LayoutEngine.new()
+    le.compute(mut eng.nodes, rid, 320i32, 200i32)
+
+    let ren = Renderer.new(320i32, 200i32)
+    let dmg = ren.render_frame(eng.nodes, le.paint_list, 0x00000000u32, true)
+    assert !dmg.is_empty()
+    // Outer corners & backdrop outside floating card MUST be pure transparent 0x00000000 (NEVER black 0xFF000000!)
+    assert ren.fb[0u64] == 0x00000000u32
+    assert ren.fb[199u64 * 320u64 + 319u64] == 0x00000000u32
+    assert ren.fb[10u64 * 320u64 + 10u64] == 0x00000000u32
+    // Rounded corner cutout outside card radius MUST also remain pure transparent 0x00000000
+    assert ren.fb[40u64 * 320u64 + 100u64] == 0x00000000u32
+    // Interior of floating card MUST be painted with premultiplied alpha ~0xE0 (224)
+    let card_px = ren.fb[80u64 * 320u64 + 160u64]
+    let card_a = (card_px >> 24u32) & 0xFFu32
+    assert card_a == 0xE0u32
+}

@@ -1,100 +1,62 @@
-/// OSmund Shell — Pure Safe Bloodlang QML Animation & Easing Engine
+/// OSmund Shell — animation: Qt's easing curves, and what is moving right now
 ///
-/// Implements real frame-interpolated QML animations:
-///  - `Behavior on <prop>` (auto-intercepts property updates and smoothly interpolates)
-///  - `NumberAnimation`, `ColorAnimation`, `PropertyAnimation`, `SpringAnimation`, `PauseAnimation`
-///  - `SequentialAnimation`, `ParallelAnimation` (with `loops` / `Animation.Infinite`)
-///  - Full `Easing` curve suite (`Linear`, `InQuad`, `OutQuad`, `InOutQuad`, `InCubic`,
-///    `OutCubic`, `InOutCubic`, `InQuart`, `OutQuart`, `InOutQuart`, `InExpo`, `OutExpo`,
-///    `InBack`, `OutBack`, `OutBounce`)
+/// `Engine.begin` and `Engine.step` in `reactive.blood` play these.
 namespace osmund_shell.animation
 
-pub const EASE_LINEAR: i64 = 0i64
-pub const EASE_IN_QUAD: i64 = 1i64
-pub const EASE_OUT_QUAD: i64 = 2i64
-pub const EASE_IN_OUT_QUAD: i64 = 3i64
-pub const EASE_IN_CUBIC: i64 = 4i64
-pub const EASE_OUT_CUBIC: i64 = 5i64
-pub const EASE_IN_OUT_CUBIC: i64 = 6i64
-pub const EASE_IN_QUART: i64 = 7i64
-pub const EASE_OUT_QUART: i64 = 8i64
-pub const EASE_IN_OUT_QUART: i64 = 9i64
-pub const EASE_IN_EXPO: i64 = 10i64
-pub const EASE_OUT_EXPO: i64 = 11i64
-pub const EASE_IN_OUT_EXPO: i64 = 12i64
-pub const EASE_IN_BACK: i64 = 13i64
-pub const EASE_OUT_BACK: i64 = 14i64
-pub const EASE_OUT_BOUNCE: i64 = 15i64
+/// Qt's `Easing.Type`, in its order: four of each (in, out, in-out, out-in) after `Linear`.
+const FAMILIES: [str; 10] = ["Quad", "Cubic", "Quart", "Quint", "Sine", "Expo", "Circ", "Elastic", "Back", "Bounce"]
+const MODES: [str; 4] = ["In", "Out", "InOut", "OutIn"]
 
-/// Evaluates an ECMAScript/Qt `Easing.Type` curve at `t in [0.0, 1.0]`.
+/// The number behind `Easing.OutCubic`.
+pub fn easing_number(name: str) -> Option<i64> {
+    if name == "Linear" { return .Some(0i64) }
+    for f in 0..FAMILIES.len() {
+        for m in 0..MODES.len() {
+            if name == "${MODES[m]}${FAMILIES[f]}" { return .Some((f * 4u64 + m + 1u64).to_i64()) }
+        }
+    }
+    .None
+}
+
+fn ease_in(family: i64, t: f64, overshoot: f64) -> f64 {
+    match family {
+        0i64 => t * t
+        1i64 => t * t * t
+        2i64 => t * t * t * t
+        3i64 => t * t * t * t * t
+        4i64 => 1.0 - std.f64.cos(t * 1.5707963267948966)
+        5i64 => if t <= 0.0 { 0.0 } else { std.f64.pow(2.0, 10.0 * (t - 1.0)) }
+        6i64 => 1.0 - std.f64.sqrt(1.0 - t * t)
+        7i64 => if t <= 0.0 || t >= 1.0 { t } else {
+            0.0 - std.f64.pow(2.0, 10.0 * (t - 1.0)) * std.f64.sin((t - 1.0 - 0.075) * 20.943951023931955)
+        }
+        8i64 => t * t * ((overshoot + 1.0) * t - overshoot)
+        _ => 1.0 - bounce(1.0 - t)
+    }
+}
+
+fn bounce(t: f64) -> f64 {
+    let (at, up): (f64, f64) = if t < 1.0 / 2.75 { (0.0, 0.0) } else if t < 2.0 / 2.75 { (1.5, 0.75) } else if t < 2.5 / 2.75 { (2.25, 0.9375) } else { (2.625, 0.984375) }
+    let u = t - at / 2.75
+    7.5625 * u * u + up
+}
+
+/// How far along an animation is when `t` (0 to 1) of its time has gone.
 pub fn eval_easing(curve: i64, t_in: f64) -> f64 {
     let t = std.num.clamp(t_in, 0.0, 1.0)
-    if curve == EASE_LINEAR { return t }
-    if curve == EASE_IN_QUAD { return t * t }
-    if curve == EASE_OUT_QUAD { return t * (2.0 - t) }
-    if curve == EASE_IN_OUT_QUAD {
-        return if t < 0.5 { 2.0 * t * t } else { -1.0 + (4.0 - 2.0 * t) * t }
+    if curve < 1i64 || curve > 40i64 { return t }
+    let f = (curve - 1i64) / 4i64
+    let mode = (curve - 1i64) % 4i64
+    // Back swings further when it does so at both ends
+    let s = if mode == 2i64 { 1.70158 * 1.525 } else { 1.70158 }
+    if mode == 0i64 { return ease_in(f, t, s) }
+    if mode == 1i64 { return 1.0 - ease_in(f, 1.0 - t, s) }
+    if (mode == 2i64) == (t < 0.5) {
+        let u = if mode == 2i64 { ease_in(f, 2.0 * t, s) } else { 1.0 + ease_in(f, 2.0 * t - 1.0, s) }
+        return u / 2.0
     }
-    if curve == EASE_IN_CUBIC { return t * t * t }
-    if curve == EASE_OUT_CUBIC {
-        let u = t - 1.0
-        return u * u * u + 1.0
-    }
-    if curve == EASE_IN_OUT_CUBIC {
-        if t < 0.5 { return 4.0 * t * t * t }
-        let u = 2.0 * t - 2.0
-        return 0.5 * u * u * u + 1.0
-    }
-    if curve == EASE_IN_QUART { return t * t * t * t }
-    if curve == EASE_OUT_QUART {
-        let u = t - 1.0
-        return 1.0 - u * u * u * u
-    }
-    if curve == EASE_IN_OUT_QUART {
-        if t < 0.5 { return 8.0 * t * t * t * t }
-        let u = t - 1.0
-        return 1.0 - 8.0 * u * u * u * u
-    }
-    if curve == EASE_IN_EXPO {
-        return if t <= 0.0 { 0.0 } else { std.f64.pow(2.0, 10.0 * (t - 1.0)) }
-    }
-    if curve == EASE_OUT_EXPO {
-        return if t >= 1.0 { 1.0 } else { 1.0 - std.f64.pow(2.0, -10.0 * t) }
-    }
-    if curve == EASE_IN_OUT_EXPO {
-        if t <= 0.0 { return 0.0 }
-        if t >= 1.0 { return 1.0 }
-        return if t < 0.5 {
-            0.5 * std.f64.pow(2.0, 20.0 * t - 10.0)
-        } else {
-            1.0 - 0.5 * std.f64.pow(2.0, -20.0 * t + 10.0)
-        }
-    }
-    if curve == EASE_IN_BACK {
-        let s = 1.70158
-        return t * t * ((s + 1.0) * t - s)
-    }
-    if curve == EASE_OUT_BACK {
-        let s = 1.70158
-        let u = t - 1.0
-        return u * u * ((s + 1.0) * u + s) + 1.0
-    }
-    if curve == EASE_OUT_BOUNCE {
-        if t < 1.0 / 2.75 { return 7.5625 * t * t }
-        if t < 2.0 / 2.75 {
-            let u = t - 1.5 / 2.75
-            return 7.5625 * u * u + 0.75
-        }
-        if t < 2.5 / 2.75 {
-            let u = t - 2.25 / 2.75
-            return 7.5625 * u * u + 0.9375
-        }
-        let u = t - 2.625 / 2.75
-        return 7.5625 * u * u + 0.984375
-    }
-    // Default smooth cubic ease-out
-    let u = t - 1.0
-    u * u * u + 1.0
+    let u = if mode == 2i64 { 1.0 - ease_in(f, 2.0 - 2.0 * t, s) / 2.0 } else { (1.0 - ease_in(f, 1.0 - 2.0 * t, s)) / 2.0 }
+    u
 }
 
 /// Linearly interpolates two ARGB8888 colors at `t in [0.0, 1.0]`.
@@ -115,160 +77,64 @@ pub fn lerp_argb(c0: u32, c1: u32, t_in: f64) -> u32 {
     (a << 24u32) | (r << 16u32) | (g << 8u32) | b
 }
 
-@derive(Copy, Eq)
-pub enum AnimKind {
-    Number
-    Color
+/// What a value moves between.
+@derive(Copy)
+pub enum Span {
+    Number { from: f64, to: f64 }
+    Colour { from: u32, to: u32 }
 }
 
-@derive(Copy)
-pub struct ActiveAnim {
-    pub node_id: u32
-    pub sym_id: u32
-    pub kind: AnimKind
+pub fn Span.at(s: Span, t: f64) -> osmund_shell.value.QmlVal {
+    match s {
+        .Number { from, to } => .Num { v: from + (to - from) * t }
+        .Colour { from, to } => .Color { argb: lerp_argb(from, to, t) }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PlayKind {
+    /// Moves a value
+    Value
+    /// Only takes time, or does its one thing at once
+    Pause
+    /// One part after another
+    Sequence
+    /// All parts at the same time
+    Together
+}
+
+/// An animation that is playing. Its parts begin when it is their turn, from the values of that moment.
+pub struct Play {
+    pub node: u32
+    pub kind: PlayKind
+    pub target: u32
+    pub sym: u32
+    pub span: Span
+    /// Where a `Behavior` sends its property; parts without a `to` of their own go there
+    pub goal: Option<osmund_shell.value.QmlVal>
     pub start_ms: u64
     pub duration_ms: u64
     pub easing: i64
-    pub loops_left: i32 // -1 = infinite, 0 = done after this run
-    pub from_num: f64
-    pub to_num: f64
-    pub from_color: u32
-    pub to_color: u32
+    /// Rounds to go including this one, -1: for ever
+    pub loops: i32
+    pub parts: Vec<Play>
+    pub at: u64
+    pub paused_ms: Option<u64>
 }
 
-pub struct AnimSample {
-    pub node_id: u32
-    pub sym_id: u32
-    pub val: osmund_shell.value.QmlVal
-    pub finished: bool
-}
-
-pub struct AnimationEngine {
-    pub active: Vec<ActiveAnim>
-    pub reduce_motion: bool
-}
-
-pub fn AnimationEngine.new() -> AnimationEngine {
-    AnimationEngine {
-        active: Vec.with_capacity(32u64)
-        reduce_motion: false
+test "Easing curves have Qt's numbers and shapes" {
+    std.test.assert_eq("OutCubic", easing_number("OutCubic"), .Some(6i64))
+    std.test.assert_eq("InOutSine", easing_number("InOutSine"), .Some(19i64))
+    std.test.assert_eq("OutBack", easing_number("OutBack"), .Some(34i64))
+    std.test.assert_eq("OutInBounce", easing_number("OutInBounce"), .Some(40i64))
+    assert easing_number("Sideways") == .None
+    for c in 0..41i64 {
+        assert std.f64.abs(eval_easing(c, 0.0)) < 0.002
+        assert std.f64.abs(eval_easing(c, 1.0) - 1.0) < 0.002
+        let half = eval_easing(c, 0.5)
+        let mode = (c - 1i64) % 4i64
+        if c > 0i64 && mode >= 2i64 { assert std.f64.abs(half - 0.5) < 0.002 }
     }
-}
-
-pub fn AnimationEngine.start_number(
-    mut ae: AnimationEngine,
-    node_id: u32,
-    sym_id: u32,
-    from_v: f64,
-    to_v: f64,
-    now_ms: u64,
-    duration_ms: u64,
-    easing: i64,
-    loops: i32,
-) {
-    let dur = if ae.reduce_motion { 0u64 } else { duration_ms }
-    // Replace any existing animation on the same (node_id, sym_id)
-    for i in 0..ae.active.len() {
-        if ae.active[i].node_id == node_id && ae.active[i].sym_id == sym_id {
-            ae.active[i] = ActiveAnim {
-                node_id: node_id, sym_id: sym_id, kind: .Number,
-                start_ms: now_ms, duration_ms: dur, easing: easing, loops_left: loops,
-                from_num: from_v, to_num: to_v, from_color: 0u32, to_color: 0u32,
-            }
-            return
-        }
-    }
-    ae.active.push(ActiveAnim {
-        node_id: node_id, sym_id: sym_id, kind: .Number,
-        start_ms: now_ms, duration_ms: dur, easing: easing, loops_left: loops,
-        from_num: from_v, to_num: to_v, from_color: 0u32, to_color: 0u32,
-    })
-}
-
-pub fn AnimationEngine.start_color(
-    mut ae: AnimationEngine,
-    node_id: u32,
-    sym_id: u32,
-    from_c: u32,
-    to_c: u32,
-    now_ms: u64,
-    duration_ms: u64,
-    easing: i64,
-) {
-    let dur = if ae.reduce_motion { 0u64 } else { duration_ms }
-    for i in 0..ae.active.len() {
-        if ae.active[i].node_id == node_id && ae.active[i].sym_id == sym_id {
-            ae.active[i] = ActiveAnim {
-                node_id: node_id, sym_id: sym_id, kind: .Color,
-                start_ms: now_ms, duration_ms: dur, easing: easing, loops_left: 1i32,
-                from_num: 0.0, to_num: 0.0, from_color: from_c, to_color: to_c,
-            }
-            return
-        }
-    }
-    ae.active.push(ActiveAnim {
-        node_id: node_id, sym_id: sym_id, kind: .Color,
-        start_ms: now_ms, duration_ms: dur, easing: easing, loops_left: 1i32,
-        from_num: 0.0, to_num: 0.0, from_color: from_c, to_color: to_c,
-    })
-}
-
-/// Advances all active animations to `now_ms`, returning interpolated `(node_id, sym_id, val)` samples.
-pub fn AnimationEngine.tick(mut ae: AnimationEngine, now_ms: u64) -> Vec<AnimSample> {
-    let out: Vec<AnimSample> = Vec.with_capacity(ae.active.len())
-    let keep: Vec<ActiveAnim> = Vec.with_capacity(ae.active.len())
-
-    for i in 0..ae.active.len() {
-        let a = ae.active[i]
-        let elapsed = if now_ms >= a.start_ms { now_ms - a.start_ms } else { 0u64 }
-        let raw_t = if a.duration_ms == 0u64 { 1.0 } else { elapsed.to_f64() / a.duration_ms.to_f64() }
-        let done = raw_t >= 1.0
-        let eased = eval_easing(a.easing, if done { 1.0 } else { raw_t })
-        let val: osmund_shell.value.QmlVal = match a.kind {
-            .Number => .Num { v: a.from_num + (a.to_num - a.from_num) * eased }
-            .Color => .Color { argb: lerp_argb(a.from_color, a.to_color, eased) }
-        }
-        if done && (a.loops_left < 0i32 || a.loops_left > 1i32) {
-            let next_a = a
-            next_a.start_ms = now_ms
-            if next_a.loops_left > 1i32 { next_a.loops_left -= 1i32 }
-            // Ping-pong for infinite loops (like ObState breathing opacity)
-            let tmp = next_a.from_num
-            next_a.from_num = next_a.to_num
-            next_a.to_num = tmp
-            keep.push(next_a)
-            out.push(AnimSample { node_id: a.node_id, sym_id: a.sym_id, val: move val, finished: false })
-        } else {
-            if !done { keep.push(a) }
-            out.push(AnimSample { node_id: a.node_id, sym_id: a.sym_id, val: move val, finished: done })
-        }
-    }
-    ae.active = move keep
-    out
-}
-
-test "AnimationEngine interpolates NumberAnimation, ColorAnimation, and OutCubic easing cleanly" {
-    let ae = AnimationEngine.new()
-    ae.start_number(1u32, 10u32, 0.0, 100.0, 1000u64, 200u64, EASE_OUT_CUBIC, 1i32)
-    ae.start_color(2u32, 11u32, 0xFF000000u32, 0xFFFFFFFFu32, 1000u64, 200u64, EASE_LINEAR)
-
-    let mid = ae.tick(1100u64)
-    assert mid.len() == 2u64
-    // OutCubic at t=0.5 is 0.875 -> 87.5
-    let mv = osmund_shell.value.to_f64(mid[0u64].val)
-    assert mv > 87.0 && mv < 88.0
-    assert !mid[0u64].finished
-    // Linear color at t=0.5 is ~0xFF808080
-    if mid[1u64].val is .Color { argb } {
-        let r = (argb >> 16u32) & 0xFFu32
-        assert r >= 127u32 && r <= 128u32
-    } else {
-        assert false
-    }
-
-    let end = ae.tick(1250u64)
-    assert end.len() == 2u64
-    assert osmund_shell.value.to_f64(end[0u64].val) == 100.0
-    assert end[0u64].finished
-    assert ae.active.len() == 0u64
+    assert eval_easing(6i64, 0.5) == 0.875
+    assert eval_easing(34i64, 0.7) > 1.0
 }

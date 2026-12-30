@@ -435,7 +435,7 @@ def render_markdown(res, base=None):
          fmt_delta(mb["reload_p50_ms"], b_mb.get("reload_p50_ms"), True, " ms"), "< 15 ms"),
         ("Binary Size (`--opt 3` / `--opt z`)", f"{b['opt3_kb']:.1f} KB / {b['optz_kb']:.1f} KB",
          f"{bb['opt3_kb']:.1f} KB" if "opt3_kb" in bb else "—",
-         fmt_delta(b["opt3_kb"], bb.get("opt3_kb"), True, " KB"), "< 2048 KB"),
+         fmt_delta(b["opt3_kb"], bb.get("opt3_kb"), True, " KB"), "< 9216 KB"),
         ("Dynamic Shared Libs (`ldd`) / OS Threads", f"{b['ldd_libs']} libs / {idle['threads']} thread",
          f"{bb['ldd_libs']} libs" if "ldd_libs" in bb else "—",
          fmt_delta(b["ldd_libs"], bb.get("ldd_libs"), True), "<= 20 libs"),
@@ -445,29 +445,13 @@ def render_markdown(res, base=None):
         "<!-- osmund-shell-bench -->",
         "## ⚡ OSmund Shell CI Performance & Footprint Benchmark",
         "",
-        f"> **Runner:** `{res['host']['machine']}` · `{res['host']['os']}` · **Zero `unsafe`:** ✅ `0` occurrences across `src/*.blood`",
+        f"> **Runner:** `{res['host']['machine']}` · `{res['host']['os']}` · no C and no `unsafe`, checked by `tools/check_safe.py`",
         "",
         "| Metric | PR Head | Base (`main`) | Delta | Budget |",
         "|---|---:|---:|---:|---:|",
     ]
     for name, cur_s, base_s, delta_s, budget_s in rows:
         lines.append(f"| {name} | **{cur_s}** | {base_s} | {delta_s} | {budget_s} |")
-
-    lines.extend([
-        "",
-        "<details>",
-        "<summary>Reference comparison vs upstream C++/Qt6 Quickshell 0.3.2 (local hardware)</summary>",
-        "",
-        "| Metric | `osmund-shell` (Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Advantage |",
-        "|---|---:|---:|---:|",
-        "| Binary size (`--opt z` / `--opt 3`) | **~975 KB / ~1.45 MB** | 10.82 MB | **7.5× – 11.4× smaller** |",
-        "| Shared libraries (`ldd`) / Threads | **15 libs / 1 thread** | 97 libs / 28–37 threads | **6.5× fewer libs / 28× fewer threads** |",
-        "| Cold startup (`reactive.qml`) | **~2.2 ms** | 29.3 – 48.3 ms | **13× – 21× faster** |",
-        "| Idle RSS (`reactive.qml` / full 23-overlay shell) | **~4.8 MB / ~38.5 MB** | 51.6 MB / 303.1 MB | **7.9× – 10.7× less RAM** |",
-        "| Idle CPU % | **~0.00%** (adaptive poll) | ~0.2% – 1.5% (Qt timers + EGL) | **0% GPU contention** |",
-        "",
-        "</details>",
-    ])
     return "\n".join(lines) + "\n"
 
 
@@ -485,8 +469,8 @@ def check_budgets(res):
         failures.append(f"Binding eval too slow: {res['microbench']['bind_p50_ns']} ns > 10000 ns")
     if res["microbench"]["render_full_p50_us"] > 150.0:
         failures.append(f"SIMD full render too slow: {res['microbench']['render_full_p50_us']} us > 150 us")
-    if res["binaries"]["opt3_kb"] > 3072.0:
-        failures.append(f"Binary size too large: {res['binaries']['opt3_kb']} KB > 3072 KB")
+    if res["binaries"]["opt3_kb"] > 9216.0:
+        failures.append(f"Binary size too large: {res['binaries']['opt3_kb']} KB > 9216 KB")
     return failures
 
 

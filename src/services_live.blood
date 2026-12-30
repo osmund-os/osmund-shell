@@ -15,13 +15,18 @@
 ///  - `SystemClock` (live wall-clock hours/minutes/seconds/date)
 namespace osmund_shell.services_live
 
-pub struct PipewireState {
-    pub sink_vol: f64
-    pub sink_muted: bool
-    pub source_vol: f64
-    pub source_muted: bool
-    pub sink_name: str
-    pub source_name: str
+/// A speaker, headset or microphone PipeWire knows about.
+pub struct AudioNode {
+    pub id: i64
+    pub name: str
+    pub description: str
+    pub is_sink: bool
+    pub is_default: bool
+    pub volume: f64
+    pub muted: bool
+    // The objects scripts see. They stay the same while the device is there
+    pub oid: u32
+    pub audio_oid: u32
 }
 
 pub struct BtDevice {
@@ -133,53 +138,84 @@ priv fn run_cmd_capture(argv: [str], timeout_ms: u64) -> Option<str> needs { std
 // 1. PipeWire (`Quickshell.Services.Pipewire`)
 // =========================================================================
 
-pub fn parse_wpctl_volume(out: str) -> (f64, bool) {
-    // Format: "Volume: 0.75" or "Volume: 0.75 [MUTED]"
-    let muted = out.contains("MUTED")
-    let trimmed = out.trim()
-    let vol: f64 = 0.75
-    let parts = trimmed.split(" ")
-    for p in parts {
-        if (try std.num.parse_f64(p)) is .Ok(v) {
-            vol = std.num.clamp(v, 0.0, 1.5)
-            break
+/// Reads `wpctl status`: the devices under "Audio", in its order.
+pub fn parse_wpctl_status(out: str) -> Vec<AudioNode> {
+    let nodes: Vec<AudioNode> = Vec.new()
+    let in_audio = false
+    let part = ""
+    for raw in out.lines() {
+        if raw.starts_with("Audio") { in_audio = true; continue }
+        if raw.starts_with("Video") || raw.starts_with("Settings") { in_audio = false }
+        if !in_audio { continue }
+        if raw.contains("Sinks:") { part = "sink"; continue }
+        if raw.contains("Sources:") { part = "source"; continue }
+        if raw.contains("Filters:") { part = "filter"; continue }
+        if raw.contains("Devices:") || raw.contains("Streams:") || raw.contains("Sink endpoints") || raw.contains("Source endpoints") { part = ""; continue }
+        if part.is_empty() { continue }
+        // " |  *   57. Built-in Audio Analog Stereo        [vol: 0.90 MUTED]"
+        let line = raw.replace("│", "").trim()
+        let is_default = line.starts_with("*")
+        let rest = if is_default { line[1u64..line.len()].trim() } else { line }
+        let dot: Option<u64> = try rest.find(". ")
+        let .Some(d) = dot else { continue }
+        let num: Option<i64> = try std.num.parse_i64(rest[0u64..d])
+        let .Some(id) = num else { continue }
+        let tail = rest[d + 2u64..rest.len()]
+        let br: Option<u64> = try tail.rfind("[")
+        let cut = br ?? tail.len()
+        let tag = tail[cut..tail.len()]
+        if part == "filter" && !tag.contains("Audio/Sink") && !tag.contains("Audio/Source") { continue }
+        let vol = 1.0
+        let vp: Option<u64> = try tag.find("vol: ")
+        if vp is .Some(v) {
+            let after = tag[v + 5u64..tag.len()]
+            let end = 0u64
+            let ab: [u8] = after
+            while end < ab.len() && (ab[end] == 46u8 || ab[end] >= 48u8 && ab[end] <= 57u8) { end += 1u64 }
+            let f: Option<f64> = try std.num.parse_f64(after[0u64..end])
+            vol = f ?? 1.0
+        }
+        nodes.push(AudioNode {
+            id: id, name: "", description: tail[0u64..cut].trim().clone()
+            is_sink: part == "sink" || tag.contains("Audio/Sink"), is_default: is_default
+            volume: vol, muted: tag.contains("MUTED")
+            oid: 0xFFFFFFFFu32, audio_oid: 0xFFFFFFFFu32
+        })
+    }
+    move nodes
+}
+
+test "wpctl status gives the audio devices" {
+    let txt = "PipeWire 'pipewire-0'\nAudio\n ├─ Devices:\n │      62. Card [alsa]\n │  \n ├─ Sinks:\n │  *   57. Built-in Audio Analog Stereo        [vol: 0.90]\n │      58. Headset [USB]      [vol: 0.35 MUTED]\n │  \n ├─ Sources:\n │      56. Mic        [vol: 1.00]\n │  \n ├─ Filters:\n │    - filter-chain-1\n │      37. voice.capture   [Stream/Input/Audio]\n │  *   38. voice_mic       [Audio/Source]\n └─ Streams:\n        90. Firefox\nVideo\n ├─ Sinks:\n │      99. Screen [vol: 1.00]\n"
+    let n = parse_wpctl_status(txt)
+    assert n.len() == 4u64
+    assert n[0u64].id == 57i64 && n[0u64].is_sink && n[0u64].is_default && n[0u64].volume == 0.9 && !n[0u64].muted
+    assert n[0u64].description == "Built-in Audio Analog Stereo"
+    assert n[1u64].description == "Headset [USB]" && n[1u64].muted && n[1u64].volume == 0.35
+    assert n[2u64].id == 56i64 && !n[2u64].is_sink && !n[2u64].is_default
+    assert n[3u64].id == 38i64 && !n[3u64].is_sink && n[3u64].is_default
+}
+
+/// The audio devices now. Empty when PipeWire isn't running.
+pub fn probe_audio(known: [AudioNode]) -> Vec<AudioNode> needs { std.sys.Process } {
+    let argv: [str; 2] = ["wpctl", "status"]
+    let .Some(out) = run_cmd_capture(argv, 400u64) else { return Vec.new() }
+    let nodes = parse_wpctl_status(out)
+    let fresh = false
+    for i in 0..nodes.len() {
+        for k in known { if k.id == nodes[i].id && k.description == nodes[i].description { nodes[i].name = k.name.clone() } }
+        if nodes[i].name.is_empty() { fresh = true }
+    }
+    if fresh {
+        // The same list again with PipeWire's own names in place of the readable ones
+        let nargv: [str; 3] = ["wpctl", "status", "-n"]
+        if run_cmd_capture(nargv, 400u64) is .Some(nout) {
+            for r in parse_wpctl_status(nout) {
+                for i in 0..nodes.len() { if nodes[i].id == r.id { nodes[i].name = r.description.clone() } }
+            }
         }
     }
-    (vol, muted)
-}
-
-pub fn probe_pipewire() -> PipewireState needs { std.sys.Process } {
-    let st = PipewireState {
-        sink_vol: 0.75, sink_muted: false,
-        source_vol: 0.75, source_muted: false,
-        sink_name: "Default Audio Sink",
-        source_name: "Default Audio Source",
-    }
-    let sink_argv: [str; 3] = ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]
-    if run_cmd_capture(sink_argv, 300u64) is .Some(so) {
-        let p = parse_wpctl_volume(so)
-        st.sink_vol = p.0
-        st.sink_muted = p.1
-    }
-    let src_argv: [str; 3] = ["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"]
-    if run_cmd_capture(src_argv, 300u64) is .Some(so) {
-        let p = parse_wpctl_volume(so)
-        st.source_vol = p.0
-        st.source_muted = p.1
-    }
-    st
-}
-
-pub fn pipewire_set_sink_volume(vol: f64) needs { std.sys.Process } {
-    let clamped = std.num.clamp(vol, 0.0, 1.5)
-    let pct = (clamped * 100.0 + 0.5).to_i64()
-    let argv: [str; 4] = ["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "${pct}%"]
-    let _ = run_cmd_capture(argv, 300u64)
-}
-
-pub fn pipewire_set_sink_muted(muted: bool) needs { std.sys.Process } {
-    let argv: [str; 4] = ["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", if muted { "1" } else { "0" }]
-    let _ = run_cmd_capture(argv, 300u64)
+    move nodes
 }
 
 // =========================================================================
@@ -420,10 +456,6 @@ pub fn QmlSocketConn.poll_lines(mut s: QmlSocketConn) -> Vec<str> needs { std.sy
 }
 
 test "services_live parses wpctl volume, encodes Greetd binary frames, and reads power devices" {
-    let p1 = parse_wpctl_volume("Volume: 0.65")
-    assert p1.0 > 0.64 && p1.0 < 0.66 && !p1.1
-    let p2 = parse_wpctl_volume("Volume: 0.40 [MUTED]")
-    assert p2.0 > 0.39 && p2.0 < 0.41 && p2.1
 
     let payload = "{\"type\":\"create_session\",\"username\":\"jordan\"}"
     let frame = greetd_encode_frame(payload)

@@ -11,20 +11,27 @@ permissions:
 
 jobs:
   linux-test-and-benchmark:
-    name: Linux Zero-Unsafe, Tests & Benchmark
+    name: Checks, tests and benchmark
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Enforce zero-unsafe discipline across Bloodlang sources
+      - name: No C, no unsafe, no stand-ins
         run: make check-unsafe
 
-      - name: Install Wayland & graphics build dependencies
+      - name: Install fonts and a linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwayland-dev wayland-protocols libxkbcommon-dev libfreetype-dev libfontconfig1-dev libpng-dev clang
+          sudo apt-get install -y fontconfig fonts-inter fonts-jetbrains-mono fonts-noto-color-emoji clang
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/target
+          key: native-${{ hashFiles('native/Cargo.lock') }}
 
       - name: Install Bloodlang 0.0.26
         run: |
@@ -100,7 +107,7 @@ jobs:
             (
               cd /tmp/base-repo
               make build && make build-optz
-            )
+            ) || echo "main does not build here, so there is nothing to compare with"
             if [ -x /tmp/base-repo/build/osmund-shell ]; then
               python3 bench/ci_bench.py \
                 --bin /tmp/base-repo/build/osmund-shell \
@@ -162,18 +169,3 @@ jobs:
                 body,
               });
             }
-
-  windows-bridge:
-    name: Windows Win32/DWM & GDI Bridge Smoke
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup MSVC developer environment
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Compile & run native Win32/DWM + GDI ClearType bridge smoke test
-        shell: cmd
-        run: |
-          cl /nologo /W3 /WX /O2 /Icsrc csrc/win_client_bridge.c csrc/gfx_bridge_win.c csrc/win_bridge_smoke.c user32.lib gdi32.lib /Fe:win_smoke.exe
-          win_smoke.exe

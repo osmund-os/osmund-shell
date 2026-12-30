@@ -1,0 +1,731 @@
+/// OSmund Shell — what an idle shell sleeps on.
+///
+/// One kernel descriptor turns readable when a file the shell shows changes, a program it started
+/// writes or ends, or the network, Bluetooth, media, sound or charger changes. All of it is safe
+/// Bloodlang on the kernel's own interfaces: inotify, pidfd, kernel announcements and the D-Bus wire
+/// protocol. Nothing here polls.
+namespace osmund_shell.wake
+
+/// What `Wake.take` reports
+pub const FILES: u32 = 1u32
+pub const CHILD: u32 = 2u32
+pub const POWER: u32 = 4u32
+pub const NETWORK: u32 = 8u32
+pub const AUDIO: u32 = 16u32
+pub const BLUETOOTH: u32 = 32u32
+pub const MEDIA: u32 = 64u32
+
+@repr(C) @derive(Copy)
+pub struct NetlinkAddr {
+    pub family: u16
+    pub pad: u16
+    pub pid: u32
+    pub groups: u32
+}
+
+pub extern service Kernel {
+    fn bind_netlink(fd: i32, addr: NetlinkAddr, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn pidfd_open(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+const SYS_PIDFD_OPEN: i64 = 434i64
+const ESRCH: i32 = 3i32
+const NONBLOCK_CLOEXEC: i32 = 0x80800i32
+
+const TAG_INOTIFY: u32 = 1u32
+const TAG_ENDED: u32 = 2u32
+const TAG_OUTPUT: u32 = 3u32
+const TAG_POWER: u32 = 4u32
+const TAG_BUS: u32 = 5u32
+const TAG_AUDIO: u32 = 6u32
+/// The main loop's own sockets: they only end the sleep
+const TAG_OTHER: u32 = 7u32
+
+// create, moved to, moved from, deleted, closed after writing; add to what is watched already
+const WATCH_MASK: u32 = 0x2000_03C8u32
+const IN_IGNORED: u32 = 0x8000u32
+const IN_Q_OVERFLOW: u32 = 0x4000u32
+
+/// What the runtime wants to hear about. It only fills this in, `Wake.follow` does the rest.
+pub struct Wants {
+    pub files: Vec<str>
+    pub pids: Vec<u32>
+    pub services: u32
+}
+
+pub fn Wants.new() -> Wants { Wants { files: Vec.new(), pids: Vec.new(), services: 0u32 } }
+
+struct WatchedName {
+    wd: i32
+    name: str
+    /// The file itself, not a folder or link on the way to it
+    last: bool
+}
+
+/// One D-Bus connection that only listens.
+struct Bus {
+    fd: i32
+    user: bool
+    open: bool
+    /// Past the greeting, messages from here on
+    greeted: bool
+    inbox: std.bytes.Bytes
+    serial: u32
+    /// Kinds asked for on this connection
+    kinds: u32
+    retry_ms: u64
+}
+
+fn Bus.new(user: bool) -> Bus {
+    Bus { fd: -1i32, user, open: false, greeted: false, inbox: std.bytes.Bytes.with_capacity(0u64), serial: 0u32, kinds: 0u32, retry_ms: 0u64 }
+}
+
+pub linear struct Wake {
+    ep: i32
+    ino: i32
+    arch: std.os.CpuArch
+    files: Vec<str>
+    names: Vec<WatchedName>
+    system: Bus
+    session: Bus
+    power: i32
+    audio: Vec<std.sys.IoChild>
+    audio_retry_ms: u64
+    others: Vec<i32>
+    /// What ended the last sleep
+    woken: std.os.EpollEvents
+    woken_n: i32
+    /// Kinds whose changes are announced right now
+    pub hears: u32
+    /// Programs whose end can't be announced
+    pub unheard: bool
+}
+
+pub fn Wake.open() -> Wake needs { std.os.EpollSys, std.os.Libc, std.sys.Fs } {
+    let arch = std.os.host_arch_raw() ?? std.os.CpuArch.X86_64
+    let ep = try { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } catch { _ => -1i32 }
+    let ino: i32 = -1i32
+    if ep >= 0i32 {
+        try {
+            let h = std.sys.pal_watch_linux_open()?
+            ino = h.ifd
+            // It brings its own list to sleep on, ours covers more
+            drop_fd(h.ep)
+        } catch { _ => {} }
+    }
+    let w = Wake {
+        ep
+        ino
+        arch
+        files: Vec.new()
+        names: Vec.new()
+        system: Bus.new(false)
+        session: Bus.new(true)
+        power: -1i32
+        audio: Vec.new_linear()
+        audio_retry_ms: 0u64
+        others: Vec.new()
+        woken: std.os.EpollEvents { words: [0u32; 256] }
+        woken_n: 0i32
+        hears: 0u32
+        unheard: false
+    }
+    if ino >= 0i32 { let _ = w.arm(ino, std.os.EPOLLIN, TAG_INOTIFY) }
+    move w
+}
+
+pub fn Wake.close(move w: Wake) needs { std.os.Libc, std.sys.Process } {
+    let Wake { ep, ino, system, session, power, audio, .. } = move w
+    for fd in [ep, ino, system.fd, session.fd, power] { drop_fd(fd) }
+    Vec.drain_with(move audio) { move c => std.sys.IoChild.abort(move c) }
+}
+
+/// The descriptor to sleep on, or -1 when files can't be watched and the shell has to look itself.
+pub fn Wake.fd(w: Wake) -> i32 { if w.ino >= 0i32 { w.ep } else { -1i32 } }
+
+fn drop_fd(raw: i32) needs { std.os.Libc } {
+    if raw >= 0i32 { std.os.close_quiet(std.os.from_raw(raw)) }
+}
+
+fn Wake.arm(w: Wake, fd: i32, events: u32, tag: u32) -> bool needs { std.os.EpollSys } { listen_to(w.arch, w.ep, fd, events, tag) }
+
+fn listen_to(arch: std.os.CpuArch, ep: i32, fd: i32, events: u32, tag: u32) -> bool needs { std.os.EpollSys } {
+    let data = (tag.to_u64() << 32u64) | fd.cast_unsigned().to_u64()
+    std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(arch, events, data)) == 0i32
+}
+
+/// Sleeps on the main loop's own sockets too. Called with the same ones every time round.
+pub fn Wake.also(mut w: Wake, fds: [i32]) needs { std.os.EpollSys } {
+    let same = w.others.len() == fds.len()
+    for i in 0..fds.len() { if same && w.others[i] != fds[i] { same = false } }
+    if same { return }
+    for fd in fds {
+        if fd >= 0i32 && !w.others.contains(fd) { let _ = w.arm(fd, std.os.EPOLLIN, TAG_OTHER) }
+    }
+    w.others = fds.to_vec()
+}
+
+/// Starts listening for whatever is newly wanted, and tries again what went away.
+pub fn Wake.follow(mut w: Wake, mut wants: Wants, now_ms: u64) needs { Kernel, std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Process } {
+    if w.fd() < 0i32 { return }
+    for path in std.mem.take(mut wants.files) {
+        if w.files.contains(path) { continue }
+        w.watch_path(path)
+        w.files.push(path.clone())
+    }
+    for pid in std.mem.take(mut wants.pids) { w.watch_program(pid) }
+
+    if (wants.services & POWER) != 0u32 && w.power < 0i32 { w.watch_power() }
+    if (wants.services & AUDIO) != 0u32 && w.audio.len() == 0u64 && now_ms >= w.audio_retry_ms {
+        w.audio_retry_ms = now_ms + 10_000u64
+        w.watch_audio()
+    }
+    let on_system = wants.services & (NETWORK | BLUETOOTH)
+    if on_system != 0u32 { w.system.ask(w.arch, w.ep, on_system, now_ms) }
+    let on_session = wants.services & MEDIA
+    if on_session != 0u32 { w.session.ask(w.arch, w.ep, on_session, now_ms) }
+    w.sum_up()
+}
+
+fn Wake.sum_up(mut w: Wake) {
+    let h: u32 = 0u32
+    if w.power >= 0i32 { h = h | POWER }
+    if w.audio.len() > 0u64 { h = h | AUDIO }
+    if w.system.open && w.system.greeted { h = h | w.system.kinds }
+    if w.session.open && w.session.greeted { h = h | w.session.kinds }
+    w.hears = h
+}
+
+/// Sleeps until something happens, at most `ms`.
+pub fn Wake.sleep(mut w: Wake, ms: i32) needs { std.os.EpollSys, std.sys.Clock } {
+    if w.ep < 0i32 {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        return
+    }
+    w.woken_n = try { std.os.EpollSys.epoll_wait(w.ep, mut w.woken, 64i32, ms)? } catch { _ => 0i32 }
+}
+
+/// Everything that ended the last sleep.
+pub fn Wake.take(mut w: Wake, now_ms: u64) -> u32 needs { std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Process } {
+    if w.fd() < 0i32 { return 0u32 }
+    let flags: u32 = 0u32
+    let layout = std.os.epoll_layout(w.arch)
+    let n = std.mem.replace(mut w.woken_n, 0i32)
+    for i in 0..n.to_u64() {
+        let data = std.os.ep_event_data(w.woken, layout, i)
+        let tag = (data >> 32u64).to_u32()
+        let fd = (data & 0xFFFF_FFFFu64).to_u32().cast_signed()
+        if tag == TAG_INOTIFY {
+            if w.read_files() { flags = flags | FILES }
+        } else if tag == TAG_ENDED {
+            flags = flags | CHILD
+            drop_fd(fd) // says it once
+        } else if tag == TAG_OUTPUT {
+            flags = flags | CHILD
+        } else if tag == TAG_POWER {
+            if read_power(fd) { flags = flags | POWER }
+        } else if tag == TAG_AUDIO {
+            if w.read_audio(now_ms) { flags = flags | AUDIO }
+        } else if tag == TAG_BUS {
+            if fd == w.system.fd { flags = flags | w.system.read(now_ms) } else if fd == w.session.fd { flags = flags | w.session.read(now_ms) }
+        }
+    }
+    // Whatever stopped announcing gets one more look
+    let before = w.hears
+    w.sum_up()
+    flags | (before & (w.hears ^ 0xFFFF_FFFFu32))
+}
+
+// ---- files: the folder is watched, and only the names asked for count ----
+
+fn Wake.want_name(mut w: Wake, wd: i32, name: str, last: bool) {
+    for i in 0..w.names.len() {
+        if w.names[i].wd == wd && w.names[i].name == name { return }
+    }
+    w.names.push(WatchedName { wd, name: name.clone(), last })
+}
+
+/// The folder a file is in, and its name there.
+fn split_last(path: str) -> (str, str) {
+    let b: [u8] = path
+    let at: u64 = 0u64
+    for i in 0..b.len() { if b[i] == 47u8 { at = i } }
+    let dir = if at == 0u64 { "/" } else { path[0u64..at].clone() }
+    (dir, path[at + 1u64..b.len()].clone())
+}
+
+/// A missing folder means watching the nearest one there is, for the name that leads on. A link on
+/// the way ("current" -> a theme) is watched where it stands as well.
+fn Wake.watch_path(mut w: Wake, path: str) needs { std.sys.Fs } {
+    if !path.starts_with("/") { return }
+    let at = path.clone()
+    let last = true
+    while at != "/" {
+        let (dir, name) = split_last(at)
+        let wd = std.sys.pal_watch_linux_add_watch(w.ino, dir, WATCH_MASK)
+        if wd >= 0i32 {
+            w.want_name(wd, name, last)
+            let link = try { let _ = std.sys.Fs.read_link(dir)?; true } catch { _ => false }
+            if !link { return }
+        }
+        at = move dir
+        last = false
+    }
+}
+
+fn u32_at(b: [u8], at: u64, big: bool) -> u32 {
+    if at + 4u64 > b.len() { return 0u32 }
+    let v: u32 = 0u32
+    for k in 0..4u64 {
+        let i = if big { k } else { 3u64 - k }
+        v = (v << 8u32) | b[at + i].to_u32()
+    }
+    v
+}
+
+fn Wake.read_files(mut w: Wake) -> bool needs { std.sys.Fs } {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let hit = false
+    let moved = false
+    loop {
+        let got = std.sys.pal_watch_linux_read(w.ino, mut buf)
+        if got <= 0i64 { break }
+        let n = got.to_u64()
+        let p: u64 = 0u64
+        while p + 16u64 <= n {
+            let wd = u32_at(buf, p, false).cast_signed()
+            let mask = u32_at(buf, p + 4u64, false)
+            let len = u32_at(buf, p + 12u64, false).to_u64()
+            if (mask & IN_Q_OVERFLOW) != 0u32 { hit = true; moved = true }
+            if (mask & IN_IGNORED) != 0u32 {
+                // The folder itself is gone, and its number with it
+                w.names.retain({ x => x.wd != wd })
+                hit = true
+                moved = true
+            }
+            let end = p + 16u64
+            while end < p + 16u64 + len && end < n && buf[end] != 0u8 { end += 1u64 }
+            let name: [u8] = buf[p + 16u64..end]
+            for i in 0..w.names.len() {
+                if w.names[i].wd != wd { continue }
+                let have: [u8] = w.names[i].name
+                if have == name {
+                    hit = true
+                    if !w.names[i].last { moved = true }
+                }
+            }
+            p += 16u64 + len
+        }
+    }
+    if moved {
+        // A folder appeared, or a link points elsewhere: the way to some files is new
+        let all = w.files.clone()
+        for f in all { w.watch_path(f) }
+    }
+    hit
+}
+
+// ---- programs: their end, and our side of the pipe they write to ----
+
+fn Wake.watch_program(mut w: Wake, pid: u32) needs { Kernel, std.os.EpollSys, std.os.Libc, std.sys.Fs } {
+    let gone = false
+    let pfd = try { Kernel.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0i64)? } catch { e => { gone = e.code == ESRCH; -1i64 } }
+    if gone { return } // it ended, and was collected, before we got here
+    if pfd < 0i64 || !w.arm(pfd.to_i32(), std.os.EPOLLIN, TAG_ENDED) {
+        w.unheard = true
+        return
+    }
+    let _ = w.watch_output(pid, std.os.EPOLLIN | std.os.EPOLLET, TAG_OUTPUT)
+}
+
+fn Wake.watch_output(w: Wake, pid: u32, events: u32, tag: u32) -> bool needs { std.os.EpollSys, std.sys.Fs } {
+    let pipe = try { std.sys.Fs.read_link("/proc/$pid/fd/1")? } catch { _ => "" }
+    if !pipe.starts_with("pipe:") { return false }
+    let own = try { std.sys.Fs.list("/proc/self/fd")? } catch { _ => Vec.new() }
+    let found = false
+    for d in own {
+        let fd = try { d.name.parse_i64()? } catch { _ => -1i64 }
+        if fd <= 2i64 { continue }
+        let to = try { std.sys.Fs.read_link("/proc/self/fd/$fd")? } catch { _ => "" }
+        if to == pipe && w.arm(fd.to_i32(), events, tag) { found = true }
+    }
+    found
+}
+
+// ---- charger: the kernel's own announcements ----
+
+fn Wake.watch_power(mut w: Wake) needs { Kernel, std.os.EpollSys, std.os.Libc } {
+    let fd = try { std.os.Libc.socket(16i32, 2i32 | NONBLOCK_CLOEXEC, 15i32)? } catch { _ => -1i32 }
+    if fd < 0i32 { return }
+    let bound = try { Kernel.bind_netlink(fd, NetlinkAddr { family: 16u16, pad: 0u16, pid: 0u32, groups: 1u32 }, 12u32)? } catch { _ => -1i32 }
+    if bound < 0i32 || !w.arm(fd, std.os.EPOLLIN, TAG_POWER) { drop_fd(fd); return }
+    w.power = fd
+}
+
+fn read_power(fd: i32) -> bool needs { std.os.Libc } {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let hit = false
+    loop {
+        let n = try { std.os.Libc.read(fd, mut buf)? } catch { _ => 0i64 }
+        if n <= 0i64 { return hit }
+        if has_bytes(buf[0u64..n.to_u64()], "SUBSYSTEM=power_supply") { hit = true }
+    }
+}
+
+fn has_bytes(hay: [u8], needle: [u8]) -> bool {
+    if hay.len() < needle.len() { return false }
+    for i in 0..(hay.len() - needle.len() + 1u64) {
+        if hay[i..i + needle.len()] == needle { return true }
+    }
+    false
+}
+
+// ---- sound: PipeWire's own list of changes ----
+
+fn Wake.watch_audio(mut w: Wake) needs { std.os.EpollSys, std.sys.Fs, std.sys.Process } {
+    try {
+        let cmd = std.sys.argv_command(["env", "LC_ALL=C", "pactl", "subscribe"].to_vec())
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })?
+        if w.watch_output(c.pid(), std.os.EPOLLIN, TAG_AUDIO) {
+            w.audio.push_linear(move c)
+        } else {
+            std.sys.IoChild.abort(move c)
+        }
+    } catch { _ => {} }
+}
+
+/// "Event 'change' on sink #57". The shell's own questions show up as clients and don't count.
+pub fn tells_of_sound(text: [u8]) -> bool {
+    has_bytes(text, " on sink #") || has_bytes(text, " on source #") || has_bytes(text, " on server") || has_bytes(text, " on card #")
+}
+
+fn Wake.read_audio(mut w: Wake, now_ms: u64) -> bool needs { std.sys.Process } {
+    let text = std.bytes.Bytes.with_capacity(1024u64)
+    let ended = false
+    let running: Vec<std.sys.IoChild> = Vec.new_linear()
+    let all = std.mem.replace(mut w.audio, move running)
+    Vec.drain_with(move all) { move c =>
+        let reading = true
+        while reading {
+            let n = try { c.read_stdout_within(mut text, 1_000u64)? } catch { _ => 0u64 }
+            reading = n > 0u64
+        }
+        let status = try { c.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        if status is .Some(_) {
+            // PipeWire restarted, or isn't running
+            std.sys.IoChild.abort(move c)
+            ended = true
+        } else {
+            w.audio.push_linear(move c)
+        }
+    }
+    if ended { w.audio_retry_ms = now_ms + 5_000u64 }
+    ended || tells_of_sound(text.view_of())
+}
+
+// ---- D-Bus ----
+
+fn bus_path(user: bool) -> str needs { std.sys.Env } {
+    let addr = std.sys.Env.var(if user { "DBUS_SESSION_BUS_ADDRESS" } else { "DBUS_SYSTEM_BUS_ADDRESS" }) ?? ""
+    for one in addr.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let parts = one[5u64..one.len()].clone()
+        for part in parts.split(",") {
+            if part.starts_with("path=") { return part[5u64..part.len()].clone() }
+        }
+    }
+    if user { std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run", "bus") } else { "/run/dbus/system_bus_socket" }
+}
+
+fn align(mut b: std.bytes.Bytes, to: u64) { while b.len() % to != 0u64 { b.push_byte(0u8) } }
+
+fn put_string(mut b: std.bytes.Bytes, s: str) {
+    align(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+fn put_field(mut b: std.bytes.Bytes, code: u8, ty: str, value: str) {
+    align(mut b, 8u64)
+    b.push_byte(code)
+    b.push_byte(1u8)
+    b.push_str(ty)
+    b.push_byte(0u8)
+    if ty == "g" {
+        b.push_byte(value.len().to_u8())
+        b.push_str(value)
+        b.push_byte(0u8)
+    } else {
+        put_string(mut b, value)
+    }
+}
+
+/// A call to the bus itself, with one string argument or none.
+pub fn bus_call(serial: u32, member: str, arg: Option<str>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(256u64)
+    if arg is .Some(a) { put_string(mut body, a) }
+    let fields = std.bytes.Bytes.with_capacity(256u64)
+    put_field(mut fields, 1u8, "o", "/org/freedesktop/DBus")
+    put_field(mut fields, 6u8, "s", "org.freedesktop.DBus")
+    put_field(mut fields, 2u8, "s", "org.freedesktop.DBus")
+    put_field(mut fields, 3u8, "s", member)
+    if arg is .Some(_) { put_field(mut fields, 8u8, "g", "s") }
+    let m = std.bytes.Bytes.with_capacity(512u64)
+    for x in [108u8, 1u8, 0u8, 1u8] { m.push_byte(x) }
+    m.push_u32_le(body.len().to_u32())
+    m.push_u32_le(serial)
+    m.push_u32_le(fields.len().to_u32())
+    m.push_bytes(fields.view_of())
+    align(mut m, 8u64)
+    m.push_bytes(body.view_of())
+    m
+}
+
+pub struct Signal { pub path: str, pub interface: str, pub member: str }
+
+/// How long the message at the start of `b` is, if its header has arrived.
+pub fn message_len(b: [u8]) -> Option<u64> {
+    if b.len() < 16u64 { return .None }
+    let big = b[0u64] == 66u8
+    let fields = u32_at(b, 12u64, big).to_u64()
+    .Some((16u64 + fields + 7u64) / 8u64 * 8u64 + u32_at(b, 4u64, big).to_u64())
+}
+
+/// Where a signal comes from. Replies and anything malformed give nothing.
+pub fn read_signal(b: [u8]) -> Option<Signal> {
+    if b.len() < 16u64 || b[1u64] != 4u8 { return .None }
+    let big = b[0u64] == 66u8
+    let end = std.num.min(16u64 + u32_at(b, 12u64, big).to_u64(), b.len())
+    let s = Signal { path: "", interface: "", member: "" }
+    let p: u64 = 16u64
+    while true {
+        p = (p + 7u64) / 8u64 * 8u64
+        if p + 4u64 > end { break }
+        let code = b[p]
+        if b[p + 1u64] != 1u8 { return .None } // every field here has a one-letter type
+        let ty = b[p + 2u64]
+        p += 4u64
+        if ty == 117u8 {
+            p = (p + 3u64) / 4u64 * 4u64 + 4u64
+            continue
+        }
+        let len: u64 = 0u64
+        if ty == 103u8 {
+            if p >= end { return .None }
+            len = b[p].to_u64()
+            p += 1u64
+        } else {
+            p = (p + 3u64) / 4u64 * 4u64
+            len = u32_at(b, p, big).to_u64()
+            p += 4u64
+        }
+        if p + len + 1u64 > end { return .None }
+        if code <= 3u8 {
+            let text = std.text.from_utf8_lossy(b[p..p + len])
+            if code == 1u8 { s.path = move text } else if code == 2u8 { s.interface = move text } else { s.member = move text }
+        }
+        p += len + 1u64
+    }
+    .Some(s)
+}
+
+pub fn kind_of(s: Signal) -> u32 {
+    if s.path.starts_with("/org/freedesktop/NetworkManager") { return NETWORK }
+    if s.path.starts_with("/org/bluez") || s.interface == "org.freedesktop.DBus.ObjectManager" { return BLUETOOTH }
+    if s.path == "/org/mpris/MediaPlayer2" || s.member == "NameOwnerChanged" { return MEDIA }
+    0u32
+}
+
+/// The narrowest rules that cover what the shell shows: signal strength and traffic counters change
+/// all the time and would keep it awake.
+fn rules_for(kind: u32) -> Vec<str> {
+    let props = "interface='org.freedesktop.DBus.Properties'"
+    let r: Vec<str> = Vec.new()
+    if kind == NETWORK {
+        let nm = "type='signal',sender='org.freedesktop.NetworkManager'"
+        r.push("$nm,path='/org/freedesktop/NetworkManager',$props")
+        r.push("$nm,path_namespace='/org/freedesktop/NetworkManager/ActiveConnection',$props")
+        r.push("$nm,interface='org.freedesktop.NetworkManager.Device',member='StateChanged'")
+    } else if kind == BLUETOOTH {
+        r.push("type='signal',sender='org.bluez',$props")
+        r.push("type='signal',sender='org.bluez',interface='org.freedesktop.DBus.ObjectManager'")
+    } else if kind == MEDIA {
+        r.push("type='signal',path='/org/mpris/MediaPlayer2',$props")
+        r.push("type='signal',sender='org.freedesktop.DBus',member='NameOwnerChanged',arg0namespace='org.mpris.MediaPlayer2'")
+    }
+    r
+}
+
+fn Bus.send(mut b: Bus, bytes: [u8]) -> bool needs { std.os.Libc } {
+    let at: u64 = 0u64
+    while at < bytes.len() {
+        let n = try { std.os.Libc.write(b.fd, bytes[at..bytes.len()])? } catch { _ => -1i64 }
+        if n <= 0i64 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+fn Bus.call(mut b: Bus, member: str, arg: Option<str>) -> bool needs { std.os.Libc } {
+    b.serial += 1u32
+    let m = bus_call(b.serial, member, arg)
+    b.send(m.view_of())
+}
+
+fn Bus.drop(mut b: Bus, now_ms: u64) needs { std.os.Libc } {
+    drop_fd(b.fd)
+    let user = b.user
+    b = Bus.new(user)
+    b.retry_ms = now_ms + 5_000u64
+}
+
+fn Bus.ask(mut b: Bus, arch: std.os.CpuArch, ep: i32, kinds: u32, now_ms: u64) needs { std.os.EpollSys, std.os.Libc, std.sys.Env, std.sys.Unix } {
+    if !b.open {
+        if now_ms < b.retry_ms { return }
+        b.retry_ms = now_ms + 30_000u64
+        let raw = try { std.os.into_raw(std.sys.Unix.connect(bus_path(b.user))?) } catch { _ => -1i32 }
+        if raw < 0i32 { return }
+        b.fd = raw
+        b.open = true
+        // The kernel vouches for who we are, so the whole greeting goes out at once
+        let hello = std.bytes.Bytes.with_capacity(64u64)
+        hello.push_byte(0u8)
+        hello.push_str("AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")
+        let ok = b.send(hello.view_of()) && b.call("Hello", .None)
+            && listen_to(arch, ep, raw, std.os.EPOLLIN, TAG_BUS)
+        let quiet = try { let _ = std.os.Libc.fcntl(raw, 4i32, 2048i32)?; std.os.Libc.fcntl(raw, 2i32, 1i32)? } catch { _ => -1i32 }
+        if !ok || quiet < 0i32 { b.drop(now_ms); return }
+    }
+    for kind in [NETWORK, BLUETOOTH, MEDIA] {
+        if (kinds & kind) == 0u32 || (b.kinds & kind) != 0u32 { continue }
+        for rule in rules_for(kind) {
+            if !b.call("AddMatch", .Some(rule.clone())) { b.drop(now_ms); return }
+        }
+        b.kinds = b.kinds | kind
+    }
+}
+
+fn Bus.read(mut b: Bus, now_ms: u64) -> u32 needs { std.os.Libc } {
+    let buf: [u8; 8192] = [0u8; 8192]
+    let gone = false
+    loop {
+        let n = try { std.os.Libc.read(b.fd, mut buf)? } catch { e => if e.code == std.os.EAGAIN || e.code == std.os.EINTR { -1i64 } else { 0i64 } }
+        if n < 0i64 { break }
+        if n == 0i64 { gone = true; break }
+        b.inbox.push_bytes(buf[0u64..n.to_u64()])
+        if b.inbox.len() > 1_048_576u64 { gone = true; break }
+    }
+    let kinds: u32 = 0u32
+    let at: u64 = 0u64
+    let all = b.inbox.view_of().to_vec()
+    while !b.greeted {
+        let nl = at
+        while nl < all.len() && all[nl] != 10u8 { nl += 1u64 }
+        if nl >= all.len() { break }
+        let line: [u8] = all[at..nl]
+        at = nl + 1u64
+        if has_bytes(line, "REJECTED") || has_bytes(line, "ERROR") { gone = true; break }
+        if line.len() > 3u64 && has_bytes(line[0u64..3u64], "OK ") { b.greeted = true }
+    }
+    while b.greeted && !gone {
+        let .Some(len) = message_len(all[at..all.len()]) else { break }
+        if len > 1_048_576u64 { gone = true; break }
+        if at + len > all.len() { break }
+        if read_signal(all[at..at + len]) is .Some(s) { kinds = kinds | kind_of(s) }
+        at += len
+    }
+    b.inbox.clear()
+    b.inbox.push_bytes(all[at..all.len()])
+    if gone { b.drop(now_ms) }
+    kinds
+}
+
+test "D-Bus messages are laid out as the bus expects, and signals are recognised" {
+    let hello = bus_call(1u32, "Hello", .None)
+    let h = hello.view_of()
+    assert h[0u64] == 108u8
+    assert hello.len() % 8u64 == 0u64
+    assert (message_len(h) ?? 0u64) == hello.len()
+    let m = bus_call(7u32, "AddMatch", .Some("type='signal'"))
+    assert (message_len(m.view_of()) ?? 0u64) == m.len()
+    assert read_signal(m.view_of()) is .None
+
+    // The same layout, as a signal
+    let bytes = m.view_of().to_vec()
+    bytes[1u64] = 4u8
+    let .Some(s) = read_signal(bytes) else { assert false; return }
+    std.test.assert_eq("member", s.member, "AddMatch")
+    std.test.assert_eq("path", s.path, "/org/freedesktop/DBus")
+    // Cut short anywhere, it is refused or read, never trusted
+    for n in 0..bytes.len() { let _ = read_signal(bytes[0u64..n]) }
+    assert kind_of(Signal { path: "/org/freedesktop/NetworkManager/Devices/3", interface: "x", member: "StateChanged" }) == NETWORK
+    assert kind_of(Signal { path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "NameAcquired" }) == 0u32
+    assert tells_of_sound("Event 'change' on sink #57\n")
+    assert !tells_of_sound("Event 'new' on client #91\n")
+}
+
+priv fn look(mut w: Wake, now_ms: u64) -> u32 needs { std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    w.sleep(0i32)
+    w.take(now_ms)
+}
+
+priv fn settle(mut w: Wake, want: u32) -> bool needs { std.os.EpollSys, std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for i in 0..200u64 {
+        if (look(mut w, i) & want) != 0u32 { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "A changed file, a folder that appears later and a finished program each wake the shell" {
+    provide { std.sys.Host, std.os.EpollSys, std.os.Libc, Kernel } {
+        let base = "/tmp/osmund-wake-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir(base)?
+        let w = Wake.open()
+        defer { w.close() }
+        let wants = Wants.new()
+        wants.files.push("$base/a.txt")
+        wants.files.push("$base/later/deep/b.txt")
+        w.follow(mut wants, 0u64)
+        assert look(mut w, 0u64) == 0u32
+
+        std.sys.Fs.write("$base/other.txt", [120u8].to_vec())?
+        assert look(mut w, 0u64) == 0u32
+        std.sys.Fs.write("$base/a.txt", [120u8].to_vec())?
+        assert settle(mut w, FILES)
+        std.sys.Fs.create_dir("$base/later")?
+        std.sys.Fs.create_dir("$base/later/deep")?
+        assert settle(mut w, FILES)
+        let _ = look(mut w, 0u64)
+        std.sys.Fs.write("$base/later/deep/b.txt", [120u8].to_vec())?
+        assert settle(mut w, FILES)
+
+        let c = std.sys.spawn_io(std.sys.argv_command(["sleep", "0.05"].to_vec()), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false })?
+        wants.pids.push(c.pid())
+        w.follow(mut wants, 0u64)
+        assert !w.unheard
+        assert settle(mut w, CHILD)
+
+        // One that is gone already is no reason to start looking all the time
+        wants.pids.push(4_194_303u32)
+        w.follow(mut wants, 0u64)
+        assert !w.unheard
+
+        // The charger's announcements need no service, and the system bus greets us where there is one
+        wants.services = POWER | NETWORK
+        w.follow(mut wants, 0u64)
+        assert (w.hears & POWER) != 0u32
+        if w.system.open {
+            for i in 0..200u64 {
+                let _ = look(mut w, i)
+                if w.system.greeted { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert w.system.greeted
+            assert (w.hears & NETWORK) != 0u32
+        }
+        std.sys.IoChild.abort(move c)
+        std.sys.Fs.remove_tree(base)?
+    }
+}

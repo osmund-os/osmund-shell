@@ -404,7 +404,7 @@ priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: st
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     let t_start = std.perf.now_ns()
     let args = std.os.args()
     let opts = parse_cli(args)
@@ -432,7 +432,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
     let env_path = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
     let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
 
-    provide { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge } {
+    provide { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, osmund_shell.wake.Kernel, std.os.EpollSys, std.os.Libc } {
         let hl_flag: u32 = if opts.headless || opts.eval_once { 1u32 } else { 0u32 }
         let ctx_opt = osmund_shell.wl_ffi.WaylandClient.create(hl_flag, opts.width, opts.height)
         let .Some(ctx) = ctx_opt else {
@@ -459,6 +459,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
         rt.sync_wayland_outputs(ctx)
+        rt.eng.wall_off_ms = std.sys.Clock.wall().ns / 1_000_000i64 - (std.perf.now_ns() / 1_000_000u64).to_i64()
+        rt.load_time_zone()
         if !opts.headless && !opts.eval_once {
             rt.poll_hyprland()
             hypr_ev.init()
@@ -534,9 +536,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
 
+        let procs = osmund_shell.runtime.ProcTable.new()
+        defer { procs.close() }
+
         // Main event loop (adaptive 0.00% idle CPU / 120-FPS active animation pacing)
         let frames: u64 = 1u64
-        let last_watch_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+        // Everything the shell waits for can wake it, so with nothing to do it sleeps. The odd look
+        // is for files in /sys and /proc, which can't announce anything
+        let wake = osmund_shell.wake.Wake.open()
+        defer { wake.close() }
+        if wake.fd() >= 0i32 {
+            rt.idle_ms = 5_000u64
+            rt.watch_files()
+        }
+        let last_watch_ms = (std.perf.now_ns() / 1_000_000u64)
         let last_ptr_x: i32 = 0i32
         let last_ptr_y: i32 = 0i32
         let last_cursor: u32 = 1u32
@@ -544,12 +557,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             if opts.max_frames > 0u64 && frames >= opts.max_frames {
                 break
             }
-            let pre_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+            let pre_ms = (std.perf.now_ns() / 1_000_000u64)
             let wake_ms = rt.next_wake_ms(pre_ms)
             let ipc_raw = if ipc_fd_opt is .Some(lfd) { lfd.borrow().raw_fd() } else { -1i32 }
             let hypr_raw = hypr_ev.raw_evt_fd()
-            let rc = osmund_shell.wl_ffi.WaylandClient.dispatch_fds(ctx, wake_ms, ipc_raw, hypr_raw)
-            if rc < 0i32 { break }
+            wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.WaylandClient.fd(ctx)])
+            let wait_ms = osmund_shell.wl_ffi.WaylandClient.before_sleep(ctx, wake_ms)
+            if wait_ms < 0i32 { break }
+            wake.sleep(wait_ms)
+            if osmund_shell.wl_ffi.WaylandClient.read(ctx) < 0i32 { break }
+            // Whatever starts to move now starts now, not when the shell last woke
+            rt.eng.now_ms = std.perf.now_ns() / 1_000_000u64
 
             if ipc_fd_opt is .Some(lfd) {
                 let _ = rt.poll_ipc_listener(lfd)
@@ -583,6 +601,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                     rt.eng.dispatch_pointer_button(last_ptr_x, last_ptr_y, ev.u0, ev.u1 != 0u32)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_AXIS {
                     rt.eng.dispatch_wheel(last_ptr_x, last_ptr_y, ev.b)
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_OUTPUT_ADDED || ev.kind == osmund_shell.wl_ffi.EVT_OUTPUT_REMOVED {
+                    rt.sync_wayland_outputs(ctx)
+                    rt.eng.layout_dirty = true
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
                 }
@@ -591,10 +612,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                 rt.running = false
             }
 
-            let now_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
+            let now_ms = (std.perf.now_ns() / 1_000_000u64)
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
+            for line in rt.eng.console { std.sys.Stdio.eprintln("qml: $line") }
+            rt.eng.console.clear()
             let _ = rt.poll_lazy_loaders()
+            if rt.eng.new_nodes.len() > 0u64 { rt.load_new_components() }
             if hypr_ev.available {
                 let hevs = hypr_ev.poll_events()
                 if hevs.len() > 0u64 { rt.apply_hypr_events(hevs) }
@@ -602,19 +626,37 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             if rt.eng.hypr_refresh_requested && !opts.headless {
                 rt.poll_hyprland()
             }
-            if now_ms >= last_watch_ms + 250u64 {
-                last_watch_ms = now_ms
+            // A tap opens an app, and a key reaches it, without waiting for the slower checks below
+            rt.flush_dispatches()
+            if rt.eng.detached_cmds.len() > 0u64 { let _ = rt.poll_processes(mut procs) }
+            let woke = wake.take(now_ms)
+            let look = now_ms >= last_watch_ms + rt.idle_ms
+            let fresh = rt.has_new_work()
+            if look || fresh || (woke & osmund_shell.wake.FILES) != 0u32 {
                 let _ = rt.poll_file_views()
+            }
+            if look || (woke & osmund_shell.wake.FILES) != 0u32 || rt.eng.reload_requested {
+                last_watch_ms = now_ms
                 let _ = rt.poll_layout_config()
                 let _ = rt.poll_safe_area_config()
                 let _ = rt.poll_hot_reload()
-                rt.poll_processes()
-                rt.poll_live_services()
+            }
+            if look || fresh || rt.unheard || (woke & osmund_shell.wake.CHILD) != 0u32 {
+                let _ = rt.poll_processes(mut procs)
+            }
+            rt.poll_changes(now_ms, woke)
+            if rt.idle_ms > 250u64 {
+                rt.watch_files()
+                wake.follow(mut rt.wants, now_ms)
+                rt.hears = wake.hears
+                rt.unheard = wake.unheard
             }
 
             if rt.eng.layout_dirty || rt.eng.damage_dirty {
                 rt.present_wayland(ctx)
                 frames += 1u64
+            } else if rt.eng.wants_collect() {
+                rt.eng.collect()
             }
         }
 

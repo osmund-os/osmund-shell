@@ -13,9 +13,11 @@ pub struct DesktopEntry {
     pub generic_name: str
     pub comment: str
     pub icon: str
+    pub icon_path: str
     pub exec_cmd: str
     pub wm_class: str
     pub categories: str
+    pub keywords: str
     pub no_display: bool
     pub run_in_terminal: bool
 }
@@ -48,6 +50,7 @@ pub fn parse_desktop_file(file_id: str, text: str) -> Option<DesktopEntry> {
     let exec_cmd = ""
     let wm_class = ""
     let categories = ""
+    let keywords = ""
     let no_display = false
     let terminal = false
     let entry_type = ""
@@ -69,6 +72,7 @@ pub fn parse_desktop_file(file_id: str, text: str) -> Option<DesktopEntry> {
         else if ln.starts_with("Exec=") && exec_cmd.is_empty() { exec_cmd = ln[5u64..ln.len()].clone() }
         else if ln.starts_with("StartupWMClass=") { wm_class = ln[15u64..ln.len()].clone() }
         else if ln.starts_with("Categories=") { categories = ln[11u64..ln.len()].clone() }
+        else if ln.starts_with("Keywords=") { keywords = ln[9u64..ln.len()].clone() }
         else if ln.starts_with("NoDisplay=") { no_display = (ln[10u64..ln.len()] == "true") }
         else if ln.starts_with("Terminal=") { terminal = (ln[9u64..ln.len()] == "true") }
     }
@@ -79,9 +83,11 @@ pub fn parse_desktop_file(file_id: str, text: str) -> Option<DesktopEntry> {
         generic_name: move generic
         comment: move comment
         icon: move icon
+        icon_path: ""
         exec_cmd: move exec_cmd
         wm_class: move wm_class
         categories: move categories
+        keywords: move keywords
         no_display: no_display
         run_in_terminal: terminal
     })
@@ -110,6 +116,7 @@ pub fn scan_desktop_entries() -> Vec<DesktopEntry> needs { std.sys.Fs, std.sys.E
                     let txt = std.sys.Fs.read_text(full)?
                     if parse_desktop_file(id, txt) is .Some(de) {
                         let _ = seen.insert(id)
+                        de.icon_path = resolve_icon_path(de.icon, "")
                         out.push(move de)
                     }
                 } catch { _ => {} }
@@ -162,18 +169,28 @@ pub fn lookup_desktop_heuristic(entries: [DesktopEntry], query: str) -> Option<u
 }
 
 /// Resolves a Freedesktop icon name to a file path (backing `Quickshell.iconPath(name, fallback)`).
-pub fn resolve_icon_path(name: str, fallback: str) -> str needs { std.sys.Fs } {
+pub fn resolve_icon_path(name: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Env } {
     if name.is_empty() { return fallback.clone() }
     if name.starts_with("/") {
         if std.sys.Fs.exists(name) ?? false { return name.clone() }
         return fallback.clone()
     }
-    let bases: [str; 5] = [
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let bases: [str; 14] = [
+        "$home/.local/share/icons/hicolor/scalable/apps",
+        "$home/.local/share/icons/hicolor/128x128/apps",
+        "$home/.local/share/icons/hicolor/256x256/apps",
         "/usr/share/icons/hicolor/scalable/apps",
-        "/usr/share/icons/hicolor/48x48/apps",
-        "/usr/share/icons/hicolor/64x64/apps",
         "/usr/share/icons/hicolor/128x128/apps",
+        "/usr/share/icons/hicolor/256x256/apps",
+        "/usr/share/icons/hicolor/512x512/apps",
+        "/usr/share/icons/hicolor/64x64/apps",
+        "/usr/share/icons/hicolor/48x48/apps",
+        "/usr/share/icons/Adwaita/scalable/apps",
         "/usr/share/pixmaps",
+        "/usr/share/icons/AdwaitaLegacy/48x48/legacy",
+        "/usr/share/icons/Adwaita/symbolic/legacy",
+        "/usr/share/icons/Adwaita/symbolic/status",
     ]
     let exts: [str; 2] = [".svg", ".png"]
     for base in bases {
@@ -187,7 +204,18 @@ pub fn resolve_icon_path(name: str, fallback: str) -> str needs { std.sys.Fs } {
 
 /// Reads real Linux sysfs battery info for `UPower.displayDevice`.
 pub fn read_battery_info() -> BatteryInfo needs { std.sys.Fs } {
-    let bats: [str; 3] = ["/sys/class/power_supply/BAT0", "/sys/class/power_supply/BAT1", "/sys/class/power_supply/CMB0"]
+    // Laptops call it BAT0; phones name it after the charging chip
+    let bats: Vec<str> = Vec.new()
+    for known in ["BAT0", "BAT1", "CMB0"] { bats.push("/sys/class/power_supply/$known") }
+    try {
+        for ent in std.sys.Fs.list("/sys/class/power_supply")? {
+            let bp = "/sys/class/power_supply/${ent.name}"
+            let kind = (try { std.sys.Fs.read_text("$bp/type")? } catch { _ => "" }).trim()
+            // "Device" is a mouse or headset, not this machine
+            let scope = (try { std.sys.Fs.read_text("$bp/scope")? } catch { _ => "" }).trim()
+            if kind == "Battery" && scope != "Device" { bats.push(bp) }
+        }
+    } catch { _ => {} }
     for bp in bats {
         let cap_path = "${bp}/capacity"
         if !(std.sys.Fs.exists(cap_path) ?? false) { continue }

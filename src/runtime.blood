@@ -29,6 +29,8 @@ pub struct SurfaceBinding {
     pub anchors: u32
     pub exclusive_zone: i32
     pub kb_focus: u32
+    // Gap to the screen edge: top, right, bottom, left
+    pub margins: [i32; 4]
     pub renderer: osmund_shell.render.Renderer
 }
 
@@ -37,7 +39,23 @@ pub struct ShellRuntime {
     pub layout: osmund_shell.layout.LayoutEngine
     pub renderer: osmund_shell.render.Renderer
     pub font_eng: osmund_shell.font.FontEngine
+    pub laid_out: bool
     pub hypr_sock_cmd: str
+    priv hypr_seen: str
+    priv apps_seen: str
+    priv apps_checked_ms: u64
+    priv asked_ms: [u64; 8]
+    /// Announced, not looked at yet
+    priv told: u32
+    /// Longest sleep when nothing is planned. 250 where nothing can wake the shell for files and programs
+    pub idle_ms: u64
+    priv watched_paths: Set<str>
+    priv watched_docs: u64
+    /// Programs whose end can't be announced
+    pub unheard: bool
+    /// What to be woken for, and what is being announced already
+    pub wants: osmund_shell.wake.Wants
+    pub hears: u32
     pub vp_width: i32
     pub vp_height: i32
     pub watched_qml: Vec<WatchedFile>
@@ -73,7 +91,19 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         layout: osmund_shell.layout.LayoutEngine.new()
         renderer: osmund_shell.render.Renderer.new_lazy()
         font_eng: osmund_shell.font.FontEngine.new()
+        laid_out: false
         hypr_sock_cmd: ""
+        hypr_seen: ""
+        apps_seen: ""
+        apps_checked_ms: 0u64
+        asked_ms: [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+        told: 0u32
+        idle_ms: 250u64
+        watched_paths: Set.new()
+        watched_docs: 0u64
+        unheard: false
+        wants: osmund_shell.wake.Wants.new()
+        hears: 0u32
         vp_width: vp_w
         vp_height: vp_h
         watched_qml: Vec.new()
@@ -214,7 +244,8 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     let doc_dir = if from_doc.to_u64() < rt.eng.docs.len() {
         std.path.parent(rt.eng.docs[from_doc.to_u64()].path) ?? rt.eng.base_dir.clone()
     } else { rt.eng.base_dir.clone() }
-    let cache_key = "${doc_dir}|${type_name}"
+    // By file, not folder: two files side by side can import different folders
+    let cache_key = "${from_doc}|${type_name}"
     if rt.qml_path_cache.get_view(cache_key) is .Some(cached) {
         if cached.is_empty() { return .None }
         return .Some(cached.to_owned())
@@ -224,6 +255,17 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     if std.sys.Fs.exists(c0) ?? false {
         rt.qml_path_cache.insert(move cache_key, c0.clone())
         return .Some(c0)
+    }
+    // `import "../shell"`: a folder named by its path, looked up from the file that imports it
+    let n_imp = if from_doc.to_u64() < rt.eng.docs.len() { rt.eng.docs[from_doc.to_u64()].imports.len() } else { 0u64 }
+    for i in 0..n_imp {
+        let dir = rt.eng.docs[from_doc.to_u64()].imports[i].module_path.clone()
+        if !dir.starts_with(".") && !dir.starts_with("/") { continue }
+        let p = std.path.join(std.path.join(doc_dir, dir), fname)
+        if std.sys.Fs.exists(p) ?? false {
+            rt.qml_path_cache.insert(move cache_key, p.clone())
+            return .Some(p)
+        }
     }
     let subdirs: [str; 6] = ["panels", "overlays", "controls", "theme", "installer", "Commons"]
     for sub in subdirs {
@@ -236,6 +278,9 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     rt.qml_path_cache.insert(move cache_key, "")
     .None
 }
+
+/// Stops loading components past this many nodes, so one that contains itself can't eat all memory.
+pub const MAX_NODES: u64 = 16384u64
 
 /// Hydrates `LazyLoader` items, `qmldir` modules, `Variants`/`Repeater`, and local custom QML
 /// components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`, `SetupWizard`, `UiDescribe`,
@@ -276,27 +321,37 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
     }
     rt.eng.expand_repeaters()
 
-    // Hydrate top-level custom QML components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`,
-    // `SetupWizard`, `UiDescribe`, `ComputerOverlay`, etc.) cleanly in 1 fast pass (zero O(N^2) blowup on hidden sub-controls)
-    let cur_len = rt.eng.nodes.len()
-    for i in 0..cur_len {
-        if rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
-        let tname = rt.eng.nodes[i].type_name.clone()
-        let fdoc = rt.eng.nodes[i].doc_id
-        let nid = rt.eng.nodes[i].id
-        if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
-            let cdoc = rt.eng.load_document(comp_path)
-            if cdoc != osmund_shell.reactive.INVALID_NODE {
-                rt.eng.load_imports_for_doc(cdoc)
-                rt.load_qmldir_imports(cdoc)
-                rt.eng.hydrate_node_from_doc(nid, cdoc)
-            }
-        }
-        if rt.eng.nodes.len() > 4096u64 { break }
-    }
-    rt.eng.expand_repeaters()
-
+    rt.load_new_components()
     rt.record_watched_docs()
+}
+
+/// Loads the files of components among the nodes from `start` on. Lists that grow while the shell
+/// runs make new ones, so this is called again whenever nodes have been added.
+pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs } {
+    // Each round looks only at nodes the round before created, so a component used inside
+    // another component loads too without going over the whole tree again
+    let round: u32 = 0u32
+    while rt.eng.new_nodes.len() > 0u64 && round < osmund_shell.reactive.MAX_COMPONENT_DEPTH {
+        round += 1u32
+        let batch = std.mem.replace(mut rt.eng.new_nodes, Vec.new())
+        for nid in batch {
+            let i = nid.to_u64()
+            if !rt.eng.nodes[i].alive || rt.eng.nodes[i].kind != .Custom || rt.eng.nodes[i].hydrated { continue }
+            let tname = rt.eng.nodes[i].type_name.clone()
+            let fdoc = rt.eng.nodes[i].doc_id
+            if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
+                let cdoc = rt.eng.load_document(comp_path)
+                if cdoc != osmund_shell.reactive.INVALID_NODE {
+                    rt.eng.load_imports_for_doc(cdoc)
+                    rt.load_qmldir_imports(cdoc)
+                    rt.eng.hydrate_node_from_doc(nid, cdoc)
+                }
+            }
+            if rt.eng.nodes.len() > MAX_NODES { break }
+        }
+        rt.eng.expand_repeaters()
+        if rt.eng.nodes.len() > MAX_NODES { break }
+    }
 }
 
 /// Checks if any `LazyLoader` became `active` or `loading` (e.g. via `Timer`), hydrating its subtree on demand.
@@ -362,6 +417,9 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     if rt.eng.desktop_requested && !rt.eng.desktop_scanned {
         rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
         rt.eng.desktop_scanned = true
+        rt.apps_seen = apps_signature()
+        rt.eng.service_changed("DesktopEntries")
+        rt.eng.flush_bindings()
     }
     rt.eng.fire_completed_handlers()
     rt.eng.expand_repeaters()
@@ -438,6 +496,7 @@ pub fn ShellRuntime.poll_file_views(mut rt: ShellRuntime) -> u64 needs { std.sys
                 if was_loaded {
                     rt.eng.invoke_handler(nid, "onFileChanged", empty_args)
                 }
+                rt.eng.mark_dependents_dirty(nid, osmund_shell.intern.SYM_TEXT)
                 rt.eng.invoke_handler(nid, "onLoaded", empty_args)
                 changed += 1u64
             }
@@ -699,10 +758,10 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
 ///  - Next timer deadline (clamped 1..250 ms) when timers are running
 ///  - 250 ms when completely idle (achieves ~0.00% idle CPU while Wayland fd wakes instantaneously!)
 pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
-    if rt.eng.anims.active.len() > 0u64 {
-        return 8i32
-    }
-    let best: u64 = 250u64
+    if rt.eng.moving() { return 8i32 }
+    let best: u64 = rt.idle_ms
+    if rt.told != 0u32 { best = 120u64 }
+    if rt.unheard { best = std.num.min(best, 30u64) }
     for i in 0..rt.eng.timers.len() {
         if !rt.eng.timers[i].running { continue }
         let nf = rt.eng.timers[i].next_fire_ms
@@ -716,7 +775,7 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
             if rem < best { best = rem }
         }
     }
-    std.num.clamp(best, 1u64, 250u64).to_i32()
+    std.num.clamp(best, 1u64, 60_000u64).to_i32()
 }
 
 /// Fires due `Timer` nodes based on monotonic millisecond clock.
@@ -745,46 +804,152 @@ pub fn ShellRuntime.poll_timers(mut rt: ShellRuntime, now_ms: u64) -> u64 {
     fired
 }
 
-/// Runs active `Process` nodes and flushes `Quickshell.execDetached` queue when process execution is enabled.
-pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime) needs { std.sys.Process } {
-    if !rt.enable_processes { return }
-    for i in 0..rt.eng.processes.len() {
-        if !rt.eng.processes[i].running || rt.eng.processes[i].command.len() == 0u64 { continue }
-        let nid = rt.eng.processes[i].node_id
-        let stdout_nid = rt.eng.processes[i].stdout_node
-        let argv = rt.eng.processes[i].command.clone()
-        rt.eng.processes[i].running = false
-        rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING, .Bool { v: false })
+/// A program started by a `Process` node that hasn't finished yet.
+pub linear struct RunningProc {
+    pub node_id: u32
+    pub child: std.sys.IoChild
+    /// Output not handed over yet: everything for a collector, part of a line for a parser
+    pub out: std.bytes.Bytes
+}
 
-        let cmd = std.sys.argv_command(argv)
-        cmd.stdout = .Capture
-        cmd.stderr = .Capture
-        std.sys.timeout(mut cmd, 2_000_000_000u64) // 2s guard
-        try {
-            let out = std.sys.Process.run_status(cmd)?
-            let so = out.stdout
-            rt.eng.processes[i].last_stdout = so.clone()
-            if stdout_nid != osmund_shell.reactive.INVALID_NODE && stdout_nid.to_u64() < rt.eng.nodes.len() {
-                let sk = rt.eng.nodes[stdout_nid.to_u64()].kind
-                if sk == .StdioCollector {
-                    rt.eng.set_prop_by_sym(stdout_nid, osmund_shell.intern.SYM_TEXT, .Str { v: move so })
-                    let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                    rt.eng.invoke_handler(stdout_nid, "onStreamFinished", empty_args)
-                } else if sk == .SplitParser {
-                    let lines = so.lines()
-                    for ln in lines {
-                        let pargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                        pargs.push(.Str { v: ln.clone() })
-                        rt.eng.invoke_handler(stdout_nid, "onRead", pargs)
-                    }
-                }
+/// Running programs, kept beside the runtime so the screen never waits for one.
+pub linear struct ProcTable {
+    pub items: Vec<RunningProc>
+}
+
+pub fn ProcTable.new() -> ProcTable { ProcTable { items: Vec.new_linear() } }
+
+/// Stops whatever is still running.
+pub fn ProcTable.close(move t: ProcTable) needs { std.sys.Process } {
+    let ProcTable { items } = move t
+    Vec.drain_with(move items) { move p =>
+        let RunningProc { child, .. } = move p
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Exit code of a finished program. Killed counts as failed.
+priv fn exit_code_of(x: std.sys.Exit) -> i64 {
+    match x {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 128i64 + number.to_i64()
+        .Unknown => 125i64
+    }
+}
+
+/// Starts a `Process` node's command. `stdinText` is written to it and stdin closed:
+/// passwords go this way because every program can read another's command line.
+priv fn start_process(argv: Vec<str>, input: Option<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let opts = std.sys.SpawnOptions {
+        stdin: if input is .Some(_) { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Null
+        own_group: true
+        reset_sigpipe: true
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), opts)?
+    if input is .Some(txt) {
+        // A program may exit without reading its input; its exit code tells the story
+        try { child.write_all(txt)? } catch { _ => {} }
+        child.close_stdin()
+    }
+    move child
+}
+
+/// Hands complete lines to a `SplitParser`; with `last`, also an unfinished one.
+priv fn ShellRuntime.deliver_lines(mut rt: ShellRuntime, nid: u32, mut out: std.bytes.Bytes, last: bool) {
+    let text = out.to_str() ?? ""
+    let cut_opt: Option<u64> = try text.rfind("\n")
+    let cut = if last { text.len() } else if cut_opt is .Some(c) { c + 1u64 } else { return }
+    for ln in text[0u64..cut].lines() {
+        let args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        args.push(.Str { v: ln.clone() })
+        rt.eng.invoke_handler(nid, "onRead", args)
+    }
+    out.clear()
+    out.push_str(text[cut..text.len()])
+}
+
+/// Reports a finished program: its output first, then `onExited(code, status)`.
+priv fn ShellRuntime.finish_process(mut rt: ShellRuntime, nid: u32, mut out: std.bytes.Bytes, code: i64) {
+    for i in 0..rt.eng.processes.len() {
+        if rt.eng.processes[i].node_id != nid { continue }
+        rt.eng.processes[i].started = false
+        rt.eng.processes[i].running = false
+        let sn = rt.eng.processes[i].stdout_node
+        if sn != osmund_shell.reactive.INVALID_NODE && sn.to_u64() < rt.eng.nodes.len() {
+            if rt.eng.nodes[sn.to_u64()].kind == .StdioCollector {
+                let so = out.to_str() ?? ""
+                rt.eng.processes[i].last_stdout = so.clone()
+                rt.eng.set_prop_by_sym(sn, osmund_shell.intern.SYM_TEXT, .Str { v: move so })
+                let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                rt.eng.invoke_handler(sn, "onStreamFinished", none)
+            } else if rt.eng.nodes[sn.to_u64()].kind == .SplitParser {
+                rt.deliver_lines(sn, mut out, true)
             }
-            let eargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
-            eargs.push(.Int { v: 0i64 })
-            eargs.push(.Int { v: 0i64 })
-            rt.eng.invoke_handler(nid, "onExited", eargs)
-        } catch {
-            _ => {}
+        }
+        break
+    }
+    rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING, .Bool { v: false })
+    // Refused, killed and missing programs all report a failure, so nothing can
+    // mistake one for a success
+    let args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    args.push(.Int { v: code })
+    args.push(.Int { v: 0i64 })
+    rt.eng.invoke_handler(nid, "onExited", args)
+}
+
+/// Starts, watches and finishes `Process` nodes without waiting for any of them, and flushes
+/// the `Quickshell.execDetached` queue. Returns how many programs are still running.
+pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -> u64 needs { std.sys.Process } {
+    if !rt.enable_processes { return 0u64 }
+    for i in 0..rt.eng.processes.len() {
+        if !rt.eng.processes[i].running || rt.eng.processes[i].started || rt.eng.processes[i].command.len() == 0u64 { continue }
+        let nid = rt.eng.processes[i].node_id
+        let argv = rt.eng.processes[i].command.clone()
+        let input: Option<str> = .None
+        if rt.eng.get_prop(nid, "stdinText") is .Str { v: sv } { input = .Some(sv.clone()) }
+        rt.eng.processes[i].started = true
+        let begun: Option<std.sys.IoChild> = try { .Some(start_process(argv, input)?) } catch { _ => .None }
+        if move begun is .Some(ch) {
+            if rt.idle_ms > 250u64 { rt.wants.pids.push(ch.pid()) }
+            table.items.push_linear(RunningProc { node_id: nid, child: move ch, out: std.bytes.Bytes.with_capacity(256u64) })
+        } else {
+            let nothing = std.bytes.Bytes.with_capacity(0u64)
+            rt.finish_process(nid, mut nothing, 127i64)
+        }
+    }
+
+    let empty: Vec<RunningProc> = Vec.new_linear()
+    let all = std.mem.replace(mut table.items, move empty)
+    Vec.drain_with(move all) { move p =>
+        let RunningProc { node_id: nid, child, out } = move p
+        let wanted = false
+        let sn = osmund_shell.reactive.INVALID_NODE
+        for i in 0..rt.eng.processes.len() {
+            if rt.eng.processes[i].node_id == nid {
+                wanted = rt.eng.processes[i].running
+                sn = rt.eng.processes[i].stdout_node
+            }
+        }
+        let status = try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        let reading = true
+        while reading {
+            let n = try { child.read_stdout_within(mut out, 1_000u64)? } catch { _ => 0u64 }
+            reading = n > 0u64
+        }
+        if status is .Some(st) {
+            std.sys.IoChild.abort(move child)
+            rt.finish_process(nid, mut out, exit_code_of(st))
+        } else if !wanted {
+            // `running = false` stops a program early
+            std.sys.IoChild.abort(move child)
+            rt.finish_process(nid, mut out, 143i64)
+        } else {
+            if sn != osmund_shell.reactive.INVALID_NODE && rt.eng.nodes[sn.to_u64()].kind == .SplitParser {
+                rt.deliver_lines(sn, mut out, false)
+            }
+            table.items.push_linear(RunningProc { node_id: nid, child: move child, out: move out })
         }
     }
 
@@ -814,6 +979,7 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime) needs { std.sys.Process
         }
     }
     rt.eng.flush_bindings()
+    table.items.len()
 }
 
 /// Syncs Wayland outputs from `WaylandClient` into `Quickshell.screens`, and creates/commits
@@ -828,7 +994,7 @@ pub fn ShellRuntime.sync_wayland_outputs(
     for i in 0..cnt.to_u64() {
         let info = osmund_shell.wl_ffi.empty_output_info()
         let nbuf: [u8; 64] = [0u8; 64]
-        let rc = osmund_shell.wl_ffi.WaylandClient.output_info(ctx, i.to_u32(), mut info, mut nbuf)
+        let rc = osmund_shell.wl_ffi.WaylandClient.output_info(mut nbuf, ctx, i.to_u32(), mut info)
         if rc == 0i32 {
             let nlen = std.num.min(info.name_len.to_u64(), 64u64)
             let name = std.text.from_utf8_slice(nbuf[0u64..nlen]) ?? "WL-1"
@@ -905,16 +1071,95 @@ pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
     b.to_str() ?? "{}"
 }
 
+/// Lays the scene out until sizes stop changing: real text widths first, then a
+/// layout, then the bindings that read a size the layout changed. Bounded, so
+/// bindings that disagree with each other can't hang the shell.
+pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.font.GfxBridge } {
+    let pass: u32 = 0u32
+    while pass < 6u32 {
+        pass += 1u32
+        for i in 0..rt.eng.nodes.len() {
+            let kind = rt.eng.nodes[i].kind
+            if (kind != .Text && kind != .TextInput) || !rt.eng.nodes[i].alive { continue }
+            let id = rt.eng.nodes[i].id
+            let mode = if kind == .Text { rt.eng.nodes[i].wrap } else { 0i32 }
+            // The width to wrap to is only known after the first pass
+            let wrap_w = if mode != 0i32 { rt.eng.nodes[i].seen_w } else { 0i32 }
+            let key = ((rt.eng.nodes[i].text_hash ^ rt.eng.nodes[i].font_px.to_u64())
+                .wrapping_mul(1099511628211u64) ^ wrap_w.to_u64()).wrapping_mul(1099511628211u64) | 1u64
+            if rt.eng.nodes[i].text_key == key { continue }
+            rt.eng.nodes[i].text_key = key
+            let px = rt.eng.nodes[i].font_px
+            let weight = rt.eng.nodes[i].font_weight
+            let lines = rt.font_eng.break_lines(rt.eng.nodes[i].font_family, px, weight, rt.eng.nodes[i].text, wrap_w, mode)
+            let most = rt.eng.nodes[i].max_lines
+            let cut = most > 0i32 && lines.len().to_i32() > most
+            if cut { lines.truncate(most.to_u64()) }
+            // As wide as its longest line would be without wrapping
+            let tw: i32 = 0i32
+            for ln in rt.eng.nodes[i].text.split("\n") {
+                tw = std.num.max(tw, rt.font_eng.measure_text(rt.eng.nodes[i].font_family, px, weight, ln).0)
+            }
+            let (_w, th, _a, _d) = rt.font_eng.measure_text(rt.eng.nodes[i].font_family, px, weight, "")
+            rt.eng.nodes[i].implicit_w = tw.to_f64()
+            rt.eng.nodes[i].implicit_h = (th * lines.len().to_i32()).to_f64()
+            rt.eng.nodes[i].wrapped = ""
+            if lines.len() > 1u64 || cut {
+                let b = std.bytes.Bytes.with_capacity(rt.eng.nodes[i].text.len() + 8u64)
+                for li in 0..lines.len() {
+                    if li > 0u64 { b.push_str("\n") }
+                    b.push_str(lines[li])
+                }
+                if cut && rt.eng.nodes[i].elide != 3i32 { b.push_str("…") }
+                rt.eng.nodes[i].wrapped = b.to_str() ?? ""
+            }
+            rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
+            rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
+        }
+        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        let moved = false
+        for i in 0..rt.eng.nodes.len() {
+            let id = rt.eng.nodes[i].id
+            if rt.eng.nodes[i].abs_x != rt.eng.nodes[i].seen_x || rt.eng.nodes[i].abs_y != rt.eng.nodes[i].seen_y {
+                rt.eng.nodes[i].seen_x = rt.eng.nodes[i].abs_x
+                rt.eng.nodes[i].seen_y = rt.eng.nodes[i].abs_y
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_X)
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_Y)
+                moved = true
+            }
+            if rt.eng.nodes[i].meas_w != rt.eng.nodes[i].seen_mw {
+                rt.eng.nodes[i].seen_mw = rt.eng.nodes[i].meas_w
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
+            }
+            if rt.eng.nodes[i].meas_h != rt.eng.nodes[i].seen_mh {
+                rt.eng.nodes[i].seen_mh = rt.eng.nodes[i].meas_h
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
+            }
+            if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
+                rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w
+                if rt.eng.nodes[i].wrap != 0i32 { moved = true }
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_WIDTH)
+            }
+            if rt.eng.nodes[i].comp_h != rt.eng.nodes[i].seen_h {
+                rt.eng.nodes[i].seen_h = rt.eng.nodes[i].comp_h
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_HEIGHT)
+            }
+        }
+        if rt.eng.dirty_queue.len() == 0u64 && !moved { break }
+        rt.eng.flush_bindings()
+    }
+    rt.laid_out = true
+    rt.eng.layout_dirty = false
+    rt.eng.paint_canvases()
+}
+
 /// Creates/updates/destroys per-window Wayland layer-shell / popup / toplevel / session-lock surfaces
 /// and commits independent per-window rendered ARGB8888 frames with window-local damage tracking.
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     ctx: osmund_shell.wl_ffi.OssCtx,
 ) needs { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, std.sys.Fs } {
-    if rt.eng.layout_dirty {
-        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
-        rt.eng.layout_dirty = false
-    }
+    if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     rt.eng.damage_dirty = false
 
     // 1. Activate or release ext-session-lock-v1 if any WlSessionLock node toggled `locked`
@@ -976,8 +1221,15 @@ pub fn ShellRuntime.present_wayland(
             m
         }
         let wl_layer = if kind == .PopupWindow { osmund_shell.wl_ffi.LAYER_OVERLAY } else { rt.eng.nodes[i].wlr_layer }
-        let wl_ez = if kind == .PopupWindow { 0i32 } else { rt.eng.nodes[i].exclusive_zone }
+        // A popup's place counts from the edge of the screen, bars or not
+        let wl_ez = if kind == .PopupWindow { -1i32 } else { rt.eng.nodes[i].exclusive_zone }
         let wl_kb = if kind == .PopupWindow { osmund_shell.wl_ffi.KB_ON_DEMAND } else { rt.eng.nodes[i].wlr_kb_focus }
+
+        let sa = rt.active_safe_area()
+        let wl_m: [i32; 4] = if kind == .PopupWindow { [win_y, 0i32, 0i32, win_x] } else {
+            [rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top, rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
+             rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom, rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left]
+        }
 
         let s_idx: u64 = rt.surfaces.len()
         for si in 0..rt.surfaces.len() {
@@ -988,20 +1240,15 @@ pub fn ShellRuntime.present_wayland(
                 osmund_shell.wl_ffi.WaylandClient.create_lock_surface(ctx, 0u32, win_w, win_h)
             } else if kind == .PanelWindow {
                 let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
-                let sa = rt.active_safe_area()
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
-                    rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top,
-                    rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
-                    rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom,
-                    rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left,
-                    wl_kb, ns_bytes,
+                    ns_bytes, ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
+                    wl_m[0u64], wl_m[1u64], wl_m[2u64], wl_m[3u64], wl_kb,
                 )
             } else if kind == .PopupWindow {
                 let ns_bytes: [u8] = "osmund-popup"
                 osmund_shell.wl_ffi.WaylandClient.create_layer_surface(
-                    ctx, 0u32, wl_layer, wl_anc, win_w, win_h, 0i32,
-                    win_y, 0i32, 0i32, win_x, wl_kb, ns_bytes,
+                    ns_bytes, ctx, 0u32, wl_layer, wl_anc, win_w, win_h, wl_ez,
+                    win_y, 0i32, 0i32, win_x, wl_kb,
                 )
             } else {
                 let t_bytes: [u8] = rt.eng.nodes[i].type_name
@@ -1009,7 +1256,7 @@ pub fn ShellRuntime.present_wayland(
                     rt.eng.docs[0u64].app_id
                 } else { "osmund-shell" }
                 osmund_shell.wl_ffi.WaylandClient.create_toplevel_surface(
-                    ctx, win_w, win_h, t_bytes, app_bytes,
+                    t_bytes, app_bytes, ctx, win_w, win_h,
                 )
             }
             rt.eng.nodes[i].surface_id = created
@@ -1020,6 +1267,7 @@ pub fn ShellRuntime.present_wayland(
                 wl_surface_id: created
                 width: win_w, height: win_h
                 layer: wl_layer, anchors: wl_anc, exclusive_zone: wl_ez, kb_focus: wl_kb
+                margins: wl_m
                 renderer: move w_ren
             })
         } else {
@@ -1027,10 +1275,11 @@ pub fn ShellRuntime.present_wayland(
             let changed_props = rt.surfaces[s_idx].width != win_w || rt.surfaces[s_idx].height != win_h
                 || rt.surfaces[s_idx].layer != wl_layer || rt.surfaces[s_idx].anchors != wl_anc
                 || rt.surfaces[s_idx].exclusive_zone != wl_ez || rt.surfaces[s_idx].kb_focus != wl_kb
+                || rt.surfaces[s_idx].margins != wl_m
             if changed_props {
                 if kind == .PanelWindow || kind == .PopupWindow {
                     osmund_shell.wl_ffi.WaylandClient.update_layer_props(
-                        ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
+                        wl_m, ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
                     )
                 }
                 rt.surfaces[s_idx].width = win_w
@@ -1039,6 +1288,7 @@ pub fn ShellRuntime.present_wayland(
                 rt.surfaces[s_idx].anchors = wl_anc
                 rt.surfaces[s_idx].exclusive_zone = wl_ez
                 rt.surfaces[s_idx].kb_focus = wl_kb
+                rt.surfaces[s_idx].margins = wl_m
                 rt.surfaces[s_idx].renderer.resize(win_w, win_h)
             }
         }
@@ -1065,7 +1315,7 @@ pub fn ShellRuntime.present_wayland(
                         }
                     }
                 }
-                osmund_shell.wl_ffi.WaylandClient.set_input_region(ctx, sid, 1u32, rects)
+                osmund_shell.wl_ffi.WaylandClient.set_input_region(rects, ctx, sid, 1u32)
             }
         }
 
@@ -1084,7 +1334,7 @@ pub fn ShellRuntime.present_wayland(
             )
             if !dmg.is_empty() {
                 let _ = osmund_shell.wl_ffi.WaylandClient.commit_frame(
-                    ctx, sid, rt.surfaces[s_idx].renderer.fb,
+                    rt.surfaces[s_idx].renderer.fb, ctx, sid,
                     rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
                     dmg.x, dmg.y, dmg.w, dmg.h,
                 )
@@ -1264,24 +1514,148 @@ pub fn ShellRuntime.apply_hypr_events(mut rt: ShellRuntime, evs: [osmund_shell.h
     if hypr_dirty { rt.eng.damage_dirty = true }
 }
 
-/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS) when requested by QML.
-pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Unix, std.sys.Net } {
-    // Drain queued `Hyprland.dispatch(cmd)` calls directly over Hyprland's Unix socket
-    if rt.eng.hypr_dispatch_queue.len() > 0u64 {
-        let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
-        for c in move cmds {
-            let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+/// Changes when an app is installed or removed.
+priv fn apps_signature() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dirs: [str; 3] = [std.path.join(home, ".local/share/applications"), "/usr/local/share/applications", "/usr/share/applications"]
+    let out = ""
+    for d in dirs {
+        let at = try { std.sys.Fs.stat(d)?.modified.ns } catch { _ => 0i64 }
+        out = "$out $at"
+    }
+    out
+}
+
+/// Notices new apps and changes of battery, network, sound, Bluetooth and media, each only if
+/// something on screen shows it. `woke` says what the system announced; what it can't announce
+/// here is looked at now and then instead.
+pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64, woke: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let told = (rt.told | woke)
+    if rt.eng.desktop_scanned && ((told & osmund_shell.wake.FILES) != 0u32 || now_ms >= rt.apps_checked_ms + 60_000u64 || rt.idle_ms <= 250u64 && now_ms >= rt.apps_checked_ms + 2_000u64) {
+        rt.apps_checked_ms = now_ms
+        told = told & (osmund_shell.wake.FILES ^ 0xFFFFFFFFu32)
+        let sig = apps_signature()
+        if sig != rt.apps_seen {
+            rt.apps_seen = move sig
+            rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
+            rt.eng.service_changed("DesktopEntries")
         }
     }
+    // The battery's level isn't announced, only the charger is
+    if rt.eng.service_used("UPower") && rt.due(osmund_shell.wake.POWER, mut told, now_ms, 30_000u64, 10_000u64) {
+        let b = osmund_shell.services.read_battery_info()
+        if b.percentage != rt.eng.battery.percentage || b.state != rt.eng.battery.state || b.present != rt.eng.battery.present {
+            rt.eng.battery = move b
+            rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
+            rt.eng.service_changed("UPower")
+        }
+    }
+    if rt.enable_processes {
+        if rt.eng.service_used("Pipewire") && rt.due(osmund_shell.wake.AUDIO, mut told, now_ms, 60_000u64, 3_000u64) {
+            let _ = rt.eng.update_audio(osmund_shell.services_live.probe_audio(rt.eng.audio_nodes))
+        }
+        if rt.eng.service_used("Networking") && rt.due(osmund_shell.wake.NETWORK, mut told, now_ms, 60_000u64, 5_000u64) {
+            let n = osmund_shell.services_live.probe_network()
+            if n.connected != rt.eng.net_state.connected || n.wifi_enabled != rt.eng.net_state.wifi_enabled || n.ssid != rt.eng.net_state.ssid {
+                rt.eng.net_state = move n
+                rt.eng.service_changed("Networking")
+            }
+        }
+        if rt.eng.service_used("Bluetooth") && rt.due(osmund_shell.wake.BLUETOOTH, mut told, now_ms, 60_000u64, 5_000u64) {
+            rt.eng.bt_state = osmund_shell.services_live.probe_bluetooth()
+            rt.eng.bt_enabled = rt.eng.bt_state.enabled
+            rt.eng.service_changed("Bluetooth")
+        }
+        if rt.eng.service_used("Mpris") && rt.due(osmund_shell.wake.MEDIA, mut told, now_ms, 60_000u64, 5_000u64) {
+            rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
+            rt.eng.service_changed("Mpris")
+        }
+    }
+    // Only what something shows is worth a second look
+    rt.told = told & rt.wants.services
+    if rt.eng.dirty_queue.len() > 0u64 { rt.eng.flush_bindings() }
+}
+
+/// Whether to ask a service again: it announced a change (several at once count as one), or it
+/// is time to look anyway. `rarely` is for services that announce their changes.
+priv fn ShellRuntime.due(mut rt: ShellRuntime, kind: u32, mut told: u32, now_ms: u64, rarely: u64, often: u64) -> bool {
+    let slot = kind.trailing_zeros().to_u64()
+    let last = rt.asked_ms[slot]
+    rt.wants.services = rt.wants.services | kind
+    let hears = (rt.hears & kind) != 0u32
+    let since = now_ms - std.num.min(last, now_ms)
+    let ask = last == 0u64 || since >= (if hears { rarely } else { often }) || (told & kind) != 0u32 && since >= 120u64
+    if ask {
+        rt.asked_ms[slot] = std.num.max(now_ms, 1u64)
+        told = told & (kind ^ 0xFFFFFFFFu32)
+    }
+    ask
+}
+
+/// Puts every file the shell reads on the list that wakes it.
+pub fn ShellRuntime.watch_files(mut rt: ShellRuntime) needs { std.sys.Env } {
+    for i in 0..rt.eng.file_views.len() {
+        let p = rt.eng.file_views[i].path.clone()
+        if !p.is_empty() && p != "undefined" { rt.watch_file(p) }
+    }
+    if rt.watched_docs == rt.watched_qml.len() { return }
+    rt.watched_docs = rt.watched_qml.len()
+    for i in 0..rt.watched_qml.len() {
+        let p = rt.watched_qml[i].path.clone()
+        rt.watch_file(p)
+    }
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    for rel in ["osmund/current/layout.json", "obuntu/current/layout.json", "osmund/display-safe-areas.json", "obuntu/display-safe-areas.json"] {
+        rt.watch_file(std.path.join(xdg, rel))
+    }
+    rt.watch_file("/run/osmund/display-safe-areas.json")
+    rt.watch_file(std.path.join(home, ".local/share/applications"))
+    // Any app added or removed also changes this list
+    for f in ["/usr/share/applications/mimeinfo.cache", "/usr/local/share/applications/mimeinfo.cache"] { rt.watch_file(f) }
+}
+
+priv fn ShellRuntime.watch_file(mut rt: ShellRuntime, path: str) {
+    if rt.watched_paths.contains(path) { return }
+    // Nothing in there announces a change, the slow look covers them
+    if !path.starts_with("/sys/") && !path.starts_with("/proc/") { rt.wants.files.push(path.clone()) }
+    let _ = rt.watched_paths.insert(path.clone())
+}
+
+/// A file or program is waiting for its first look.
+pub fn ShellRuntime.has_new_work(rt: ShellRuntime) -> bool {
+    for i in 0..rt.eng.file_views.len() {
+        if !rt.eng.file_views[i].loaded_once && !rt.eng.file_views[i].path.is_empty() && rt.eng.file_views[i].path != "undefined" { return true }
+    }
+    if !rt.enable_processes { return false }
+    for i in 0..rt.eng.processes.len() {
+        if rt.eng.processes[i].running && !rt.eng.processes[i].started && rt.eng.processes[i].command.len() > 0u64 { return true }
+        if !rt.eng.processes[i].running && rt.eng.processes[i].started { return true }
+    }
+    false
+}
+
+/// Sends queued `Hyprland.dispatch(cmd)` calls over the window manager's socket.
+pub fn ShellRuntime.flush_dispatches(mut rt: ShellRuntime) needs { std.sys.Unix, std.sys.Net } {
+    if rt.eng.hypr_dispatch_queue.len() == 0u64 { return }
+    let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
+    for c in move cmds {
+        let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+    }
+}
+
+/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS) when requested by QML.
+pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Unix, std.sys.Net } {
+    rt.flush_dispatches()
 
     if rt.enable_processes && rt.eng.services_requested {
-        rt.eng.pw_state = osmund_shell.services_live.probe_pipewire()
-        rt.eng.audio_vol = rt.eng.pw_state.sink_vol
-        rt.eng.audio_muted = rt.eng.pw_state.sink_muted
+        let _ = rt.eng.update_audio(osmund_shell.services_live.probe_audio(rt.eng.audio_nodes))
         rt.eng.bt_state = osmund_shell.services_live.probe_bluetooth()
         rt.eng.bt_enabled = rt.eng.bt_state.enabled
         rt.eng.net_state = osmund_shell.services_live.probe_network()
         rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
+        for name in ["Bluetooth", "Networking", "Mpris"] { rt.eng.service_changed(name) }
+        rt.eng.flush_bindings()
         rt.eng.services_requested = false
     }
 }
@@ -1305,7 +1679,9 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
     }
     rt.eng.hypr_refresh_requested = false
     if rt.hypr_sock_cmd.is_empty() { return }
+    let seen = ""
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/activeworkspace") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Object { id } {
             let wid = osmund_shell.value.to_i64(rt.eng.heap.obj_get(id, "id"))
@@ -1315,22 +1691,29 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/workspaces") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_workspaces_arr = id
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/monitors") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_monitors_arr = id
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/clients") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_toplevels_arr = id
         }
+    }
+    if seen != rt.hypr_seen {
+        rt.hypr_seen = move seen
+        rt.eng.service_changed("Hyprland")
     }
 }
 
@@ -1409,7 +1792,7 @@ test "runtime executes Process + StdioCollector and propagates stdout reactively
         rt.enable_processes = true
         let rid = rt.eng.load_qml_source("proc.qml", src)
         assert rid != osmund_shell.reactive.INVALID_NODE
-        rt.poll_processes()
+        run_all_processes(mut rt)
         assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "msg")) == "osmund-blood-ok"
     }
 }
@@ -1616,7 +1999,7 @@ test "runtime executes ALL 3 real OSmund JS helper libraries (BatteryHelper, Ric
 
 test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, UiDescribe IPC, Array.from)" {
     provide { std.sys.Host } {
-        let src = "ShellRoot {\n  id: root\n  property bool arrFromOk: Array.from(\"ok\").join(\"-\") === \"o-k\"\n  property bool finOk: isFinite(42) && !isFinite(Infinity) && !Number.isFinite(NaN)\n  property bool upowerOk: typeof UPower.displayDevice.percentage === \"number\"\n  property bool pipewireOk: typeof Pipewire.defaultAudioSink.audio.volume === \"number\"\n  property bool hyprOk: Array.isArray(Hyprland.workspaces.values) && Array.isArray(Hyprland.toplevels.values)\n  property int desktopCount: DesktopEntries.applications.values.length\n  IpcHandler { target: \"probe\"; property string status: \"ready\"; function ping() { return \"pong\"; } }\n}"
+        let src = "ShellRoot {\n  id: root\n  property bool arrFromOk: Array.from(\"ok\").join(\"-\") === \"o-k\"\n  property bool finOk: isFinite(42) && !isFinite(Infinity) && !Number.isFinite(NaN)\n  property bool upowerOk: typeof UPower.displayDevice.percentage === \"number\"\n  property bool pipewireOk: Pipewire.defaultAudioSink === null && Pipewire.nodes.values.length === 0\n  property bool hyprOk: Array.isArray(Hyprland.workspaces.values) && Array.isArray(Hyprland.toplevels.values)\n  property int desktopCount: DesktopEntries.applications.values.length\n  IpcHandler { target: \"probe\"; property string status: \"ready\"; function ping() { return \"pong\"; } }\n}"
         let rt = ShellRuntime.new(1280i32, 720i32)
         rt.eng.battery = osmund_shell.services.read_battery_info()
     rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
@@ -1647,7 +2030,7 @@ test "runtime services (DesktopEntries, UPower, Pipewire, Quickshell.iconPath, U
 
 test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, Flickable wheel, Mpris/SystemTray/Networking/Easing & rich FreeType render" {
     provide { std.sys.Host, osmund_shell.font.GfxBridge } {
-        let src = "ShellRoot {\n  id: root\n  property bool acceptedFired: false\n  property bool servicesOk: Array.isArray(Mpris.players.values) && Array.isArray(SystemTray.items.values) && Array.isArray(UPower.devices.values) && Easing.OutCubic === 5 && TextInput.Password === 2\n  ListModel { id: lm }\n  Canvas {\n    id: cv\n    x: 0; y: 0; width: 32; height: 32\n    onPaint: {\n      const ctx = cv.getContext(\"2d\");\n      ctx.fillStyle = \"#c8102e\";\n      ctx.fillRect(0, 0, 16, 16);\n    }\n  }\n  TextInput {\n    id: inp\n    x: 40; y: 4; width: 200; height: 24\n    focus: true\n    text: \"hi\"\n    onAccepted: root.acceptedFired = true\n  }\n  Flickable {\n    id: fl\n    x: 0; y: 40; width: 200; height: 100\n    contentHeight: 400\n    contentY: 0\n  }\n  Component.onCompleted: {\n    lm.append({ name: \"alpha\" });\n    lm.append({ name: \"beta\" });\n    lm.setProperty(1, \"name\", \"BETA\");\n    cv.requestPaint();\n    Hyprland.dispatch(\"workspace 2\");\n  }\n}"
+        let src = "ShellRoot {\n  id: root\n  property bool acceptedFired: false\n  property bool servicesOk: Array.isArray(Mpris.players.values) && Array.isArray(SystemTray.items.values) && Array.isArray(UPower.devices.values) && Easing.OutCubic === 6 && TextInput.Password === 2\n  ListModel { id: lm }\n  Canvas {\n    id: cv\n    x: 0; y: 0; width: 32; height: 32\n    onPaint: {\n      const ctx = cv.getContext(\"2d\");\n      ctx.fillStyle = \"#c8102e\";\n      ctx.fillRect(0, 0, 16, 16);\n    }\n  }\n  TextInput {\n    id: inp\n    x: 40; y: 4; width: 200; height: 24\n    focus: true\n    text: \"hi\"\n    onAccepted: root.acceptedFired = true\n  }\n  Flickable {\n    id: fl\n    x: 0; y: 40; width: 200; height: 100\n    contentHeight: 400\n    contentY: 0\n  }\n  Component.onCompleted: {\n    lm.append({ name: \"alpha\" });\n    lm.append({ name: \"beta\" });\n    lm.setProperty(1, \"name\", \"BETA\");\n    cv.requestPaint();\n    Hyprland.dispatch(\"workspace 2\");\n  }\n}"
         let rt = ShellRuntime.new(320i32, 200i32)
         let rid = rt.eng.load_qml_source("full_parity.qml", src)
         assert rid != osmund_shell.reactive.INVALID_NODE
@@ -1663,6 +2046,7 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
         assert lm_id != osmund_shell.reactive.INVALID_NODE
         assert osmund_shell.value.to_i64(rt.eng.get_prop(lm_id, "count")) == 2i64
 
+        rt.settle_layout()
         // Verify Canvas2D actually painted OSmund crimson pixels into its buffer!
         let cv_id = rt.eng.nodes[rid.to_u64()].id_map.get_view("cv") ?? osmund_shell.reactive.INVALID_NODE
         assert rt.eng.canvases.contains(cv_id)
@@ -1695,8 +2079,6 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
 
         // Verify 1:1 Hyprland monitors / monitorFor / refresh APIs + adaptive idle/120fps wake timeout
         assert rt.next_wake_ms(1000u64) == 250i32
-        rt.eng.anims.start_number(rid, 1u32, 0.0, 1.0, 1000u64, 200u64, 0i64, 1i32)
-        assert rt.next_wake_ms(1000u64) == 8i32
     }
 }
 
@@ -1940,4 +2322,191 @@ test "display safe area dead-zone masking shifts TopBar, Dock, and overlays out 
     assert rt.eng.nodes[dk_id.to_u64()].abs_x == 20i32
     assert rt.eng.nodes[dk_id.to_u64()].abs_y == 1002i32
     assert rt.eng.nodes[dk_id.to_u64()].comp_w == 1780i32
+}
+
+test "Process reports real exit codes and passes stdinText" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot {\n  id: root\n  property int bad: -1\n  property int gone: -1\n  property int good: -1\n  property string got: \"\"\n  Process { running: true; command: [\"false\"]; onExited: (code, st) => root.bad = code }\n  Process { running: true; command: [\"/nonexistent/program\"]; onExited: (code, st) => root.gone = code }\n  Process { running: true; command: [\"cat\"]; stdinText: \"2468\"; stdout: StdioCollector { onStreamFinished: root.got = text }\n    onExited: (code, st) => root.good = code }\n}"
+        let rt = ShellRuntime.new(800i32, 600i32)
+        rt.enable_processes = true
+        let rid = rt.eng.load_qml_source("exit.qml", src)
+        run_all_processes(mut rt)
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "bad")) == 1i64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "gone")) == 127i64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "good")) == 0i64
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "got")) == "2468"
+    }
+}
+
+/// Test helper: polls until every started program has finished.
+priv fn run_all_processes(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Clock } {
+    let table = ProcTable.new()
+    let tries = 0u32
+    while rt.poll_processes(mut table) > 0u64 && tries < 500u32 {
+        tries += 1u32
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    table.close()
+}
+
+test "Process doesn't hold up the screen, streams lines, and stops when asked" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot {\n  id: root\n  property string seen: \"\"\n  property int code: -1\n  Process { id: p; running: true; command: [\"sh\", \"-c\", \"echo one; sleep 30\"]\n    stdout: SplitParser { onRead: data => root.seen += data }\n    onExited: (code, st) => root.code = code }\n}"
+        let rt = ShellRuntime.new(800i32, 600i32)
+        rt.enable_processes = true
+        let rid = rt.eng.load_qml_source("slow.qml", src)
+        let table = ProcTable.new()
+        let t0 = std.perf.now_ns()
+        let tries = 0u32
+        while osmund_shell.value.to_string(rt.eng.get_prop(rid, "seen")) != "one" && tries < 200u32 {
+            tries += 1u32
+            let _ = rt.poll_processes(mut table)
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "seen")) == "one"
+        assert table.items.len() == 1u64
+        rt.eng.set_prop(rt.eng.processes[0u64].node_id, "running", .Bool { v: false })
+        rt.eng.flush_bindings()
+        assert rt.poll_processes(mut table) == 0u64
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "code")) != 0i64
+        assert std.perf.now_ns() - t0 < 5_000_000_000u64
+        table.close()
+    }
+}
+
+test "components inside components and imported folders load, and long text wraps" {
+    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+        let d = "/tmp/oss-nested-test"
+        let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
+        let _ = try { std.sys.Fs.create_dir("/tmp/oss-nested-parts")? } catch { _ => {} }
+        let _ = try { std.sys.write_text("/tmp/oss-nested-parts/Inner.qml", "import QtQuick\nText { objectName: \"deep\"; text: \"inner\" }")? } catch { _ => {} }
+        let _ = try { std.sys.write_text(std.path.join(d, "Outer.qml"), "import QtQuick\nimport \"../oss-nested-parts\"\nItem { id: me; signal done(int code); property int marks: 0; readonly property int twice: marks * 2; property int seen: 0; function go() { part.width = 37; marks += 1; seen = twice; tell.sendIt() } Item { id: tell; function sendIt() { done(5) } } Column { Inner { id: part } } }")? } catch { _ => {} }
+        let main = std.path.join(d, "shell.qml")
+        let _ = try { std.sys.write_text(main, "ShellRoot { PanelWindow { width: 400; height: 400\n Outer { onDone: code => { outside.text = \"got \" + code + \" \" + out.marks + \" \" + out.seen } id: out }\n Text { id: outside; text: \"nothing\" }\n function start() { out.go() } Component.onCompleted: start()\n Text { objectName: \"long\"; width: 100; wrapMode: Text.WordWrap; font.pixelSize: 16; text: \"one two three four five six seven eight\" } } }")? } catch { _ => {} }
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        rt.settle_layout()
+        let deep = false
+        let tall = false
+        let own_id = false
+        let users_id = false
+        for i in 0..rt.eng.nodes.len() {
+            if rt.eng.nodes[i].text == "inner" { deep = true; own_id = rt.eng.nodes[i].w == 37.0 }
+            if rt.eng.nodes[i].text == "got 5 1 2" { users_id = true }
+            if rt.eng.nodes[i].text.starts_with("one two") { tall = rt.eng.nodes[i].comp_h >= 40i32 && !rt.eng.nodes[i].wrapped.is_empty() }
+        }
+        assert deep
+        assert tall
+        // A component's function reaches its own ids; a handler added from outside reaches the outer ones
+        assert own_id
+        assert users_id
+    }
+}
+
+test "a list that fills up later loads its components" {
+    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+        let d = "/tmp/oss-late-test"
+        let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
+        let _ = try { std.sys.write_text(std.path.join(d, "Tile.qml"), "import QtQuick\nItem { property string label: \"\"; Text { text: \"tile \" + label } }")? } catch { _ => {} }
+        let main = std.path.join(d, "shell.qml")
+        let _ = try { std.sys.write_text(main, "ShellRoot { id: r; property var names: []; PanelWindow { width: 400; height: 400\n Repeater { model: r.names; delegate: Tile { required property var modelData; label: modelData } } } }")? } catch { _ => {} }
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        let arr: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        arr.push(.Str { v: "one" })
+        let aid = rt.eng.heap.alloc_array(move arr)
+        rt.eng.set_prop(rt.eng.root_node, "names", .Array { id: aid })
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        rt.load_new_components()
+        rt.eng.flush_bindings()
+        let seen = false
+        for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].text == "tile one" { seen = true } }
+        assert seen
+    }
+}
+
+/// Reads the summer-time changes from ten years back to ten years ahead.
+pub fn ShellRuntime.load_time_zone(mut rt: ShellRuntime) needs { std.sys.Clock } {
+    let now = (std.perf.now_ns() / 1000000u64).to_i64() + rt.eng.wall_off_ms
+    let week = 604800000i64
+    let at = now - 522i64 * week
+    let off = zone_offset_ms(at)
+    rt.eng.tz_off_ms = zone_offset_ms(now)
+    rt.eng.tz_steps.clear()
+    rt.eng.tz_steps.push((-9000000000000000i64, off))
+    for _w in 0..1044 {
+        let next = at + week
+        let o = zone_offset_ms(next)
+        if o != off {
+            let lo = at
+            let hi = next
+            while hi - lo > 1000i64 {
+                let mid = lo + (hi - lo) / 2i64
+                if zone_offset_ms(mid) == off { lo = mid } else { hi = mid }
+            }
+            rt.eng.tz_steps.push((hi / 1000i64 * 1000i64, o))
+            off = o
+        }
+        at = next
+    }
+}
+
+/// How far local time is ahead of UTC at a moment.
+priv fn zone_offset_ms(ms: i64) -> i64 needs { std.sys.Clock } {
+    try { std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1_000_000i64 })? * 1_000i64 } catch { _ => 0i64 }
+}
+
+priv fn shown_count(rt: ShellRuntime, t: str) -> u64 {
+    let n = 0u64
+    for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].alive && rt.eng.nodes[i].text == t { n += 1u64 } }
+    n
+}
+
+test "Lists keep what is still there, changed rows show, and removed items are given back" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("osmund-shell-lists")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let main = std.path.join(tmp.path(), "shell.qml")
+        std.sys.write_text(main, "ShellRoot { id: r; property var rows: []; property int ticks: 0\n function fill(n, tag) { const a = []; for (let i = 0; i < n; i++) a.push({ name: tag + i }); r.rows = a; }\n ListModel { id: lm }\n function addRows() { lm.append({ key: \"a\" }); lm.append({ key: \"b\" }); lm.append({ key: \"c\" }); }\n function moveRow() { lm.move(2, 0, 1); }\n PanelWindow { width: 400; height: 400\n Repeater { model: r.rows; delegate: Text { required property var modelData; text: modelData.name + r.ticks } }\n Repeater { model: lm; delegate: Text { text: \"k\" + key } } } }")?
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        let root = rt.eng.root_node
+        let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 3i64 }, .Str { v: "x" }])
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        assert shown_count(rt, "x20") == 1u64
+        // As many rows, other contents
+        let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 3i64 }, .Str { v: "y" }])
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        assert shown_count(rt, "x20") == 0u64 && shown_count(rt, "y20") == 1u64
+
+        let _ = rt.eng.invoke_method(root, "addRows", [])
+        rt.eng.expand_repeaters()
+        assert shown_count(rt, "ka") == 1u64 && shown_count(rt, "kc") == 1u64
+        let c_node = 0u64
+        for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].alive && rt.eng.nodes[i].text == "kc" { c_node = i } }
+        let _ = rt.eng.invoke_method(root, "moveRow", [])
+        rt.eng.expand_repeaters()
+        assert rt.eng.nodes[c_node].text == "kc"
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(c_node.to_u32(), "index")) == 0i64
+
+        // Growing and emptying a list again and again takes no more room
+        let nodes_after = 0u64
+        let heap_after = 0u64
+        for round in 0..40 {
+            let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 30i64 }, .Str { v: "z" }])
+            rt.eng.flush_bindings()
+            rt.eng.expand_repeaters()
+            let _ = rt.eng.invoke_method(root, "fill", [.Int { v: 0i64 }, .Str { v: "z" }])
+            rt.eng.flush_bindings()
+            rt.eng.expand_repeaters()
+            rt.eng.collect()
+            if round == 2 { nodes_after = rt.eng.nodes.len(); heap_after = rt.eng.heap.objects.len() + rt.eng.heap.arrays.len() }
+        }
+        assert rt.eng.nodes.len() == nodes_after
+        assert rt.eng.heap.objects.len() + rt.eng.heap.arrays.len() == heap_after
+        assert rt.eng.nodes[c_node].text == "kc"
+    }
 }

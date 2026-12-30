@@ -1,5 +1,7 @@
-/// OSmund Shell — Safe Wayland Client FFI Bridge (`zwlr_layer_shell_v1` + `xdg_wm_base` + `wl_shm`)
-/// Pure safe Bloodlang FFI: opaque `@repr(transparent)` handles and flat `@repr(C)` records.
+/// OSmund Shell — its side of Wayland, spoken by the safe Rust library in `native/`
+///
+/// The shell is known there by a number, not an address. Lists come first in every call, so each
+/// one's address and length travel together in registers.
 namespace osmund_shell.wl_ffi
 
 pub const EVT_NONE: u32 = 0u32
@@ -69,8 +71,9 @@ pub extern service WaylandClient {
     fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> = "oss_create"
     fn destroy(ctx: OssCtx) = "oss_destroy"
     fn output_count(ctx: OssCtx) -> u32 = "oss_output_count"
-    fn output_info(ctx: OssCtx, index: u32, mut info: OssOutputInfo, mut name_buf: [u8]) -> i32 = "oss_output_info"
+    fn output_info(mut name_buf: [u8], ctx: OssCtx, index: u32, mut info: OssOutputInfo) -> i32 = "oss_output_info"
     fn create_layer_surface(
+        ns: [u8],
         ctx: OssCtx,
         output_id: u32,
         layer: u32,
@@ -83,17 +86,17 @@ pub extern service WaylandClient {
         m_bottom: i32,
         m_left: i32,
         kb_interactivity: u32,
-        ns: [u8],
     ) -> u32 = "oss_create_layer_surface"
     fn create_toplevel_surface(
+        title: [u8],
+        app_id: [u8],
         ctx: OssCtx,
         width: i32,
         height: i32,
-        title: [u8],
-        app_id: [u8],
     ) -> u32 = "oss_create_toplevel_surface"
     fn destroy_surface(ctx: OssCtx, surface_id: u32) = "oss_destroy_surface"
     fn update_layer_props(
+        margins_trbl: [i32],
         ctx: OssCtx,
         surface_id: u32,
         layer: u32,
@@ -103,11 +106,11 @@ pub extern service WaylandClient {
         exclusive_zone: i32,
         kb_interactivity: u32,
     ) = "oss_update_layer_props"
-    fn set_input_region(ctx: OssCtx, surface_id: u32, passthrough: u32, rects_xywh: [i32]) = "oss_set_input_region"
+    fn set_input_region(rects_xywh: [i32], ctx: OssCtx, surface_id: u32, passthrough: u32) = "oss_set_input_region"
     fn commit_frame(
+        pixels: [u32],
         ctx: OssCtx,
         surface_id: u32,
-        pixels: [u32],
         width: i32,
         height: i32,
         dmg_x: i32,
@@ -115,14 +118,18 @@ pub extern service WaylandClient {
         dmg_w: i32,
         dmg_h: i32,
     ) -> i32 = "oss_commit_frame"
-    fn dispatch(ctx: OssCtx, timeout_ms: i32) -> i32 = "oss_dispatch"
-    fn dispatch_fds(ctx: OssCtx, timeout_ms: i32, extra_fd1: i32, extra_fd2: i32) -> i32 = "oss_dispatch_fds"
+    /// Readable when the compositor said something, -1 without one
+    fn fd(ctx: OssCtx) -> i32 = "oss_fd"
+    /// How long the shell may sleep, at most `timeout_ms`; -1 when the compositor is gone
+    fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 = "oss_before_sleep"
+    /// Takes in what the compositor said, without waiting; -1 when it is gone
+    fn read(ctx: OssCtx) -> i32 = "oss_read"
     fn poll_event(ctx: OssCtx, mut out_evt: OssEvent) -> i32 = "oss_poll_event"
-    fn monotonic_ms() -> u64 = "oss_monotonic_ms"
     fn session_lock(ctx: OssCtx) -> i32 = "oss_session_lock"
     fn session_unlock(ctx: OssCtx) = "oss_session_unlock"
     fn create_lock_surface(ctx: OssCtx, output_id: u32, width: i32, height: i32) -> u32 = "oss_create_lock_surface"
     fn set_cursor_shape(ctx: OssCtx, wp_shape: u32) = "oss_set_cursor_shape"
     fn toplevel_count(ctx: OssCtx) -> u32 = "oss_toplevel_count"
-    fn toplevel_title(ctx: OssCtx, index: u32, mut out_buf: [u8]) -> u32 = "oss_toplevel_title"
+    fn toplevel_title(mut out_buf: [u8], ctx: OssCtx, index: u32) -> u32 = "oss_toplevel_title"
 }
+

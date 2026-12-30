@@ -1,5 +1,6 @@
 build/
-csrc/gen/
+native/target/
+native/lib/
 .blood/
 *.ppm
 *.profraw

@@ -107,7 +107,7 @@ jobs:
             (
               cd /tmp/base-repo
               make build && make build-optz
-            )
+            ) || echo "main does not build here, so there is nothing to compare with"
             if [ -x /tmp/base-repo/build/osmund-shell ]; then
               python3 bench/ci_bench.py \
                 --bin /tmp/base-repo/build/osmund-shell \

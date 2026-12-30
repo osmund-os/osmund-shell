@@ -39,6 +39,12 @@ pub struct ShellRuntime {
     pub font_eng: osmund_shell.font.FontEngine
     pub laid_out: bool
     pub hypr_sock_cmd: str
+    priv hypr_seen: str
+    pub nodes_loaded: u64
+    priv apps_seen: str
+    priv apps_checked_ms: u64
+    priv battery_checked_ms: u64
+    priv network_checked_ms: u64
     pub vp_width: i32
     pub vp_height: i32
     pub watched_qml: Vec<WatchedFile>
@@ -76,6 +82,12 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         font_eng: osmund_shell.font.FontEngine.new()
         laid_out: false
         hypr_sock_cmd: ""
+        hypr_seen: ""
+        nodes_loaded: 0u64
+        apps_seen: ""
+        apps_checked_ms: 0u64
+        battery_checked_ms: 0u64
+        network_checked_ms: 0u64
         vp_width: vp_w
         vp_height: vp_h
         watched_qml: Vec.new()
@@ -293,11 +305,18 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
     }
     rt.eng.expand_repeaters()
 
+    rt.load_new_components(0u64)
+    rt.record_watched_docs()
+}
+
+/// Loads the files of components among the nodes from `start` on. Lists that grow while the shell
+/// runs make new ones, so this is called again whenever nodes have been added.
+pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime, start: u64) needs { std.sys.Fs } {
     // Hydrate top-level custom QML components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`,
     // `SetupWizard`, `UiDescribe`, `ComputerOverlay`, etc.) cleanly in 1 fast pass (zero O(N^2) blowup on hidden sub-controls)
     // Each round looks only at nodes the round before created, so a component used inside
     // another component loads too without going over the whole tree again
-    let from: u64 = 0u64
+    let from: u64 = start
     let round: u32 = 0u32
     while from < rt.eng.nodes.len() && round < osmund_shell.reactive.MAX_COMPONENT_DEPTH {
         round += 1u32
@@ -321,8 +340,7 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
         if rt.eng.nodes.len() > MAX_NODES { break }
         from = upto
     }
-
-    rt.record_watched_docs()
+    rt.nodes_loaded = rt.eng.nodes.len()
 }
 
 /// Checks if any `LazyLoader` became `active` or `loading` (e.g. via `Timer`), hydrating its subtree on demand.
@@ -388,6 +406,9 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     if rt.eng.desktop_requested && !rt.eng.desktop_scanned {
         rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
         rt.eng.desktop_scanned = true
+        rt.apps_seen = apps_signature()
+        rt.eng.service_changed("DesktopEntries")
+        rt.eng.flush_bindings()
     }
     rt.eng.fire_completed_handlers()
     rt.eng.expand_repeaters()
@@ -1478,15 +1499,60 @@ pub fn ShellRuntime.apply_hypr_events(mut rt: ShellRuntime, evs: [osmund_shell.h
     if hypr_dirty { rt.eng.damage_dirty = true }
 }
 
-/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS) when requested by QML.
-pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Unix, std.sys.Net } {
-    // Drain queued `Hyprland.dispatch(cmd)` calls directly over Hyprland's Unix socket
-    if rt.eng.hypr_dispatch_queue.len() > 0u64 {
-        let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
-        for c in move cmds {
-            let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+/// Changes when an app is installed or removed.
+priv fn apps_signature() -> str needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let dirs: [str; 3] = [std.path.join(home, ".local/share/applications"), "/usr/local/share/applications", "/usr/share/applications"]
+    let out = ""
+    for d in dirs {
+        let at = try { std.sys.Fs.stat(d)?.modified.ns } catch { _ => 0i64 }
+        out = "$out $at"
+    }
+    out
+}
+
+/// Notices new apps, battery changes and network changes, each only if something on screen shows it.
+pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if rt.eng.desktop_scanned && now_ms >= rt.apps_checked_ms + 2_000u64 {
+        rt.apps_checked_ms = now_ms
+        let sig = apps_signature()
+        if sig != rt.apps_seen {
+            rt.apps_seen = move sig
+            rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
+            rt.eng.service_changed("DesktopEntries")
         }
     }
+    if rt.eng.service_used("UPower") && now_ms >= rt.battery_checked_ms + 10_000u64 {
+        rt.battery_checked_ms = now_ms
+        let b = osmund_shell.services.read_battery_info()
+        if b.percentage != rt.eng.battery.percentage || b.state != rt.eng.battery.state || b.present != rt.eng.battery.present {
+            rt.eng.battery = move b
+            rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
+            rt.eng.service_changed("UPower")
+        }
+    }
+    if rt.enable_processes && rt.eng.service_used("Networking") && now_ms >= rt.network_checked_ms + 5_000u64 {
+        rt.network_checked_ms = now_ms
+        let n = osmund_shell.services_live.probe_network()
+        if n.connected != rt.eng.net_state.connected || n.wifi_enabled != rt.eng.net_state.wifi_enabled || n.ssid != rt.eng.net_state.ssid {
+            rt.eng.net_state = move n
+            rt.eng.service_changed("Networking")
+        }
+    }
+}
+
+/// Sends queued `Hyprland.dispatch(cmd)` calls over the window manager's socket.
+pub fn ShellRuntime.flush_dispatches(mut rt: ShellRuntime) needs { std.sys.Unix, std.sys.Net } {
+    if rt.eng.hypr_dispatch_queue.len() == 0u64 { return }
+    let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
+    for c in move cmds {
+        let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+    }
+}
+
+/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS) when requested by QML.
+pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Unix, std.sys.Net } {
+    rt.flush_dispatches()
 
     if rt.enable_processes && rt.eng.services_requested {
         rt.eng.pw_state = osmund_shell.services_live.probe_pipewire()
@@ -1496,6 +1562,8 @@ pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Pro
         rt.eng.bt_enabled = rt.eng.bt_state.enabled
         rt.eng.net_state = osmund_shell.services_live.probe_network()
         rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
+        for name in ["Pipewire", "Bluetooth", "Networking", "Mpris"] { rt.eng.service_changed(name) }
+        rt.eng.flush_bindings()
         rt.eng.services_requested = false
     }
 }
@@ -1519,7 +1587,9 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
     }
     rt.eng.hypr_refresh_requested = false
     if rt.hypr_sock_cmd.is_empty() { return }
+    let seen = ""
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/activeworkspace") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Object { id } {
             let wid = osmund_shell.value.to_i64(rt.eng.heap.obj_get(id, "id"))
@@ -1529,22 +1599,29 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/workspaces") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_workspaces_arr = id
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/monitors") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_monitors_arr = id
         }
     }
     if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/clients") is .Some(txt) {
+        seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
             rt.eng.hypr_toplevels_arr = id
         }
+    }
+    if seen != rt.hypr_seen {
+        rt.hypr_seen = move seen
+        rt.eng.service_changed("Hyprland")
     }
 }
 
@@ -2232,5 +2309,28 @@ test "components inside components and imported folders load, and long text wrap
         // A component's function reaches its own ids; a handler added from outside reaches the outer ones
         assert own_id
         assert users_id
+    }
+}
+
+test "a list that fills up later loads its components" {
+    provide { std.sys.Host, osmund_shell.font.GfxBridge } {
+        let d = "/tmp/oss-late-test"
+        let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
+        let _ = try { std.sys.write_text(std.path.join(d, "Tile.qml"), "import QtQuick\nItem { property string label: \"\"; Text { text: \"tile \" + label } }")? } catch { _ => {} }
+        let main = std.path.join(d, "shell.qml")
+        let _ = try { std.sys.write_text(main, "ShellRoot { id: r; property var names: []; PanelWindow { width: 400; height: 400\n Repeater { model: r.names; delegate: Tile { required property var modelData; label: modelData } } } }")? } catch { _ => {} }
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        let arr: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        arr.push(.Str { v: "one" })
+        let aid = rt.eng.heap.alloc_array(move arr)
+        rt.eng.set_prop(rt.eng.root_node, "names", .Array { id: aid })
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        rt.load_new_components(rt.nodes_loaded)
+        rt.eng.flush_bindings()
+        let seen = false
+        for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].text == "tile one" { seen = true } }
+        assert seen
     }
 }

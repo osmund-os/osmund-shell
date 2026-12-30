@@ -600,6 +600,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
             let _ = rt.poll_lazy_loaders()
+            if rt.eng.nodes.len() > rt.nodes_loaded { rt.load_new_components(rt.nodes_loaded) }
             if hypr_ev.available {
                 let hevs = hypr_ev.poll_events()
                 if hevs.len() > 0u64 { rt.apply_hypr_events(hevs) }
@@ -607,6 +608,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             if rt.eng.hypr_refresh_requested && !opts.headless {
                 rt.poll_hyprland()
             }
+            // A tap opens an app, and a key reaches it, without waiting for the slower checks below
+            rt.flush_dispatches()
+            if rt.eng.detached_cmds.len() > 0u64 { let _ = rt.poll_processes(mut procs) }
             if now_ms >= last_watch_ms + 250u64 {
                 last_watch_ms = now_ms
                 let _ = rt.poll_file_views()
@@ -615,6 +619,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
                 let _ = rt.poll_hot_reload()
                 let _ = rt.poll_processes(mut procs)
                 rt.poll_live_services()
+                rt.poll_changes(now_ms)
             }
 
             if rt.eng.layout_dirty || rt.eng.damage_dirty {

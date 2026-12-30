@@ -2813,7 +2813,28 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
     }
 }
 
+/// Services whose readings change while the shell runs. A binding that reads one is worked out
+/// again when `service_changed` is called for it.
+priv fn is_live_service(gname: str) -> bool {
+    gname == "DesktopEntries" || gname == "UPower" || gname == "Networking" || gname == "Bluetooth"
+        || gname == "Pipewire" || gname == "Mpris" || gname == "Hyprland"
+}
+priv fn Engine.record_service(mut e: Engine, gname: str) {
+    if e.active_binding == INVALID_NODE || !is_live_service(gname) { return }
+    let sym = e.intern.intern("__svc_$gname")
+    e.record_dep(0u32, sym)
+}
+pub fn Engine.service_changed(mut e: Engine, gname: str) {
+    let sym = e.intern.intern("__svc_$gname")
+    e.mark_dependents_dirty(0u32, sym)
+}
+pub fn Engine.service_used(e: Engine, gname: str) -> bool {
+    let sym = e.intern.lookup("__svc_$gname")
+    sym != osmund_shell.intern.SYM_INVALID && e.dep_edges.contains(dep_key(0u32, sym))
+}
+
 priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_shell.value.QmlVal {
+    e.record_service(gname)
     if gname == "Quickshell" {
         if prop == "screens" { return .Array { id: e.screen_arr_id } }
         if prop == "layout" {
@@ -3291,6 +3312,7 @@ priv fn Engine.eval_builtin_call(
     method: str,
     args: [osmund_shell.value.QmlVal],
 ) -> osmund_shell.value.QmlVal {
+    e.record_service(gname)
     if gname == "Quickshell" {
         if method == "env" && args.len() >= 1u64 {
             let k = osmund_shell.value.to_string(args[0u64])
@@ -3310,6 +3332,13 @@ priv fn Engine.eval_builtin_call(
             let name = osmund_shell.value.to_string(args[0u64])
             let fb = if args.len() >= 2u64 { osmund_shell.value.to_string(args[1u64]) } else { "" }
             if name.starts_with("/") { return .Str { v: move name } }
+            for i in 0..e.desktop_entries.len() {
+                if e.desktop_entries[i].icon == name && !e.desktop_entries[i].icon_path.is_empty() {
+                    return .Str { v: e.desktop_entries[i].icon_path.clone() }
+                }
+            }
+            // `iconPath(name, "")` asks for nothing, rather than a name that isn't a file
+            if args.len() >= 2u64 && args[1u64] is .Str { .. } && fb.is_empty() { return .Str { v: "" } }
             if !fb.is_empty() && fb != "true" && fb != "false" { return .Str { v: move fb } }
             return .Str { v: move name }
         }
@@ -4670,6 +4699,19 @@ priv fn Engine.eval_expr(
     }
 }
 
+/// Two texts in order: -1, 0 or 1.
+priv fn str_order(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let i = 0u64
+    while i < ab.len() && i < bb.len() {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+        i += 1u64
+    }
+    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+}
+
 priv fn eval_binop_values(
     op: osmund_shell.ast.BinOp,
     lv: osmund_shell.value.QmlVal,
@@ -4702,10 +4744,10 @@ priv fn eval_binop_values(
         .StrictNe => .Bool { v: !osmund_shell.value.strict_eq(lv, rv) }
         .Eq => .Bool { v: osmund_shell.value.loose_eq(lv, rv) }
         .Ne => .Bool { v: !osmund_shell.value.loose_eq(lv, rv) }
-        .Lt => .Bool { v: osmund_shell.value.to_f64(lv) < osmund_shell.value.to_f64(rv) }
-        .Le => .Bool { v: osmund_shell.value.to_f64(lv) <= osmund_shell.value.to_f64(rv) }
-        .Gt => .Bool { v: osmund_shell.value.to_f64(lv) > osmund_shell.value.to_f64(rv) }
-        .Ge => .Bool { v: osmund_shell.value.to_f64(lv) >= osmund_shell.value.to_f64(rv) }
+        .Lt => .Bool { v: if lv is .Str { .. } && rv is .Str { .. } { str_order(osmund_shell.value.to_string(lv), osmund_shell.value.to_string(rv)) < 0i32 } else { osmund_shell.value.to_f64(lv) < osmund_shell.value.to_f64(rv) } }
+        .Le => .Bool { v: if lv is .Str { .. } && rv is .Str { .. } { str_order(osmund_shell.value.to_string(lv), osmund_shell.value.to_string(rv)) <= 0i32 } else { osmund_shell.value.to_f64(lv) <= osmund_shell.value.to_f64(rv) } }
+        .Gt => .Bool { v: if lv is .Str { .. } && rv is .Str { .. } { str_order(osmund_shell.value.to_string(lv), osmund_shell.value.to_string(rv)) > 0i32 } else { osmund_shell.value.to_f64(lv) > osmund_shell.value.to_f64(rv) } }
+        .Ge => .Bool { v: if lv is .Str { .. } && rv is .Str { .. } { str_order(osmund_shell.value.to_string(lv), osmund_shell.value.to_string(rv)) >= 0i32 } else { osmund_shell.value.to_f64(lv) >= osmund_shell.value.to_f64(rv) } }
         .BitAnd | .BitAndAssign => .Int { v: osmund_shell.value.to_i64(lv) & osmund_shell.value.to_i64(rv) }
         .BitOr | .BitOrAssign => .Int { v: osmund_shell.value.to_i64(lv) | osmund_shell.value.to_i64(rv) }
         .BitXor => .Int { v: osmund_shell.value.to_i64(lv) ^ osmund_shell.value.to_i64(rv) }

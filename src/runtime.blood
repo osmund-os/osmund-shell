@@ -1124,7 +1124,17 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.fon
             if rt.eng.nodes[i].abs_x != rt.eng.nodes[i].seen_x || rt.eng.nodes[i].abs_y != rt.eng.nodes[i].seen_y {
                 rt.eng.nodes[i].seen_x = rt.eng.nodes[i].abs_x
                 rt.eng.nodes[i].seen_y = rt.eng.nodes[i].abs_y
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_X)
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_Y)
                 moved = true
+            }
+            if rt.eng.nodes[i].meas_w != rt.eng.nodes[i].seen_mw {
+                rt.eng.nodes[i].seen_mw = rt.eng.nodes[i].meas_w
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
+            }
+            if rt.eng.nodes[i].meas_h != rt.eng.nodes[i].seen_mh {
+                rt.eng.nodes[i].seen_mh = rt.eng.nodes[i].meas_h
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
             }
             if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
                 rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w

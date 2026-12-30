@@ -287,7 +287,20 @@ pub struct SceneNode {
     pub layout_pref_h: f64
     pub layout_max_w: f64
     pub layout_min_w: f64
+    pub layout_max_h: f64
+    pub layout_min_h: f64
     pub layout_align: u32
+    /// Whether `Layout.fillWidth/Height` was given: a layout inside a layout fills unless told not to
+    pub fill_w_set: bool
+    pub fill_h_set: bool
+    pub lay_margin: f64
+    // -1 = use `Layout.margins`
+    pub lay_mt: f64
+    pub lay_mb: f64
+    pub lay_ml: f64
+    pub lay_mr: f64
+    /// Which of `anchors.leftMargin` (1), right (2), top (4), bottom (8) were given, even as 0
+    pub margins_set: u32
 
     // Layer-shell properties (for PanelWindow)
     pub wlr_layer: u32
@@ -305,6 +318,13 @@ pub struct SceneNode {
     // Size a positioner needs for its children (0 = not a positioner, or empty)
     pub meas_w: i32
     pub meas_h: i32
+    // Least and most a layout can take, worked out from its children
+    pub min_w: f64
+    pub min_h: f64
+    pub max_w: f64
+    pub max_h: f64
+    pub seen_mw: i32
+    pub seen_mh: i32
     // Geometry last seen by bindings, and the text/font last measured
     pub seen_w: i32
     pub seen_h: i32
@@ -345,6 +365,8 @@ pub struct SceneNode {
     pub id_map: Map<str, u32>
     pub inline_comps: Map<str, (u32, u32)>
     pub hydrated: bool
+    /// Starts its own set of names: a list delegate or a `Component` made by a `Loader`
+    pub own_scope: bool
     pub completed_fired: bool
 }
 
@@ -376,7 +398,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         border_w: 0.0
         border_color: 0x00000000u32
         z: 0.0
-        spacing: if kind == .RowLayout || kind == .ColumnLayout { 5.0 } else { 0.0 }
+        spacing: if kind == .RowLayout || kind == .ColumnLayout || kind == .GridLayout { 5.0 } else { 0.0 }
         clip: false
         font_px: 13i32
         font_bold: false
@@ -412,7 +434,17 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         layout_pref_h: -1.0
         layout_max_w: 1000000.0
         layout_min_w: 0.0
+        layout_max_h: 1000000.0
+        layout_min_h: 0.0
         layout_align: 0u32
+        fill_w_set: false
+        fill_h_set: false
+        lay_margin: 0.0
+        lay_mt: -1.0
+        lay_mb: -1.0
+        lay_ml: -1.0
+        lay_mr: -1.0
+        margins_set: 0u32
         wlr_layer: osmund_shell.wl_ffi.LAYER_TOP
         wlr_kb_focus: osmund_shell.wl_ffi.KB_NONE
         exclusive_zone: 0i32
@@ -427,6 +459,12 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         pad_right: -1.0
         meas_w: 0i32
         meas_h: 0i32
+        min_w: 0.0
+        min_h: 0.0
+        max_w: 1000000.0
+        max_h: 1000000.0
+        seen_mw: 0i32
+        seen_mh: 0i32
         seen_w: 0i32
         seen_h: 0i32
         text_key: 0u64
@@ -460,6 +498,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         id_map: Map.new()
         inline_comps: Map.new()
         hydrated: false
+        own_scope: false
         completed_fired: false
     }
 }
@@ -617,6 +656,11 @@ pub struct Engine {
     // Telemetry counters
     pub bindings_evaluated: u64
     pub layout_dirty: bool
+    /// Lines from `console.log`, printed by the runtime
+    pub console: Vec<str>
+    priv content_h_sym: u32
+    /// The next object made starts its own set of names
+    priv fresh_scope: bool
     pub damage_dirty: bool
     pub subsystems_dirty: bool
     pub reload_requested: bool
@@ -710,11 +754,15 @@ pub fn Engine.new() -> Engine {
         env_cache: Map.new()
         bindings_evaluated: 0u64
         layout_dirty: true
+        console: Vec.new()
+        content_h_sym: osmund_shell.intern.SYM_INVALID
+        fresh_scope: false
         damage_dirty: true
         subsystems_dirty: true
         reload_requested: false
         scopes: Vec.with_capacity(16u64)
     }
+    e.content_h_sym = e.intern.intern("contentHeight")
     e.set_default_screen(1920i32, 1080i32, "HEADLESS-1")
     e
 }
@@ -847,16 +895,23 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
     else if sym == osmund_shell.intern.SYM_ANCHORS_HCENTER { set_anchor_bit(mut n, ANC_HCENTER, val); n.anc_hc = anchor_line_ref(val) }
     else if sym == osmund_shell.intern.SYM_ANCHORS_VCENTER { set_anchor_bit(mut n, ANC_VCENTER, val); n.anc_vc = anchor_line_ref(val) }
     else if sym == osmund_shell.intern.SYM_ANCHORS_MARGINS { n.anchor_margin = osmund_shell.value.to_f64(val) }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT_MARGIN { n.anchor_left_m = osmund_shell.value.to_f64(val) }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT_MARGIN { n.anchor_right_m = osmund_shell.value.to_f64(val) }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_TOP_MARGIN { n.anchor_top_m = osmund_shell.value.to_f64(val) }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_BOTTOM_MARGIN { n.anchor_bottom_m = osmund_shell.value.to_f64(val) }
-    else if sym == osmund_shell.intern.SYM_LAYOUT_FILL_WIDTH { n.layout_fill_w = osmund_shell.value.to_bool(val) }
-    else if sym == osmund_shell.intern.SYM_LAYOUT_FILL_HEIGHT { n.layout_fill_h = osmund_shell.value.to_bool(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT_MARGIN { n.anchor_left_m = osmund_shell.value.to_f64(val); n.margins_set = n.margins_set | 1u32 }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT_MARGIN { n.anchor_right_m = osmund_shell.value.to_f64(val); n.margins_set = n.margins_set | 2u32 }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_TOP_MARGIN { n.anchor_top_m = osmund_shell.value.to_f64(val); n.margins_set = n.margins_set | 4u32 }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_BOTTOM_MARGIN { n.anchor_bottom_m = osmund_shell.value.to_f64(val); n.margins_set = n.margins_set | 8u32 }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_FILL_WIDTH { n.layout_fill_w = osmund_shell.value.to_bool(val); n.fill_w_set = true }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_FILL_HEIGHT { n.layout_fill_h = osmund_shell.value.to_bool(val); n.fill_h_set = true }
     else if sym == osmund_shell.intern.SYM_LAYOUT_PREF_WIDTH { n.layout_pref_w = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_LAYOUT_PREF_HEIGHT { n.layout_pref_h = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_LAYOUT_MAX_WIDTH { n.layout_max_w = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_LAYOUT_MIN_WIDTH { n.layout_min_w = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_MAX_HEIGHT { n.layout_max_h = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_MIN_HEIGHT { n.layout_min_h = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_MARGINS { n.lay_margin = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_TOP_MARGIN { n.lay_mt = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_BOTTOM_MARGIN { n.lay_mb = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_LEFT_MARGIN { n.lay_ml = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LAYOUT_RIGHT_MARGIN { n.lay_mr = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_LAYOUT_ALIGNMENT { n.layout_align = osmund_shell.value.to_i64(val).to_u32() }
     else if sym == osmund_shell.intern.SYM_EXCLUSIVE_ZONE { n.exclusive_zone = osmund_shell.value.to_i64(val).to_i32() }
     else if sym == osmund_shell.intern.SYM_EXCLUSION_MODE {
@@ -1004,10 +1059,20 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
         if e.nodes[ni].implicit_h > 0.0 { return .Num { v: e.nodes[ni].implicit_h } }
     }
     if sym == osmund_shell.intern.SYM_IMPLICIT_WIDTH {
+        if e.nodes[ni].implicit_w <= 0.0 { return .Num { v: e.nodes[ni].meas_w.to_f64() } }
         return .Num { v: e.nodes[ni].implicit_w }
     }
     if sym == osmund_shell.intern.SYM_IMPLICIT_HEIGHT {
+        if e.nodes[ni].implicit_h <= 0.0 { return .Num { v: e.nodes[ni].meas_h.to_f64() } }
         return .Num { v: e.nodes[ni].implicit_h }
+    }
+    if (sym == osmund_shell.intern.SYM_X || sym == osmund_shell.intern.SYM_Y) && e.is_placed(ni) {
+        let pi = e.nodes[ni].parent.to_u64()
+        let v = if sym == osmund_shell.intern.SYM_X { e.nodes[ni].abs_x - e.nodes[pi].abs_x } else { e.nodes[ni].abs_y - e.nodes[pi].abs_y }
+        return .Num { v: v.to_f64() }
+    }
+    if e.nodes[ni].kind == .ListView && !e.nodes[ni].props.contains(sym) {
+        if sym == e.content_h_sym { return .Num { v: e.nodes[ni].meas_h.to_f64() } }
     }
     if sym == osmund_shell.intern.SYM_VISIBLE {
         return .Bool { v: e.nodes[ni].visible }
@@ -1023,6 +1088,19 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
         return .Int { v: ANCHOR_LINE_TAG + (edge << 32i64) + node_id.to_i64() }
     }
     .Undefined
+}
+
+/// Whether an item's place comes from anchors or from the row, column or grid it is in.
+priv fn Engine.is_placed(e: Engine, ni: u64) -> bool {
+    let pid = e.nodes[ni].parent
+    if pid == INVALID_NODE || pid.to_u64() >= e.nodes.len() || !e.nodes[ni].computed_visible { return false }
+    if e.nodes[ni].anchors_mask != 0u32 {
+        return match e.nodes[ni].kind { .PanelWindow | .PopupWindow | .FloatingWindow => false, _ => true }
+    }
+    match e.nodes[pid.to_u64()].kind {
+        .Row | .Column | .RowLayout | .ColumnLayout | .GridLayout | .Grid | .Flow | .ListView | .GridView => true
+        _ => false
+    }
 }
 
 pub fn Engine.get_prop(mut e: Engine, node_id: u32, name: str) -> osmund_shell.value.QmlVal {
@@ -1201,8 +1279,13 @@ priv fn Engine.instantiate_object(
     let kind = classify_type(tname)
 
     let nid = e.nodes.len().to_u32()
-    let sroot = if scope_root_in == INVALID_NODE { nid } else { scope_root_in }
-    let node = SceneNode.new(nid, kind, tname, doc_id, sroot, parent)
+    let around = if scope_root_in == INVALID_NODE { nid } else { scope_root_in }
+    // Every copy of a delegate has its own ids, and its root's properties are plain names inside it
+    let own = e.fresh_scope
+    e.fresh_scope = false
+    let sroot = if own { nid } else { around }
+    let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
+    node.own_scope = own
     node.qml_id = qid.clone()
     e.nodes.push(move node)
 
@@ -1371,12 +1454,20 @@ priv fn Engine.instantiate_object(
     }
 
     // 6. If this is an inline `component Foo: Bar {}` instance, hydrate its base definition now
-    if kind == .Custom && sroot.to_u64() < e.nodes.len() {
-        let ic_opt = e.nodes[sroot.to_u64()].inline_comps.get_view(tname)
-        if ic_opt is .Some(ic_pair) {
-            let ic_doc = ic_pair.0
-            let ic_obj = ic_pair.1
-            e.hydrate_node_from_ast(nid, ic_doc, ic_obj, depth + 1u32)
+    if kind == .Custom {
+        let at = sroot
+        let ups: u32 = 0u32
+        while at != INVALID_NODE && at.to_u64() < e.nodes.len() && ups < MAX_COMPONENT_DEPTH {
+            if e.nodes[at.to_u64()].inline_comps.get_view(tname) is .Some(ic_pair) {
+                let ic_doc = ic_pair.0
+                let ic_obj = ic_pair.1
+                e.hydrate_node_from_ast(nid, ic_doc, ic_obj, depth + 1u32)
+                break
+            }
+            let up = e.nodes[at.to_u64()].scope_root
+            if up == at { break }
+            at = up
+            ups += 1u32
         }
     }
 
@@ -1407,6 +1498,10 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     let base_kind = classify_type(base_tname)
     if base_kind != .Custom {
         e.nodes[ni].kind = base_kind
+        if (base_kind == .RowLayout || base_kind == .ColumnLayout || base_kind == .GridLayout)
+            && !e.nodes[ni].props.contains(osmund_shell.intern.SYM_SPACING) {
+            e.nodes[ni].spacing = 5.0
+        }
         if base_kind == .Rectangle && !e.nodes[ni].has_color {
             e.nodes[ni].color = 0xFFFFFFFFu32
             e.nodes[ni].has_color = true
@@ -1786,6 +1881,7 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
 
         let instances: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(items.len())
         for k in 0..items.len() {
+            e.fresh_scope = true
             let child_nid = e.instantiate_object(doc_id, tmpl_obj, parent_for_del, sroot, 1u32)
             if child_nid != INVALID_NODE {
                 e.set_prop_by_sym(child_nid, osmund_shell.intern.SYM_INDEX, .Int { v: k.to_i64() })
@@ -1831,6 +1927,7 @@ pub fn Engine.sync_loaders(mut e: Engine) {
 
         if want_active {
             if !(cur_item is .NodeRef { .. }) {
+                e.fresh_scope = true
                 let child_nid = e.instantiate_object(comp_doc, tmpl_obj, nid, sroot, 1u32)
                 if child_nid != INVALID_NODE {
                     e.set_prop_by_sym(nid, item_sym, .NodeRef { id: child_nid })
@@ -2336,7 +2433,7 @@ priv fn Engine.has_callable(e: Engine, node_id: u32, name: str) -> bool {
 priv fn Engine.scope_for(e: Engine, node_id: u32, doc_id: u32) -> u32 {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return INVALID_NODE }
-    if e.nodes[ni].hydrated && e.nodes[ni].doc_id != doc_id { return node_id }
+    if e.nodes[ni].own_scope || (e.nodes[ni].hydrated && e.nodes[ni].doc_id != doc_id) { return node_id }
     e.nodes[ni].scope_root
 }
 
@@ -3419,6 +3516,9 @@ priv fn Engine.eval_builtin_call(
         }
     }
     if gname == "console" {
+        let line = ""
+        for a in args { line = if line.is_empty() { osmund_shell.value.to_string(a) } else { "$line ${osmund_shell.value.to_string(a)}" } }
+        e.console.push(line)
         return .Undefined
     }
     if gname == "JSON" {

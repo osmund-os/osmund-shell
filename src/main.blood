@@ -599,6 +599,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             let now_ms = osmund_shell.wl_ffi.WaylandClient.monotonic_ms()
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
+            for line in rt.eng.console { std.sys.Stdio.eprintln("qml: $line") }
+            rt.eng.console.clear()
             let _ = rt.poll_lazy_loaders()
             if rt.eng.nodes.len() > rt.nodes_loaded { rt.load_new_components(rt.nodes_loaded) }
             if hypr_ev.available {

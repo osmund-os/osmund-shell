@@ -19,6 +19,8 @@ pub const ANC_TOP: u32 = 1u32 << 2u32
 pub const ANC_BOTTOM: u32 = 1u32 << 3u32
 pub const ANC_LEFT: u32 = 1u32 << 4u32
 pub const ANC_RIGHT: u32 = 1u32 << 5u32
+/// An anchor line as a value: this tag, the edge (`SYM_LINE_*` minus the first) and the node.
+priv const ANCHOR_LINE_TAG: i64 = 1i64 << 50i64
 pub const ANC_HCENTER: u32 = 1u32 << 6u32
 pub const ANC_VCENTER: u32 = 1u32 << 7u32
 
@@ -48,6 +50,7 @@ pub enum NodeKind {
     ListModel
     Row
     Column
+    Grid
     Flow
     RowLayout
     ColumnLayout
@@ -107,6 +110,7 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "Shortcut" || t == "GlobalShortcut" { return .Shortcut }
     if t == "Row" { return .Row }
     if t == "Column" { return .Column }
+    if t == "Grid" { return .Grid }
     if t == "Flow" { return .Flow }
     if t == "RowLayout" { return .RowLayout }
     if t == "ColumnLayout" { return .ColumnLayout }
@@ -285,6 +289,29 @@ pub struct SceneNode {
     pub exclusive_zone: i32
     pub exclusion_mode: i32
     pub grid_columns: i32
+    pub row_spacing: f64    // -1 = use `spacing`
+    pub col_spacing: f64
+    pub pad_all: f64
+    pub pad_top: f64        // -1 = use `padding`
+    pub pad_bottom: f64
+    pub pad_left: f64
+    pub pad_right: f64
+    // Size a positioner needs for its children (0 = not a positioner, or empty)
+    pub meas_w: i32
+    pub meas_h: i32
+    // Geometry last seen by bindings, and the text/font last measured
+    pub seen_w: i32
+    pub seen_h: i32
+    pub text_key: u64
+    pub seen_x: i32
+    pub seen_y: i32
+    // Which line each anchor points at (`anchor_line_ref`)
+    pub anc_top: i64
+    pub anc_bottom: i64
+    pub anc_left: i64
+    pub anc_right: i64
+    pub anc_hc: i64
+    pub anc_vc: i64
     pub wlr_namespace: str
     pub surface_id: u32
 
@@ -383,6 +410,26 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         exclusive_zone: 0i32
         exclusion_mode: 0i32
         grid_columns: 2i32
+        row_spacing: -1.0
+        col_spacing: -1.0
+        pad_all: 0.0
+        pad_top: -1.0
+        pad_bottom: -1.0
+        pad_left: -1.0
+        pad_right: -1.0
+        meas_w: 0i32
+        meas_h: 0i32
+        seen_w: 0i32
+        seen_h: 0i32
+        text_key: 0u64
+        seen_x: 0i32
+        seen_y: 0i32
+        anc_top: -1i64
+        anc_bottom: -1i64
+        anc_left: -1i64
+        anc_right: -1i64
+        anc_hc: -1i64
+        anc_vc: -1i64
         wlr_namespace: "osmund-shell"
         surface_id: 0u32
         abs_x: 0i32
@@ -493,6 +540,8 @@ pub struct Engine {
 
     pub nodes: Vec<SceneNode>
     pub root_node: u32
+    pub wall_off_ms: i64 // wall clock minus monotonic clock
+    pub tz_off_ms: i64   // local time minus UTC
     pub singletons: Map<str, u32>
     pub ns_singletons: Map<str, Map<str, u32>> // e.g. "Commons" -> { "Color": nid, "Style": nid }
     pub js_libs: Map<str, u32> // alias -> object_id in ValueHeap
@@ -575,6 +624,8 @@ pub fn Engine.new() -> Engine {
         entry_path: ""
         nodes: Vec.with_capacity(256u64)
         root_node: INVALID_NODE
+        wall_off_ms: 0i64
+        tz_off_ms: 0i64
         singletons: Map.new()
         ns_singletons: Map.new()
         js_libs: Map.new()
@@ -722,6 +773,20 @@ pub fn Engine.mark_dependents_dirty(mut e: Engine, node_id: u32, sym_id: u32) {
     }
 }
 
+priv fn set_anchor_bit(mut n: SceneNode, bit: u32, val: osmund_shell.value.QmlVal) {
+    // `cond ? parent.right : undefined` has to let go of the edge again
+    if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | bit }
+    else { n.anchors_mask = n.anchors_mask & (bit ^ 0xFFFFFFFFu32) }
+}
+
+/// `edge << 32 | node` for a line of an item, or -1 for a plain `true` (the window's own edge).
+priv fn anchor_line_ref(val: osmund_shell.value.QmlVal) -> i64 {
+    match val {
+        .Int { v } => if v >= ANCHOR_LINE_TAG { v - ANCHOR_LINE_TAG } else { -1i64 }
+        _ => -1i64
+    }
+}
+
 /// Syncs a property write into the hot inline `SceneNode` fields so layout and SIMD render
 /// never do hash-map lookups on the frame hot path.
 priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVal) {
@@ -750,6 +815,7 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
         let px = n.font_px.to_f64()
         n.implicit_w = char_count * (px * 0.62)
         n.implicit_h = px * 1.35
+        n.text_key = 0u64
     } else if sym == osmund_shell.intern.SYM_FONT_PIXEL_SIZE {
         let px = osmund_shell.value.to_i64(val).to_i32()
         if px > 0i32 { n.font_px = px }
@@ -757,17 +823,18 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
         let pxf = n.font_px.to_f64()
         n.implicit_w = char_count * (pxf * 0.62)
         n.implicit_h = pxf * 1.35
+        n.text_key = 0u64
     } else if sym == osmund_shell.intern.SYM_FONT_BOLD { n.font_bold = osmund_shell.value.to_bool(val) }
     else if sym == osmund_shell.intern.SYM_BORDER_WIDTH { n.border_w = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_BORDER_COLOR { n.border_color = osmund_shell.value.val_to_color(val) }
     else if sym == osmund_shell.intern.SYM_ANCHORS_FILL { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_FILL } }
     else if sym == osmund_shell.intern.SYM_ANCHORS_CENTER_IN { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_CENTER_IN } }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_TOP { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_TOP } }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_BOTTOM { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_BOTTOM } }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_LEFT } }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_RIGHT } }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_HCENTER { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_HCENTER } }
-    else if sym == osmund_shell.intern.SYM_ANCHORS_VCENTER { if osmund_shell.value.to_bool(val) { n.anchors_mask = n.anchors_mask | ANC_VCENTER } }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_TOP { set_anchor_bit(mut n, ANC_TOP, val); n.anc_top = anchor_line_ref(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_BOTTOM { set_anchor_bit(mut n, ANC_BOTTOM, val); n.anc_bottom = anchor_line_ref(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT { set_anchor_bit(mut n, ANC_LEFT, val); n.anc_left = anchor_line_ref(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT { set_anchor_bit(mut n, ANC_RIGHT, val); n.anc_right = anchor_line_ref(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_HCENTER { set_anchor_bit(mut n, ANC_HCENTER, val); n.anc_hc = anchor_line_ref(val) }
+    else if sym == osmund_shell.intern.SYM_ANCHORS_VCENTER { set_anchor_bit(mut n, ANC_VCENTER, val); n.anc_vc = anchor_line_ref(val) }
     else if sym == osmund_shell.intern.SYM_ANCHORS_MARGINS { n.anchor_margin = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_ANCHORS_LEFT_MARGIN { n.anchor_left_m = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_ANCHORS_RIGHT_MARGIN { n.anchor_right_m = osmund_shell.value.to_f64(val) }
@@ -804,6 +871,13 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
     else if sym == osmund_shell.intern.SYM_STROKE_WIDTH && n.kind == .Shape { n.stroke_w = osmund_shell.value.to_f64(val) }
     else if sym == osmund_shell.intern.SYM_FILL_COLOR && n.kind == .Shape { n.color = osmund_shell.value.val_to_color(val); n.has_color = true }
     else if sym == osmund_shell.intern.SYM_BLUR_RADIUS || sym == osmund_shell.intern.SYM_BACKDROP_BLUR { n.blur_radius = osmund_shell.value.to_i64(val).to_i32() }
+    else if sym == osmund_shell.intern.SYM_ROW_SPACING { n.row_spacing = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_COLUMN_SPACING { n.col_spacing = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_PADDING { n.pad_all = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_TOP_PADDING { n.pad_top = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_BOTTOM_PADDING { n.pad_bottom = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_LEFT_PADDING { n.pad_left = osmund_shell.value.to_f64(val) }
+    else if sym == osmund_shell.intern.SYM_RIGHT_PADDING { n.pad_right = osmund_shell.value.to_f64(val) }
 }
 
 pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: osmund_shell.value.QmlVal) {
@@ -924,6 +998,10 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
     }
     if e.nodes[ni].props.get_view(sym) is .Some(v) {
         return v.to_owned()
+    }
+    if sym >= osmund_shell.intern.SYM_LINE_TOP && sym <= osmund_shell.intern.SYM_LINE_VCENTER {
+        let edge = (sym - osmund_shell.intern.SYM_LINE_TOP).to_i64()
+        return .Int { v: ANCHOR_LINE_TAG + (edge << 32i64) + node_id.to_i64() }
     }
     .Undefined
 }
@@ -3288,7 +3366,7 @@ priv fn Engine.eval_builtin_call(
                 else if method == "formatDate" { "yyyy-MM-dd" }
                 else if method == "formatTime" { "HH:mm" }
                 else { "yyyy-MM-dd HH:mm" }
-            return .Str { v: osmund_shell.value.qt_format_datetime(ms, fmt) }
+            return .Str { v: osmund_shell.value.qt_format_datetime(ms + e.tz_off_ms, fmt) }
         }
         if method == "atob" && args.len() >= 1u64 {
             return .Str { v: osmund_shell.value.qt_atob(osmund_shell.value.to_string(args[0u64])) }
@@ -3443,7 +3521,7 @@ priv fn Engine.eval_builtin_call(
     }
     if gname == "Date" {
         if method == "now" {
-            return .Int { v: (std.perf.now_ns() / 1000000u64).to_i64() }
+            return .Int { v: (std.perf.now_ns() / 1000000u64).to_i64() + e.wall_off_ms }
         }
     }
     if gname == "Hyprland" {
@@ -3514,7 +3592,7 @@ priv fn Engine.eval_method_on_val(
         }
         .Date { ms } => {
             if method == "getTime" { return .Int { v: ms } }
-            if method == "getTimezoneOffset" { return .Int { v: 0i64 } }
+            if method == "getTimezoneOffset" { return .Int { v: -(e.tz_off_ms / 60000i64) } }
             .Undefined
         }
         .Str { v } => {
@@ -4422,7 +4500,7 @@ priv fn Engine.eval_expr(
             if is_new {
                 if cexpr is .Ident { name } {
                     if name == "Date" {
-                        let ms = if eval_args.len() >= 1u64 { osmund_shell.value.to_i64(eval_args[0u64]) } else { (std.perf.now_ns() / 1000000u64).to_i64() }
+                        let ms = if eval_args.len() >= 1u64 { osmund_shell.value.to_i64(eval_args[0u64]) } else { (std.perf.now_ns() / 1000000u64).to_i64() + e.wall_off_ms }
                         return .Date { ms: ms }
                     }
                     if name == "Set" {

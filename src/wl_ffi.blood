@@ -119,6 +119,8 @@ pub extern service WaylandClient {
     fn dispatch_fds(ctx: OssCtx, timeout_ms: i32, extra_fd1: i32, extra_fd2: i32) -> i32 = "oss_dispatch_fds"
     fn poll_event(ctx: OssCtx, mut out_evt: OssEvent) -> i32 = "oss_poll_event"
     fn monotonic_ms() -> u64 = "oss_monotonic_ms"
+    fn wall_offset_ms() -> i64 = "oss_wall_offset_ms"
+    fn tz_offset_ms() -> i64 = "oss_tz_offset_ms"
     fn session_lock(ctx: OssCtx) -> i32 = "oss_session_lock"
     fn session_unlock(ctx: OssCtx) = "oss_session_unlock"
     fn create_lock_surface(ctx: OssCtx, output_id: u32, width: i32, height: i32) -> u32 = "oss_create_lock_surface"

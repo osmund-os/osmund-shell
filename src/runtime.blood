@@ -37,6 +37,7 @@ pub struct ShellRuntime {
     pub layout: osmund_shell.layout.LayoutEngine
     pub renderer: osmund_shell.render.Renderer
     pub font_eng: osmund_shell.font.FontEngine
+    pub laid_out: bool
     pub hypr_sock_cmd: str
     pub vp_width: i32
     pub vp_height: i32
@@ -73,6 +74,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         layout: osmund_shell.layout.LayoutEngine.new()
         renderer: osmund_shell.render.Renderer.new_lazy()
         font_eng: osmund_shell.font.FontEngine.new()
+        laid_out: false
         hypr_sock_cmd: ""
         vp_width: vp_w
         vp_height: vp_h
@@ -905,16 +907,60 @@ pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
     b.to_str() ?? "{}"
 }
 
+/// Lays the scene out until sizes stop changing: real text widths first, then a
+/// layout, then the bindings that read a size the layout changed. Bounded, so
+/// bindings that disagree with each other can't hang the shell.
+pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) needs { osmund_shell.font.GfxBridge } {
+    let pass: u32 = 0u32
+    while pass < 6u32 {
+        pass += 1u32
+        for i in 0..rt.eng.nodes.len() {
+            if rt.eng.nodes[i].kind != .Text || !rt.eng.nodes[i].alive || rt.eng.nodes[i].text.is_empty() { continue }
+            let key = (rt.eng.nodes[i].text_hash ^ rt.eng.nodes[i].font_px.to_u64())
+                .wrapping_mul(1099511628211u64) | 1u64
+            if rt.eng.nodes[i].text_key == key { continue }
+            let (tw, th, _a, _d) = rt.font_eng.measure_text(
+                rt.eng.nodes[i].font_family, rt.eng.nodes[i].font_px, rt.eng.nodes[i].font_bold, rt.eng.nodes[i].text,
+            )
+            rt.eng.nodes[i].text_key = key
+            rt.eng.nodes[i].implicit_w = tw.to_f64()
+            rt.eng.nodes[i].implicit_h = th.to_f64()
+            let id = rt.eng.nodes[i].id
+            rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
+            rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
+        }
+        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        let moved = false
+        for i in 0..rt.eng.nodes.len() {
+            let id = rt.eng.nodes[i].id
+            if rt.eng.nodes[i].abs_x != rt.eng.nodes[i].seen_x || rt.eng.nodes[i].abs_y != rt.eng.nodes[i].seen_y {
+                rt.eng.nodes[i].seen_x = rt.eng.nodes[i].abs_x
+                rt.eng.nodes[i].seen_y = rt.eng.nodes[i].abs_y
+                moved = true
+            }
+            if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
+                rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_WIDTH)
+            }
+            if rt.eng.nodes[i].comp_h != rt.eng.nodes[i].seen_h {
+                rt.eng.nodes[i].seen_h = rt.eng.nodes[i].comp_h
+                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_HEIGHT)
+            }
+        }
+        if rt.eng.dirty_queue.len() == 0u64 && !moved { break }
+        rt.eng.flush_bindings()
+    }
+    rt.laid_out = true
+    rt.eng.layout_dirty = false
+}
+
 /// Creates/updates/destroys per-window Wayland layer-shell / popup / toplevel / session-lock surfaces
 /// and commits independent per-window rendered ARGB8888 frames with window-local damage tracking.
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     ctx: osmund_shell.wl_ffi.OssCtx,
 ) needs { osmund_shell.wl_ffi.WaylandClient, osmund_shell.font.GfxBridge, std.sys.Fs } {
-    if rt.eng.layout_dirty {
-        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
-        rt.eng.layout_dirty = false
-    }
+    if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() }
     rt.eng.damage_dirty = false
 
     // 1. Activate or release ext-session-lock-v1 if any WlSessionLock node toggled `locked`

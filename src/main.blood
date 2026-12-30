@@ -459,6 +459,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Proc
             }
         }
         rt.sync_wayland_outputs(ctx)
+        rt.eng.wall_off_ms = osmund_shell.wl_ffi.WaylandClient.wall_offset_ms()
+        rt.eng.tz_off_ms = osmund_shell.wl_ffi.WaylandClient.tz_offset_ms()
         if !opts.headless && !opts.eval_once {
             rt.poll_hyprland()
             hypr_ev.init()

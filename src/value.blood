@@ -485,18 +485,59 @@ pub fn qt_format_datetime(ms: i64, fmt: str) -> str {
     let h12 = if hour % 12i64 == 0i64 { 12i64 } else { hour % 12i64 }
     let ap = if hour >= 12i64 { "PM" } else { "AM" }
 
-    let res = fmt.replace("yyyy", "${dt.year}")
-    res = res.replace("ddd", ddd)
-    res = res.replace("MMM", mmm)
-    res = res.replace("MM", pad2(m_u.to_i64()))
-    res = res.replace("dd", pad2(dt.day.to_i64()))
-    res = res.replace("HH", pad2(hour))
-    res = res.replace("hh", pad2(h12))
-    res = res.replace("mm", pad2(min))
-    res = res.replace("ss", pad2(sec))
-    res = res.replace("AP", ap)
-    res = res.replace("h:", "$h12:")
-    res
+    // One pass over the pattern, longest token first, so letters in a name just
+    // written ("Thursday") are never read as another token
+    let long_day = match wd {
+        .Mon => "Monday"
+        .Tue => "Tuesday"
+        .Wed => "Wednesday"
+        .Thu => "Thursday"
+        .Fri => "Friday"
+        .Sat => "Saturday"
+        .Sun => "Sunday"
+    }
+    let long_month = if m_u == 1u64 { "January" } else if m_u == 2u64 { "February" } else if m_u == 3u64 { "March" }
+        else if m_u == 4u64 { "April" } else if m_u == 5u64 { "May" } else if m_u == 6u64 { "June" }
+        else if m_u == 7u64 { "July" } else if m_u == 8u64 { "August" } else if m_u == 9u64 { "September" }
+        else if m_u == 10u64 { "October" } else if m_u == 11u64 { "November" } else { "December" }
+    let use_ap = fmt.contains("AP") || fmt.contains("ap")
+    let h_shown = if use_ap { h12 } else { hour }
+    let toks: [(str, str); 18] = [
+        ("yyyy", "${dt.year}"), ("yy", pad2(dt.year.to_i64() % 100i64)),
+        ("MMMM", long_month), ("MMM", mmm), ("MM", pad2(m_u.to_i64())), ("M", "$m_u"),
+        ("dddd", long_day), ("ddd", ddd), ("dd", pad2(dt.day.to_i64())), ("d", "${dt.day.to_i64()}"),
+        ("HH", pad2(hour)), ("H", "$hour"), ("hh", pad2(h_shown)), ("h", "$h_shown"),
+        ("mm", pad2(min)), ("m", "$min"), ("ss", pad2(sec)), ("s", "$sec"),
+    ]
+    let fb: [u8] = fmt
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + 16u64)
+    let pos: u64 = 0u64
+    let quoted = false
+    while pos < fb.len() {
+        if fb[pos] == 39u8 { quoted = !quoted; pos += 1u64; continue }
+        let hit = false
+        if !quoted {
+            if pos + 2u64 <= fb.len() && (fb[pos] == 65u8 && fb[pos + 1u64] == 80u8 || fb[pos] == 97u8 && fb[pos + 1u64] == 112u8) {
+                out.push_str(if fb[pos] == 65u8 { ap } else if hour >= 12i64 { "pm" } else { "am" })
+                pos += 2u64
+                continue
+            }
+            for ti in 0..toks.len() {
+                let tb: [u8] = toks[ti].0
+                if pos + tb.len() > fb.len() { continue }
+                let same = true
+                for k in 0..tb.len() { if fb[pos + k] != tb[k] { same = false } }
+                if same {
+                    out.push_str(toks[ti].1)
+                    pos += tb.len()
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit { out.push_byte(fb[pos]); pos += 1u64 }
+    }
+    out.to_str() ?? ""
 }
 
 priv fn b64_val(b: u8) -> i32 {

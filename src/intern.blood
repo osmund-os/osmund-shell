@@ -91,7 +91,21 @@ pub const SYM_STROKE_WIDTH: u32 = 80u32
 pub const SYM_FILL_COLOR: u32 = 81u32
 pub const SYM_BLUR_RADIUS: u32 = 82u32
 pub const SYM_BACKDROP_BLUR: u32 = 83u32
-pub const SYM_MAX_HOT: u32 = 83u32
+pub const SYM_ROW_SPACING: u32 = 84u32
+pub const SYM_COLUMN_SPACING: u32 = 85u32
+pub const SYM_PADDING: u32 = 86u32
+pub const SYM_TOP_PADDING: u32 = 87u32
+pub const SYM_BOTTOM_PADDING: u32 = 88u32
+pub const SYM_LEFT_PADDING: u32 = 89u32
+pub const SYM_RIGHT_PADDING: u32 = 90u32
+pub const SYM_MAX_HOT: u32 = 90u32
+// Anchor lines (`parent.top`, `dock.left`): in the order of `reactive.LINE_*`
+pub const SYM_LINE_TOP: u32 = 91u32
+pub const SYM_LINE_BOTTOM: u32 = 92u32
+pub const SYM_LINE_LEFT: u32 = 93u32
+pub const SYM_LINE_RIGHT: u32 = 94u32
+pub const SYM_LINE_HCENTER: u32 = 95u32
+pub const SYM_LINE_VCENTER: u32 = 96u32
 
 pub struct Interner {
     pub strings: Vec<str>
@@ -187,6 +201,19 @@ pub fn Interner.new() -> Interner {
     let _ = it.intern("fillColor")
     let _ = it.intern("blurRadius")
     let _ = it.intern("backdropBlur")
+    let _ = it.intern("rowSpacing")
+    let _ = it.intern("columnSpacing")
+    let _ = it.intern("padding")
+    let _ = it.intern("topPadding")
+    let _ = it.intern("bottomPadding")
+    let _ = it.intern("leftPadding")
+    let _ = it.intern("rightPadding")
+    let _ = it.intern("top")
+    let _ = it.intern("bottom")
+    let _ = it.intern("left")
+    let _ = it.intern("right")
+    let _ = it.intern("horizontalCenter")
+    let _ = it.intern("verticalCenter")
     it
 }
 
@@ -225,6 +252,8 @@ test "interner pre-interned well-known symbol IDs match constants" {
     assert it.lookup("WlrLayershell.layer") == SYM_WLR_LAYER
     assert it.lookup("delegate") == SYM_DELEGATE
     assert it.lookup("backdropBlur") == SYM_BACKDROP_BLUR
+    assert it.lookup("rightPadding") == SYM_RIGHT_PADDING
+    assert it.lookup("verticalCenter") == SYM_LINE_VCENTER
     let custom = it.intern("myCustomProp")
     assert custom > SYM_MAX_HOT
     assert it.intern("myCustomProp") == custom

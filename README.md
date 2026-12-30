@@ -14,16 +14,16 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 
 | Metric | `osmund-shell` (Pure Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Advantage |
 |---|---:|---:|---:|
-| **Idle RAM (`TopBar` RSS / PSS / PrivDirty)** | **4.93 MB** / **2.46 MB** / **0.61 MB** | **51.57 MB** (minimal) – **303.10 MB** (full shell) | **10.5× – 61× less RAM** |
-| **Active RAM (60 Hz animation + IPC burst)** | **4.93 MB** RSS / **2.49 MB** PSS | **51.57 MB – 303.10 MB** | **10.5× – 61× less RAM** |
+| **Idle RAM (`TopBar` RSS / PSS / PrivDirty)** | **4.58 MB** / **2.66 MB** / **0.61 MB** | **51.57 MB** (minimal) – **303.10 MB** (full shell) | **11.3× – 66× less RAM** |
+| **Active RAM (60 Hz animation + IPC burst)** | **5.77 MB** RSS / **3.03 MB** PSS | **51.57 MB – 303.10 MB** | **8.9× – 52× less RAM** |
 | **Idle CPU % / Active CPU %** | **0.00%** / **0.00%** (kernel `epoll`/`wake`) | ~0.2% – 15% (Qt timers + EGL) | **0% idle CPU / 0% GPU contention** |
-| **Cold Startup (`topbar.qml` / `reactive.qml`)** | **4.39 ms** (1.78 ms internal) / **4.78 ms** | **29.28 – 48.30 ms** | **6.7× – 11× faster** |
-| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **2.92 ms** (0.91 ms on CI runner) | — | Instant kernel wakeup |
-| **Binary Size (`--opt z` / `--opt 3`)** | **1.51 MB** (`1,546 KB`) / **2.11 MB** (`2,166 KB`) | **10.82 MB** | **5.1× – 7.1× smaller** |
+| **Cold Startup (`reactive.qml` / `topbar.qml`)** | **1.38 ms** (0.34 ms internal) / **1.57 ms** (0.47 ms internal) | **29.28 – 48.30 ms** | **18.6× – 35× faster** |
+| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **1.13 ms** median | — | Instant kernel wakeup |
+| **Binary Size (`--opt z` / `--opt 3`)** | **1.40 MB** (`1,430 KB`) / **1.94 MB** (`1,982 KB`) | **10.82 MB** | **5.6× – 7.7× smaller** |
 | **Dynamic Shared Libraries (`ldd`)** | **10** | **97** | **9.7× fewer libs** |
 | **OS Threads at Runtime** | **1** | **3 – 37** | **3× – 37× fewer threads** |
-| **Full QML Hot-Reload (`p50`)** | **0.05 – 0.32 ms** | — | Instant deterministic reload |
-| **AVX2 SIMD 1920×24 Render (Full / Delta)** | **5.5 – 33 µs** / **0.51 – 3.1 µs** | — | **30k – 180k+ full / 320k – 1.9M delta fps** |
+| **Full QML Hot-Reload (`p50`)** | **0.085 ms** (`85 µs`) | — | Instant deterministic reload |
+| **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
 
@@ -42,7 +42,7 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 ## 1:1 Quickshell & QML Parity
 
 - **Windowing & Multi-Monitor:** `ShellRoot`, `PanelWindow` (multi-monitor `screen` targeting, `WlrLayershell` layer/anchors/margins/exclusiveZone/keyboardFocus, window-local `mask: Region`), fit-anchored `PopupWindow`, `FloatingWindow`, `WlSessionLock` / `WlSessionLockSurface`, `ScreencopyView`, and HiDPI `scale > 1` rendering.
-- **QML, ECMAScript & Animations:** Full QML + Pratt JS parser (parses all 75 OSmund `.qml`/`.js` files with 0 errors), reactive DAG bindings (`@budget(max_heap_allocs: 0)`), `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, `Loader`, `LazyLoader`, `NumberAnimation`, `ColorAnimation`, `SpringAnimation` (damped harmonic oscillator), `SmoothedAnimation`, `RotationAnimation`, `SequentialAnimation`, `ParallelAnimation`, `Behavior`, all 41 Qt `Easing` curves, `Item.scale`, and `Item.rotation` around `transformOrigin`.
+- **QML, ECMAScript & Animations:** Full QML + Pratt JS parser (parses all 78 OSmund `.qml`/`.js` files with 0 errors), reactive DAG bindings (`@budget(max_heap_allocs: 0)`), `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, `Loader`, `LazyLoader`, `State`/`PropertyChanges`/`Transition`, `NumberAnimation`, `ColorAnimation`, `SpringAnimation` (damped harmonic oscillator), `SmoothedAnimation`, `RotationAnimation`, `SequentialAnimation`, `ParallelAnimation`, `Behavior`, all 41 Qt `Easing` curves, `Item.scale`, and `Item.rotation` around `transformOrigin`.
 - **Pure-Bloodlang Graphics:** AVX2 `u32x8` SIMD ARGB8888 renderer, Dual-Kawase `BackdropBlur`, `Gradient`/`LinearGradient`, `clip: true` scissor clipping, `Canvas` (`CanvasRenderingContext2D`), `QtQuick.Shapes` (`PathSvg`), pure-Bloodlang SVG rasterizer, and pure-Bloodlang RFC 1951 DEFLATE/zlib PNG decoder (`src/png.blood`).
 - **Compositors & Live Desktop Services:** `Quickshell.Hyprland` (`osmund-wm` + Hyprland `.socket.sock`/`.socket2.sock`), `Quickshell.I3` (i3/Sway binary `i3-ipc`), `DesktopEntries`, `UPower`, `Pipewire`, `Bluetooth`, `Networking`, `Mpris`, `Notifications`, `SystemTray`, `PolkitAgent`, `PamContext`, `Greetd`, `Process` (`StdioCollector`/`SplitParser`), `FileView`, `Socket`, and instant-wakeup Unix-socket `IpcHandler`.
 - **Modular 1:1 Layout Packages & Display Safe Areas:** Hot-loads `~/.config/osmund/current/layout.json` and modular install-on-switch / uninstall-on-change layout packages (`osmund-layout-windows`, `osmund-layout-macos`), purging previous QML/image caches on switch, and honors per-monitor broken-screen dead-zone `EdgeInsets` from `~/.config/osmund/display-safe-areas.json`.

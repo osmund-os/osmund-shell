@@ -675,7 +675,9 @@ pub struct Engine {
     sym_scale: u32
     sym_origin: u32
     sym_rotation: u32
+    sym_state: u32
     pub hypr_dispatch_queue: Vec<str>
+    pub i3_dispatch_queue: Vec<str>
     pub session_lock_requested: bool
     pub services_requested: bool
     pub now_ms: u64
@@ -785,7 +787,9 @@ pub fn Engine.new() -> Engine {
         sym_scale: 0u32
         sym_origin: 0u32
         sym_rotation: 0u32
+        sym_state: 0u32
         hypr_dispatch_queue: Vec.new()
+        i3_dispatch_queue: Vec.new()
         session_lock_requested: false
         services_requested: false
         now_ms: 0u64
@@ -836,6 +840,7 @@ pub fn Engine.new() -> Engine {
     e.sym_scale = e.intern.intern("scale")
     e.sym_origin = e.intern.intern("transformOrigin")
     e.sym_rotation = e.intern.intern("rotation")
+    e.sym_state = e.intern.intern("state")
     e.set_default_screen(1920i32, 1080i32, "HEADLESS-1")
     e
 }
@@ -1070,6 +1075,10 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     if sym == e.sym_scale { e.nodes[ni].grow = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
     if sym == e.sym_origin { e.nodes[ni].grow_from = osmund_shell.value.to_i64(val).to_i32() }
     if sym == e.sym_rotation { e.nodes[ni].rotation = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
+    if sym == e.sym_state {
+        let sname = osmund_shell.value.to_string(val)
+        e.apply_qml_state(node_id, sname)
+    }
     // Sync GradientStop color onto parent Rectangle (only when node is GradientStop)
     if e.nodes[ni].kind == .GradientStop && sym == osmund_shell.intern.SYM_COLOR {
         let gpid = e.nodes[ni].parent
@@ -2822,6 +2831,36 @@ priv fn Engine.start_new_animation(mut e: Engine, id: u32) {
     if run { e.control_animation(id, "start") }
 }
 
+/// Applies matching `State { name: state_name; PropertyChanges { target: ...; prop: val } }`
+/// children on `node_id` whenever `Item.state` changes (flowing through `Behavior` / `Transition`).
+priv fn Engine.apply_qml_state(mut e: Engine, node_id: u32, state_name: str) {
+    if state_name.is_empty() || state_name == "undefined" || node_id.to_u64() >= e.nodes.len() { return }
+    let kids = e.nodes[node_id.to_u64()].children.clone()
+    let name_sym = e.intern.intern("name")
+    let tgt_sym = e.intern.intern("target")
+    for c in kids {
+        let ci = c.to_u64()
+        if ci >= e.nodes.len() || !e.nodes[ci].alive || e.nodes[ci].type_name != "State" { continue }
+        let sn = osmund_shell.value.to_string(e.get_prop_by_sym(c, name_sym))
+        if sn != state_name { continue }
+        let changes = e.nodes[ci].children.clone()
+        for pc in changes {
+            let pci = pc.to_u64()
+            if pci >= e.nodes.len() || !e.nodes[pci].alive || e.nodes[pci].type_name != "PropertyChanges" { continue }
+            let target_id = match e.get_prop_by_sym(pc, tgt_sym) {
+                .NodeRef { id } => id
+                _ => node_id
+            }
+            let ps_keys = e.nodes[pci].props.keys_view().to_vec()
+            for pk in ps_keys {
+                if pk == tgt_sym || pk == name_sym { continue }
+                let pv = e.get_prop_by_sym(pc, pk)
+                e.set_prop_by_sym(target_id, pk, move pv)
+            }
+        }
+    }
+}
+
 /// The `Behavior` that takes `val` to its property bit by bit. False: there is none for this, set it.
 priv fn Engine.behave(mut e: Engine, node_id: u32, sym: u32, val: osmund_shell.value.QmlVal) -> bool {
     let .Some(found) = e.behaviors.get_view((node_id.to_u64() << 32u64) | sym.to_u64()) else { return false }
@@ -3468,7 +3507,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
     if nb.len() > 0u64 {
         let b0 = nb[0u64]
         if b0 >= 65u8 && b0 <= 90u8 {
-            if name == "Quickshell" || name == "OSmundLayout" || name == "Hyprland" || name == "Qt" || name == "JSON"
+            if name == "Quickshell" || name == "OSmundLayout" || name == "Hyprland" || name == "I3" || name == "Qt" || name == "JSON"
                 || name == "Math" || name == "Object" || name == "Array" || name == "String"
                 || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
                 || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
@@ -3718,7 +3757,7 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "startMenuButton" { return .Bool { v: e.shell_layout.start_menu_button } }
         if prop == "rightTray" { return .Bool { v: e.shell_layout.right_tray } }
     }
-    if gname == "Hyprland" {
+    if gname == "Hyprland" || gname == "I3" {
         if prop == "focusedMonitor" {
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "name", .Str { v: e.hypr_focused_monitor.clone() })
@@ -4461,6 +4500,17 @@ priv fn Engine.eval_builtin_call(
         if method == "parse" && args.len() >= 1u64 { return e.new_date(args[0u64..1u64], true) }
         if method == "now" {
             return .Int { v: (std.perf.now_ns() / 1000000u64).to_i64() + e.wall_off_ms }
+        }
+    }
+    if gname == "I3" {
+        if method == "dispatch" && args.len() >= 1u64 {
+            let dcmd = osmund_shell.value.to_string(args[0u64])
+            e.i3_dispatch_queue.push(move dcmd)
+            return .Undefined
+        }
+        if method == "refreshWorkspaces" || method == "refreshMonitors" {
+            e.hypr_refresh_requested = true
+            return .Undefined
         }
     }
     if gname == "Hyprland" {
@@ -6204,4 +6254,17 @@ test "SpringAnimation, SmoothedAnimation, and Item.rotation run cleanly in pure 
     // Rotation stored on SceneNode
     let box_id = eng.nodes[rid.to_u64()].id_map.get_view("box") ?? INVALID_NODE
     assert box_id != INVALID_NODE && eng.nodes[box_id.to_u64()].rotation == 45.0
+}
+
+test "Quickshell.I3 dispatch and QML State + PropertyChanges work cleanly in pure Bloodlang" {
+    let src = "ShellRoot {\n  id: root\n  property string ws: ''\n  Rectangle {\n    id: card\n    width: 100; height: 40; opacity: 0.5\n    State {\n      name: \"expanded\"\n      PropertyChanges { target: card; width: 240; opacity: 1.0 }\n    }\n  }\n  Component.onCompleted: {\n    I3.dispatch(\"workspace number 3\");\n    card.state = \"expanded\";\n  }\n}"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("i3_state.qml", src)
+    eng.fire_completed_handlers()
+    eng.flush_bindings()
+    assert eng.i3_dispatch_queue.len() == 1u64 && eng.i3_dispatch_queue[0u64] == "workspace number 3"
+    let card_id = eng.nodes[rid.to_u64()].id_map.get_view("card") ?? INVALID_NODE
+    assert card_id != INVALID_NODE
+    assert osmund_shell.value.to_f64(eng.get_prop(card_id, "width")) == 240.0
+    assert osmund_shell.value.to_f64(eng.get_prop(card_id, "opacity")) == 1.0
 }

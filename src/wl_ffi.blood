@@ -510,3 +510,9 @@ pub fn toplevel_count(_ctx: OssCtx) -> u32 {
 pub fn toplevel_title(_out_buf: [u8], _ctx: OssCtx, _index: u32) -> u32 {
     0u32
 }
+
+/// Returns OS/mobile display safe-area insets `(top, right, bottom, left)` reported by `ui.DisplayMetrics`
+/// (e.g. phone notches, status bars, home indicators).
+pub fn display_safe_insets(ctx: OssCtx) -> (i32, i32, i32, i32) {
+    (ctx.safe_top, ctx.safe_right, ctx.safe_bottom, ctx.safe_left)
+}

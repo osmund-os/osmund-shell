@@ -39,6 +39,7 @@ pub struct Renderer {
     pub fb: Vec<u32>
     pub width: i32
     pub height: i32
+    pub skip_text: bool
     priv fb_zeroed: bool
     priv prev_snaps: Vec<NodeSnap>
     pub last_damage: osmund_shell.layout.Rect
@@ -56,6 +57,7 @@ pub fn Renderer.new(w: i32, h: i32) -> Renderer {
         fb: Vec.filled(npx, 0x00000000u32)
         width: cw
         height: ch
+        skip_text: false
         fb_zeroed: true
         prev_snaps: Vec.with_capacity(256u64)
         last_damage: osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: cw, h: ch }
@@ -71,6 +73,7 @@ pub fn Renderer.new_lazy() -> Renderer {
         fb: Vec.new()
         width: 0i32
         height: 0i32
+        skip_text: false
         fb_zeroed: true
         prev_snaps: Vec.with_capacity(128u64)
         last_damage: osmund_shell.layout.Rect.empty()
@@ -752,6 +755,7 @@ priv fn paint_scaled(
     ox: i32, oy: i32, clip: osmund_shell.layout.Rect,
     mut font_eng: osmund_shell.font.FontEngine,
     canvases: Map<u32, osmund_shell.canvas.Canvas2D>,
+    skip_text: bool,
 ) -> u64 needs { std.sys.Fs } {
     let area = osmund_shell.layout.Rect.empty()
     for i in from..to {
@@ -764,7 +768,7 @@ priv fn paint_scaled(
     if area.is_empty() { return 0u64 }
     let picture: Vec<u32> = Vec.filled(area.w.to_u64() * area.h.to_u64(), 0u32)
     let whole = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: area.w, h: area.h }
-    let _ = paint_items(mut picture, area.w, area.h, nodes, paint_list, from, to, true, area.x, area.y, whole, mut font_eng, canvases)
+    let _ = paint_items(mut picture, area.w, area.h, nodes, paint_list, from, to, true, area.x, area.y, whole, mut font_eng, canvases, skip_text)
 
     let n = nodes[paint_list[from].to_u64()]
     let k = if n.grow > 0.0 { n.grow } else { 1.0 }
@@ -850,6 +854,7 @@ priv fn paint_items(
     origin_x: i32, origin_y: i32, dmg: osmund_shell.layout.Rect,
     mut font_eng: osmund_shell.font.FontEngine,
     canvases: Map<u32, osmund_shell.canvas.Canvas2D>,
+    skip_text: bool,
 ) -> u64 needs { std.sys.Fs } {
     let px_count: u64 = 0u64
     let i = from
@@ -876,7 +881,7 @@ priv fn paint_items(
             while end < to && inside_of(nodes, paint_list[end], nid) { end += 1u64 }
             i = end
             if n.grow > 0.0 && !eff_clip.is_empty() {
-                px_count += paint_scaled(mut fb, fb_w, fb_h, nodes, paint_list, at, end, origin_x, origin_y, eff_clip, mut font_eng, canvases)
+                px_count += paint_scaled(mut fb, fb_w, fb_h, nodes, paint_list, at, end, origin_x, origin_y, eff_clip, mut font_eng, canvases, skip_text)
             }
             continue
         }
@@ -940,10 +945,17 @@ priv fn paint_items(
                     let line_x = if (n.h_align & 4i32) != 0i32 { lx + (n.comp_w - lw) / 2i32 }
                         else if (n.h_align & 2i32) != 0i32 { lx + (n.comp_w - lw) }
                         else { lx }
-                    px_count += font_eng.draw_text_aa(
-                        mut fb, fb_w, fb_h, line_x, line_y,
-                        n.font_family, n.font_px, n.font_weight, part, tc, eff_clip,
-                    )
+                    if !skip_text {
+                        let td = font_eng.draw_text_aa(
+                            mut fb, fb_w, fb_h, line_x, line_y,
+                            n.font_family, n.font_px, n.font_weight, part, tc, eff_clip,
+                        )
+                        if td == 0u64 {
+                            px_count += draw_text(mut fb, fb_w, fb_h, line_x, line_y, part, n.font_px, tc, eff_clip)
+                        } else {
+                            px_count += td
+                        }
+                    }
                     // The caret of the field being typed in
                     if n.kind == .TextInput && n.active_focus {
                         px_count += draw_rounded_rect(
@@ -1085,7 +1097,7 @@ pub fn Renderer.render_frame_rich_offset(
 
     let px_count = paint_items(
         mut r.fb, r.width, r.height, nodes, paint_list, 0u64, paint_list.len(), false,
-        origin_x, origin_y, dmg, mut font_eng, canvases,
+        origin_x, origin_y, dmg, mut font_eng, canvases, r.skip_text,
     )
 
     let dt = std.perf.now_ns() - t0
@@ -1188,9 +1200,11 @@ pub fn Renderer.render_frame_rich_scaled(
                 let ty = if (n.v_align & 128i32) != 0i32 { ly + (ch - th) / 2i32 }
                     else if (n.v_align & 64i32) != 0i32 { ly + (ch - th) }
                     else { ly }
-                let aa_px = font_eng.draw_text_aa(mut r.fb, r.width, r.height, tx, ty, n.font_family, px_s, n.font_weight, disp_txt, tc, eff_clip)
-                if aa_px > 0u64 { px_count += aa_px } else {
-                    px_count += draw_text(mut r.fb, r.width, r.height, tx, ty, disp_txt, px_s, tc, eff_clip)
+                if !r.skip_text {
+                    let aa_px = font_eng.draw_text_aa(mut r.fb, r.width, r.height, tx, ty, n.font_family, px_s, n.font_weight, disp_txt, tc, eff_clip)
+                    if aa_px > 0u64 { px_count += aa_px } else {
+                        px_count += draw_text(mut r.fb, r.width, r.height, tx, ty, disp_txt, px_s, tc, eff_clip)
+                    }
                 }
             }
             .Image => {
@@ -1200,6 +1214,47 @@ pub fn Renderer.render_frame_rich_scaled(
                         if font_eng.load_image(src_s, cw, ch) {
                             px_count += font_eng.blit_image(mut r.fb, r.width, r.height, src_s, lx, ly, cw, ch, op_f, eff_clip)
                         }
+                    }
+                }
+            }
+            .Shape => {
+                let up = n.parent.to_u64()
+                if cw <= 0i32 || ch <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { continue }
+                let sw = std.num.min(cw, 2048i32)
+                let sh = std.num.min(ch, 2048i32)
+                let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
+                c2d.sx = s.to_f64()
+                c2d.sy = s.to_f64()
+                for ci in 0..n.children.len() {
+                    let ti = n.children[ci].to_u64()
+                    if ti < nodes.len() && nodes[ti].kind == .Transform { c2d.sx *= nodes[ti].scale_x; c2d.sy *= nodes[ti].scale_y }
+                }
+                if !n.svg_path.is_empty() { draw_shape_path(mut c2d, n, n.svg_path, op_f) }
+                for ci in 0..n.children.len() {
+                    let pi = n.children[ci].to_u64()
+                    if pi >= nodes.len() || nodes[pi].kind != .Shape || !nodes[pi].alive { continue }
+                    if !nodes[pi].svg_path.is_empty() { draw_shape_path(mut c2d, nodes[pi], nodes[pi].svg_path, op_f) }
+                    for gi in 0..nodes[pi].children.len() {
+                        let g = nodes[pi].children[gi].to_u64()
+                        if g < nodes.len() && nodes[g].alive && !nodes[g].svg_path.is_empty() {
+                            draw_shape_path(mut c2d, nodes[pi], nodes[g].svg_path, op_f)
+                        }
+                    }
+                }
+                let w_u = r.width.to_u64()
+                let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
+                let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
+                let x1 = std.num.min(std.num.min(lx + sw, r.width), eff_clip.x + eff_clip.w)
+                let y1 = std.num.min(std.num.min(ly + sh, r.height), eff_clip.y + eff_clip.h)
+                for py in y0..y1 {
+                    let sy = (py - ly).to_u64() * sw.to_u64()
+                    let dy = py.to_u64() * w_u
+                    for px in x0..x1 {
+                        let sp = c2d.pixels[sy + (px - lx).to_u64()]
+                        let sa = (sp >> 24u32) & 0xFFu32
+                        if sa == 0u32 { continue }
+                        r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
+                        px_count += 1u64
                     }
                 }
             }

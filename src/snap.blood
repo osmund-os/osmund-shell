@@ -1,0 +1,207 @@
+/// OSmund Shell — Canonical 15-Zone Window Snap Geometry (`osmund_core::snap` 1:1 parity).
+///
+/// Pure Bloodlang, zero `unsafe`, WASM-clean.
+/// Supports all 15 edge/corner/third snap zones clamped cleanly to `DisplaySafeArea`
+/// (`EdgeInsets { top, right, bottom, left }`) so snap previews and snapped windows
+/// never intrude into cracked/dead LCD strips or reserved bar/dock insets.
+namespace osmund_shell.snap
+
+@derive(Copy, Eq)
+pub enum SnapZone {
+    LeftHalf
+    RightHalf
+    TopHalf
+    BottomHalf
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+    Maximize
+    Center
+    LeftThird
+    CenterThird
+    RightThird
+    LeftTwoThirds
+    RightTwoThirds
+}
+
+@derive(Copy, Eq)
+pub struct SnapRect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// Canonical PascalCase name matching `osmund_core::snap::SnapZone`.
+pub fn zone_name(z: SnapZone) -> str {
+    match z {
+        .LeftHalf => "LeftHalf"
+        .RightHalf => "RightHalf"
+        .TopHalf => "TopHalf"
+        .BottomHalf => "BottomHalf"
+        .TopLeft => "TopLeft"
+        .TopRight => "TopRight"
+        .BottomLeft => "BottomLeft"
+        .BottomRight => "BottomRight"
+        .Maximize => "Maximize"
+        .Center => "Center"
+        .LeftThird => "LeftThird"
+        .CenterThird => "CenterThird"
+        .RightThird => "RightThird"
+        .LeftTwoThirds => "LeftTwoThirds"
+        .RightTwoThirds => "RightTwoThirds"
+    }
+}
+
+/// Human-readable label shown inside the Liquid Glass snap-zone preview pill.
+pub fn zone_label(z: SnapZone) -> str {
+    match z {
+        .LeftHalf => "Left Half"
+        .RightHalf => "Right Half"
+        .TopHalf => "Top Half"
+        .BottomHalf => "Bottom Half"
+        .TopLeft => "Top Left"
+        .TopRight => "Top Right"
+        .BottomLeft => "Bottom Left"
+        .BottomRight => "Bottom Right"
+        .Maximize => "Maximize"
+        .Center => "Center"
+        .LeftThird => "Left Third"
+        .CenterThird => "Center Third"
+        .RightThird => "Right Third"
+        .LeftTwoThirds => "Left Two-Thirds"
+        .RightTwoThirds => "Right Two-Thirds"
+    }
+}
+
+/// Parses PascalCase, kebab-case, or snake_case snap zone identifiers.
+pub fn parse_zone(raw: str) -> Option<SnapZone> {
+    let s = raw.trim().lower().replace("_", "").replace("-", "").replace(" ", "")
+    if s == "lefthalf" || s == "left" { return .Some(.LeftHalf) }
+    if s == "righthalf" || s == "right" { return .Some(.RightHalf) }
+    if s == "tophalf" || s == "top" { return .Some(.TopHalf) }
+    if s == "bottomhalf" || s == "bottom" { return .Some(.BottomHalf) }
+    if s == "topleft" { return .Some(.TopLeft) }
+    if s == "topright" { return .Some(.TopRight) }
+    if s == "bottomleft" { return .Some(.BottomLeft) }
+    if s == "bottomright" { return .Some(.BottomRight) }
+    if s == "maximize" || s == "max" || s == "full" { return .Some(.Maximize) }
+    if s == "center" || s == "centre" { return .Some(.Center) }
+    if s == "leftthird" { return .Some(.LeftThird) }
+    if s == "centerthird" || s == "centrethird" || s == "middlethird" { return .Some(.CenterThird) }
+    if s == "rightthird" { return .Some(.RightThird) }
+    if s == "lefttwothirds" || s == "left2thirds" { return .Some(.LeftTwoThirds) }
+    if s == "righttwothirds" || s == "right2thirds" { return .Some(.RightTwoThirds) }
+    .None
+}
+
+/// Computes the exact `DisplaySafeArea`-clamped screen rectangle for any of the 15 snap zones.
+///
+/// `safe_top/right/bottom/left` are the monitor's broken-screen / notch `EdgeInsets`.
+/// `gap` is the outer/inner snap gap in logical pixels (e.g. `8`).
+pub fn compute_zone_rect(
+    z: SnapZone,
+    vp_w: i32,
+    vp_h: i32,
+    safe_top: i32,
+    safe_right: i32,
+    safe_bottom: i32,
+    safe_left: i32,
+    gap: i32,
+) -> SnapRect {
+    let g = std.num.max(gap, 0i32)
+    let ux = std.num.max(safe_left, 0i32) + g
+    let uy = std.num.max(safe_top, 0i32) + g
+    let uw = std.num.max(vp_w - std.num.max(safe_left, 0i32) - std.num.max(safe_right, 0i32) - g * 2i32, 1i32)
+    let uh = std.num.max(vp_h - std.num.max(safe_top, 0i32) - std.num.max(safe_bottom, 0i32) - g * 2i32, 1i32)
+
+    let half_w = std.num.max((uw - g) / 2i32, 1i32)
+    let half_h = std.num.max((uh - g) / 2i32, 1i32)
+    let right_x = ux + half_w + g
+    let right_w = std.num.max(ux + uw - right_x, 1i32)
+    let bot_y = uy + half_h + g
+    let bot_h = std.num.max(uy + uh - bot_y, 1i32)
+
+    let third_w = std.num.max((uw - g * 2i32) / 3i32, 1i32)
+    let mid_x = ux + third_w + g
+    let r3_x = mid_x + third_w + g
+    let r3_w = std.num.max(ux + uw - r3_x, 1i32)
+    let two3_left_w = std.num.max(third_w * 2i32 + g, 1i32)
+    let two3_right_w = std.num.max(ux + uw - mid_x, 1i32)
+
+    match z {
+        .LeftHalf => SnapRect { x: ux, y: uy, w: half_w, h: uh }
+        .RightHalf => SnapRect { x: right_x, y: uy, w: right_w, h: uh }
+        .TopHalf => SnapRect { x: ux, y: uy, w: uw, h: half_h }
+        .BottomHalf => SnapRect { x: ux, y: bot_y, w: uw, h: bot_h }
+        .TopLeft => SnapRect { x: ux, y: uy, w: half_w, h: half_h }
+        .TopRight => SnapRect { x: right_x, y: uy, w: right_w, h: half_h }
+        .BottomLeft => SnapRect { x: ux, y: bot_y, w: half_w, h: bot_h }
+        .BottomRight => SnapRect { x: right_x, y: bot_y, w: right_w, h: bot_h }
+        .Maximize => SnapRect { x: ux, y: uy, w: uw, h: uh }
+        .Center => {
+            let cw = std.num.max((uw * 68i32) / 100i32, 1i32)
+            let ch = std.num.max((uh * 76i32) / 100i32, 1i32)
+            SnapRect { x: ux + (uw - cw) / 2i32, y: uy + (uh - ch) / 2i32, w: cw, h: ch }
+        }
+        .LeftThird => SnapRect { x: ux, y: uy, w: third_w, h: uh }
+        .CenterThird => SnapRect { x: mid_x, y: uy, w: third_w, h: uh }
+        .RightThird => SnapRect { x: r3_x, y: uy, w: r3_w, h: uh }
+        .LeftTwoThirds => SnapRect { x: ux, y: uy, w: two3_left_w, h: uh }
+        .RightTwoThirds => SnapRect { x: mid_x, y: uy, w: two3_right_w, h: uh }
+    }
+}
+
+/// Returns a JSON array listing all 15 canonical snap zone names.
+pub fn all_zones_json() -> str {
+    "[\"LeftHalf\",\"RightHalf\",\"TopHalf\",\"BottomHalf\",\"TopLeft\",\"TopRight\",\"BottomLeft\",\"BottomRight\",\"Maximize\",\"Center\",\"LeftThird\",\"CenterThird\",\"RightThird\",\"LeftTwoThirds\",\"RightTwoThirds\"]"
+}
+
+test "all 15 canonical snap zones parse and clamp cleanly to DisplaySafeArea" {
+    let names: [str; 15] = [
+        "LeftHalf", "RightHalf", "TopHalf", "BottomHalf",
+        "TopLeft", "TopRight", "BottomLeft", "BottomRight",
+        "Maximize", "Center",
+        "LeftThird", "CenterThird", "RightThird",
+        "LeftTwoThirds", "RightTwoThirds",
+    ]
+    // Simulate a 1920x1080 screen with a broken 120px left strip and 40px top dead zone
+    let vp_w = 1920i32
+    let vp_h = 1080i32
+    let st = 40i32
+    let sr = 20i32
+    let sb = 36i32
+    let sl = 120i32
+    let gap = 8i32
+
+    for i in 0..15u64 {
+        let .Some(z) = parse_zone(names[i]) else { assert false; continue }
+        assert zone_name(z) == names[i]
+        let r = compute_zone_rect(z, vp_w, vp_h, st, sr, sb, sl, gap)
+        assert r.w > 0i32 && r.h > 0i32
+        // Must stay strictly inside DisplaySafeArea!
+        assert r.x >= sl + gap
+        assert r.y >= st + gap
+        assert r.x + r.w <= vp_w - sr - gap
+        assert r.y + r.h <= vp_h - sb - gap
+    }
+
+    // Verify kebab-case & snake_case aliases
+    assert parse_zone("left-two-thirds") is .Some(.LeftTwoThirds)
+    assert parse_zone("right_third") is .Some(.RightThird)
+    assert parse_zone("bottom-right") is .Some(.BottomRight)
+    assert parse_zone("unknown-zone") is .None
+
+    // Verify non-overlapping thirds partition the usable width cleanly
+    let l3 = compute_zone_rect(.LeftThird, vp_w, vp_h, st, sr, sb, sl, gap)
+    let c3 = compute_zone_rect(.CenterThird, vp_w, vp_h, st, sr, sb, sl, gap)
+    let r3 = compute_zone_rect(.RightThird, vp_w, vp_h, st, sr, sb, sl, gap)
+    assert l3.x + l3.w + gap == c3.x
+    assert c3.x + c3.w + gap == r3.x
+    assert r3.x + r3.w == vp_w - sr - gap
+
+    // Verify LeftTwoThirds + gap + RightThird == full usable width
+    let l23 = compute_zone_rect(.LeftTwoThirds, vp_w, vp_h, st, sr, sb, sl, gap)
+    assert l23.x + l23.w + gap == r3.x
+}

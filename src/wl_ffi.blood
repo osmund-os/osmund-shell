@@ -209,9 +209,18 @@ pub fn create_layer_surface(
                 min_h_pt: 0.0
             }
         }
-        let win = ui.Window.open_layer(w.to_f32(), h.to_f32(), title, .Dark, mode, opts)
-        host_h = win.detach()
+        if std.os.target() is .Linux {
+            let win = ui.Window.open_layer(w.to_f32(), h.to_f32(), title, .Dark, mode, opts)
+            host_h = win.detach()
+        }
+        if host_h == 0u64 {
+            // Non-Wayland hosts (Windows Win32/D3D12, macOS AppKit/Metal): open native FloatingPanel / OverlayHud window
+            let win = ui.Window.open(w.to_f32(), h.to_f32(), title, .Dark, mode)
+            host_h = win.detach()
+        }
         if host_h != 0u64 {
+            let nf_spec: [u8] = "Symbols Nerd Font Mono"
+            let _ = ui.WindowHost.font(host_h, ui.FACE_USER.to_u64(), nf_spec, 400u64)
             let dm: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
             if ui.WindowHost.window_display(host_h, mut dm) != 0u64 {
                 let d = dm[0u64]
@@ -332,14 +341,17 @@ pub fn set_input_region(rects_xywh: [i32], ctx: OssCtx, surface_id: u32, _passth
     }
 }
 
+pub fn is_headless(ctx: OssCtx) -> bool {
+    ctx.headless
+}
+
 pub fn set_buffer_scale(mut ctx: OssCtx, surface_id: u32, scale: i32) needs { ui.WindowHost } {
     let s = std.num.clamp(scale, 1i32, 4i32)
     for i in 0..ctx.surfaces.len() {
         if ctx.surfaces[i].id == surface_id {
             ctx.surfaces[i].scale = s
-            if !ctx.headless && ctx.surfaces[i].host != 0u64 {
-                let _ = ui.WindowHost.set_ui_scale(ctx.surfaces[i].host, (s * 1000i32).to_u64())
-            }
+            // Preserve the compositor's native fractional scale (wp_fractional_scale_v1, e.g. 1.25x)
+            // instead of overriding it with a coarse integer ui_scale.
             return
         }
     }
@@ -347,6 +359,24 @@ pub fn set_buffer_scale(mut ctx: OssCtx, surface_id: u32, scale: i32) needs { ui
 
 pub fn commit_frame(
     pixels: [u32],
+    mut ctx: OssCtx,
+    surface_id: u32,
+    width: i32,
+    height: i32,
+    dmg_x: i32,
+    dmg_y: i32,
+    dmg_w: i32,
+    dmg_h: i32,
+) -> i32 needs { ui.WindowHost } {
+    let no_runs: [ui.engine.TextRun] = []
+    let no_bytes: [u8] = []
+    commit_frame_with_text(pixels, no_runs, no_bytes, mut ctx, surface_id, width, height, dmg_x, dmg_y, dmg_w, dmg_h)
+}
+
+pub fn commit_frame_with_text(
+    pixels: [u32],
+    text_runs: [ui.engine.TextRun],
+    text_bytes: [u8],
     mut ctx: OssCtx,
     surface_id: u32,
     width: i32,
@@ -385,18 +415,18 @@ pub fn commit_frame(
                 }
             }
             let _ = ui.WindowHost.image(host_h, ctx.surfaces[i].img_id, ctx.surfaces[i].rgba_buf, width.to_u64(), height.to_u64())
-            let log_w = (width / std.num.max(ctx.surfaces[i].scale, 1i32)).to_f32()
-            let log_h = (height / std.num.max(ctx.surfaces[i].scale, 1i32)).to_f32()
+            // Always map the uploaded framebuffer 1:1 to the layer surface's exact logical bounds
+            // so fractional HiDPI (1.25x, 1.5x, 2x) spans 100% edge-to-edge without cutoff!
+            let log_w = std.num.max(ctx.surfaces[i].width, 1i32).to_f32()
+            let log_h = std.num.max(ctx.surfaces[i].height, 1i32).to_f32()
             let r = ui.Rect.new(0.0f32, 0.0f32, log_w, log_h)
             let imgs: [ui.engine.ImageInst; 1] = [ui.engine.image_inst(r, r, ui.ImageId { raw: ctx.surfaces[i].img_id.to_u32() }, 0u32, 1.0f32)]
             let no_q: [ui.engine.QuadInst] = []
             let no_t: [ui.engine.TriInst] = []
             let no_ic: [ui.engine.IconRun] = []
-            let no_r: [ui.engine.TextRun] = []
-            let no_b: [u8] = []
             let no_s: [ui.engine.StrokeInst] = []
             let no_c: [ui.engine.ClipRect] = []
-            let _ = ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, no_r, no_b, no_s, imgs, no_c, 0u64, 0u64)
+            let _ = ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, text_runs, text_bytes, no_s, imgs, no_c, 0u64, 0u64)
             return 0i32
         }
     }
@@ -409,7 +439,7 @@ pub fn fd(_ctx: OssCtx) -> i32 {
 
 pub fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 {
     if !ctx.headless && ctx.surfaces.len() > 0u64 {
-        return std.num.min(timeout_ms, 16i32)
+        return std.num.min(timeout_ms, 250i32)
     }
     timeout_ms
 }

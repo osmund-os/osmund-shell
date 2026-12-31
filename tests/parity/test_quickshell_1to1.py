@@ -117,7 +117,8 @@ ShellRoot {
         assert hdr_end > 0, "Invalid P6 PPM header"
         px = data[hdr_end + 5:]
         colors = set(px[i:i + 3] for i in range(0, min(len(px), 60000), 3))
-        assert len(colors) >= 2 and b"\x00\x00\x00" not in colors, f"Expected non-black rendered bar, got {colors}"
+        # Verify background (#040b1c), scarlet rect (#c8102e), AND rendered text (#f8fafc) pixels are all present!
+        assert len(colors) >= 3 and b"\xf8\xfa\xfc" in colors, f"Expected background + rect + rendered text pixels, got {colors}"
 
         # 2. Verify --headless --max-frames 8 exits cleanly without hanging
         r_mf = subprocess.run(

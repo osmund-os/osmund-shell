@@ -385,6 +385,8 @@ priv fn take_frame(path: str, had: u64) -> Option<(u64, Picture)> needs { std.sy
         if head.seq == had { return .None }
         let need = head.width.to_u64() * (if head.format == 0u32 { 4u64 } else { 3u64 })
         let raw = std.sys.Fs.read_exact_at(fd, head.from, head.row * (head.height.to_u64() - 1u64) + need)?
+        // The pixels are read before the number is looked at again, on every processor
+        std.sync.fence(.Acquire)
         // Two further on, the writer may have been in this place already
         let .Some(after) = read_head(std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?, st.len) else { return .None }
         if after.seq < head.seq || after.seq - head.seq >= 2u64 { return .None }

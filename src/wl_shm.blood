@@ -995,7 +995,7 @@ test "the screen's scale follows whatever was said last" {
 }
 
 /// A touch message: `head` is what comes before the place, which is `x` across.
-fn touch_words(head: [u32], x: u32) -> Vec<u8> {
+priv fn touch_words(head: [u32], x: u32) -> Vec<u8> {
     let v: Vec<u8> = Vec.with_capacity(32u64)
     for n in head { put_u32(mut v, n) }
     put_u32(mut v, x * 256u32)
@@ -1003,7 +1003,7 @@ fn touch_words(head: [u32], x: u32) -> Vec<u8> {
     move v
 }
 
-fn said_so_far(c: Client) -> str {
+priv fn said_so_far(c: Client) -> str {
     let s = std.bytes.Bytes.with_capacity(64u64)
     for i in c.input { s.push_str("${i.kind}@${i.x} ") }
     s.to_str() ?? ""

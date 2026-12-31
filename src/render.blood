@@ -1176,10 +1176,8 @@ priv fn paint_item(
         }
         .Image | .ScreencopyView => {
             if n.props.get_view(osmund_shell.intern.SYM_SOURCE) is .Some(sv) {
-                let src_s = osmund_shell.value.to_string(sv)
-                if !src_s.is_empty() && src_s != "undefined" && font_eng.load_image(src_s, cw, ch) {
-                    px_count += font_eng.blit_image(mut fb, fb_w, fb_h, src_s, lx, ly, cw, ch, op_f, eff_clip)
-                }
+                let _ = sv
+                px_count += font_eng.pictures.draw(mut fb, fb_w, fb_h, nid, n.picture, lx, ly, cw, ch, n.fill_mode, n.mirror, !n.no_cache, op_f, eff_clip)
             } else if n.kind == .ScreencopyView && col != 0u32 {
                 px_count += draw_rounded_rect(mut fb, fb_w, fb_h, lx, ly, cw, ch, n.radius * sf, col, 0i32, 0u32, eff_clip)
             }

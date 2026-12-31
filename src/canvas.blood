@@ -680,6 +680,24 @@ priv fn extract_xml_attr(tag: str, attr: str) -> Option<str> {
     .Some(rest[0u64..e].clone())
 }
 
+/// How big an SVG says it is; (0, 0) when it doesn't.
+pub fn svg_size(text: str) -> (f64, f64) {
+    let from: Option<u64> = try text.find("<svg")
+    let .Some(at) = from else { return (0.0, 0.0) }
+    let to: Option<u64> = try text[at..text.len()].find(">")
+    let tag = text[at..(at + (to ?? 0u64))].clone()
+    if extract_xml_attr(tag, "viewBox") is .Some(vb) {
+        let n: Vec<f64> = Vec.new()
+        for part in vb.replace(",", " ").split(" ") { if !part.is_empty() && (try std.num.parse_f64(part)) is .Ok(v) { n.push(v) } }
+        if n.len() == 4u64 && n[2u64] > 0.0 && n[3u64] > 0.0 { return (n[2u64], n[3u64]) }
+    }
+    let side = [0.0f64, 0.0]
+    for (k, name) in [(0u64, " width"), (1u64, " height")] {
+        if extract_xml_attr(tag, name) is .Some(v) { if (try std.num.parse_f64(v.replace("px", ""))) is .Ok(f) { side[k] = f } }
+    }
+    if side[0u64] > 0.0 && side[1u64] > 0.0 { (side[0u64], side[1u64]) } else { (0.0, 0.0) }
+}
+
 /// Draws `layer` over `dst`, each pixel as strong as the mask is bright there.
 priv fn blend_masked(mut dst: Vec<u32>, layer: [u32], mask: [u32]) {
     for i in 0..dst.len() {

@@ -8,14 +8,8 @@
 ///   (`osmund_shell.canvas.rasterize_svg`) with LRU-bounded caches
 namespace osmund_shell.font
 
-pub struct DecodedImage {
-    pub width: i32
-    pub height: i32
-    pub pixels: Vec<u32>
-}
-
 pub struct FontEngine {
-    priv images: Map<u64, DecodedImage>
+    pub pictures: osmund_shell.picture.Pictures
     priv metric_cache: Map<u64, i32>
     /// Widths the display host measured, and those still to ask it for. Without a host (`--headless`)
     /// widths are estimates and nothing is asked
@@ -52,7 +46,7 @@ pub struct WantedWidth {
 
 pub fn FontEngine.new() -> FontEngine {
     FontEngine {
-        images: Map.new()
+        pictures: osmund_shell.picture.Pictures.new()
         metric_cache: Map.new()
         live: false
         widths: Map.new()
@@ -69,12 +63,12 @@ pub fn FontEngine.new() -> FontEngine {
 /// Drops decoded PNG/SVG image caches (used on modular layout package switches
 /// and live hot-reloads so uninstalled layout assets do not linger in RAM).
 pub fn FontEngine.clear_asset_caches(mut fe: FontEngine) {
-    fe.images.clear()
+    fe.pictures.clear()
     fe.metric_cache.clear()
 }
 
 pub fn FontEngine.cached_image_count(fe: FontEngine) -> u64 {
-    fe.images.len()
+    fe.pictures.count()
 }
 
 @inline
@@ -418,7 +412,7 @@ pub fn FontEngine.break_lines(mut fe: FontEngine, family: str, px: i32, weight: 
 }
 
 @inline
-priv fn blend_aa(dst: u32, src_rgb: u32, alpha: u32) -> u32 {
+pub fn blend_aa(dst: u32, src_rgb: u32, alpha: u32) -> u32 {
     if alpha == 0u32 { return dst }
     if alpha >= 255u32 { return 0xFF000000u32 | (src_rgb & 0x00FFFFFFu32) }
     let inv = 255u32 - alpha
@@ -504,120 +498,6 @@ pub fn FontEngine.draw_text_aa(
             }
         }
         pen += step
-    }
-    painted
-}
-
-priv fn image_key(source: str, w: i32, h: i32) -> u64 {
-    let tag = if source.ends_with(".svg") || source.ends_with(".SVG") { "${source}@${w}x${h}" } else { source }
-    fnv1a_str(tag)
-}
-
-/// Box-shrinks an image to (dw, dh) by averaging each destination pixel's source block.
-priv fn shrink(src: [u32], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity((dw * dh).to_u64())
-    for y in 0..dh {
-        let y0 = y * sh / dh
-        let y1 = std.num.max(y0 + 1i32, (y + 1i32) * sh / dh)
-        for x in 0..dw {
-            let x0 = x * sw / dw
-            let x1 = std.num.max(x0 + 1i32, (x + 1i32) * sw / dw)
-            let a = 0u32; let r = 0u32; let g = 0u32; let b = 0u32
-            for yy in y0..y1 {
-                for xx in x0..x1 {
-                    let v = src[(yy * sw + xx).to_u64()]
-                    let va = v >> 24u32
-                    a += va
-                    r += ((v >> 16u32) & 255u32) * va / 16u32
-                    g += ((v >> 8u32) & 255u32) * va / 16u32
-                    b += (v & 255u32) * va / 16u32
-                }
-            }
-            if a < 16u32 { out.push(0u32); continue }
-            let n = ((y1 - y0) * (x1 - x0)).to_u32()
-            let k = a / 16u32
-            out.push((a / n << 24u32) | (std.num.min(r / k, 255u32) << 16u32) | (std.num.min(g / k, 255u32) << 8u32) | std.num.min(b / k, 255u32))
-        }
-    }
-    out
-}
-
-/// Gets a PNG or SVG file ready to draw at `(target_w, target_h)` using 100% pure Bloodlang decoders.
-pub fn FontEngine.load_image(mut fe: FontEngine, raw_source: str, target_w: i32, target_h: i32) -> bool needs { std.sys.Fs } {
-    if raw_source.is_empty() { return false }
-    let k = image_key(raw_source, target_w, target_h)
-    if fe.images.get_view(k) is .Some(img) { return img.width > 0i32 }
-    let clean = if raw_source.starts_with("file://") { raw_source[7u64..raw_source.len()].clone() } else { raw_source.clone() }
-    let w = std.num.clamp(if target_w > 0i32 { target_w } else { 32i32 }, 1i32, 1024i32)
-    let h = std.num.clamp(if target_h > 0i32 { target_h } else { 32i32 }, 1i32, 1024i32)
-    let img = DecodedImage { width: 0i32, height: 0i32, pixels: Vec.new() }
-    if clean.ends_with(".svg") || clean.ends_with(".SVG") {
-        let text: Option<str> = try std.sys.Fs.read_text(clean)
-        if move text is .Some(t) {
-            img = DecodedImage { width: w, height: h, pixels: osmund_shell.canvas.rasterize_svg(t, w, h, 0xFFE6EDF3u32) }
-        }
-    } else if clean.ends_with(".png") || clean.ends_with(".PNG") {
-        let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(clean)
-        if move bytes_opt is .Some(bs) {
-            if osmund_shell.png.decode_png(bs) is .Some(dec) {
-                img = if w < dec.width && h < dec.height {
-                    DecodedImage { width: w, height: h, pixels: shrink(dec.pixels, dec.width, dec.height, w, h) }
-                } else {
-                    DecodedImage { width: dec.width, height: dec.height, pixels: move dec.pixels }
-                }
-            }
-        }
-    }
-    let ok = img.width > 0i32
-    if fe.images.len() > 512u64 { fe.images.clear() }
-    fe.images.insert(k, move img)
-    ok
-}
-
-/// Blits a previously cached image scaled cleanly into `(x, y, w, h)`.
-pub fn FontEngine.blit_image(
-    fe: FontEngine,
-    mut fb: [u32],
-    fb_w: i32,
-    fb_h: i32,
-    raw_source: str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    opacity_u8: u32,
-    clip: osmund_shell.layout.Rect,
-) -> u64 {
-    if w <= 0i32 || h <= 0i32 || opacity_u8 == 0u32 { return 0u64 }
-    let .Some(img) = fe.images.get_view(image_key(raw_source, w, h)) else { return 0u64 }
-    if img.width <= 0i32 || img.height <= 0i32 || img.pixels.len() == 0u64 { return 0u64 }
-
-    let x0 = std.num.max(std.num.max(x, 0i32), clip.x)
-    let y0 = std.num.max(std.num.max(y, 0i32), clip.y)
-    let x1 = std.num.min(std.num.min(x + w, fb_w), clip.x + clip.w)
-    let y1 = std.num.min(std.num.min(y + h, fb_h), clip.y + clip.h)
-    if x1 <= x0 || y1 <= y0 { return 0u64 }
-
-    let w_u = fb_w.to_u64()
-    let sw = img.width.to_u64()
-    let sh = img.height.to_u64()
-    let painted: u64 = 0u64
-    for py in y0..y1 {
-        let sy = (((py - y).to_u64() * sh) / h.to_u64())
-        if sy >= sh { continue }
-        let srow = sy * sw
-        let drow = py.to_u64() * w_u
-        for px in x0..x1 {
-            let sx = (((px - x).to_u64() * sw) / w.to_u64())
-            if sx >= sw { continue }
-            let sp = img.pixels[srow + sx]
-            let sp_a = (sp >> 24u32) & 0xFFu32
-            let sa = if opacity_u8 >= 255u32 { sp_a } else { (sp_a * opacity_u8 + 127u32) / 255u32 }
-            if sa == 0u32 { continue }
-            let di = drow + px.to_u64()
-            fb[di] = blend_aa(fb[di], sp, sa)
-            painted += 1u64
-        }
     }
     painted
 }

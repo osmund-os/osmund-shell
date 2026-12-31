@@ -82,6 +82,8 @@ pub struct ShellRuntime {
     pub ipc_silent: bool
     /// A picture didn't reach the screen
     pub unsent: bool
+    /// A live picture is on the screen
+    pub live: bool
     /// What `list` says about this shell
     pub instance_info: str
     pub ai_mcp_enabled: bool
@@ -138,6 +140,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         ai_mcp_enabled: false
         ipc_silent: false
         unsent: false
+        live: false
         instance_info: ""
         ai_model_name: ""
         parse_us: 0u64
@@ -899,7 +902,8 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
 pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
     if rt.eng.moving() || rt.unsent { return 8i32 }
     let best: u64 = rt.idle_ms
-    if rt.told != 0u32 { best = 120u64 }
+    if rt.live { best = 16u64 }
+    if rt.told != 0u32 { best = std.num.min(best, 120u64) }
     if rt.unheard { best = std.num.min(best, 30u64) }
     for i in 0..rt.eng.timers.len() {
         if !rt.eng.timers[i].running { continue }
@@ -915,6 +919,25 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
         }
     }
     std.num.clamp(best, 1u64, 60_000u64).to_i32()
+}
+
+/// Takes new pictures for the live Images on the screen (`picture.blood`).
+pub fn ShellRuntime.poll_frames(mut rt: ShellRuntime, now_ms: u64) needs { std.sys.Fs } {
+    rt.live = false
+    rt.eng.sort_kinds()
+    for at in 0..rt.eng.kinds.pictures.len() {
+        let id = rt.eng.kinds.pictures[at]
+        let i = id.to_u64()
+        if !osmund_shell.picture.is_live(rt.eng.nodes[i].picture) || !rt.eng.nodes[i].computed_visible || !rt.eng.nodes[i].alive { continue }
+        rt.live = true
+        if rt.font_eng.pictures.look(id, rt.eng.nodes[i].picture, now_ms) {
+            rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
+            rt.eng.damage_dirty = true
+        }
+        let stale = rt.font_eng.pictures.is_stale(id, now_ms)
+        rt.eng.set_prop(id, "stale", .Bool { v: stale })
+    }
+    if rt.eng.dirty_queue.len() > 0u64 { rt.eng.flush_bindings() }
 }
 
 /// Fires due `Timer` nodes based on monotonic millisecond clock.
@@ -1699,6 +1722,7 @@ pub fn ShellRuntime.present_wayland(
             }
         }
     }
+    rt.font_eng.pictures.tidy(rt.eng.nodes)
     // Drawing asked for widths nobody had measured yet: draw once more when they are
     if rt.font_eng.wants.len() > 0u64 && rt.surfaces.len() > 0u64 { rt.eng.layout_dirty = true }
 }

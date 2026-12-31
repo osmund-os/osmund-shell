@@ -9,6 +9,7 @@ OSMUND_TEST_SCALE=1.25 runs it on a screen with that scale.
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,17 @@ def box(env, colour=(200, 16, 46)):
         if first >= 0:
             rows.append((y, first // 3, (row.rfind(red) + 3) // 3))
     return (min(r[1] for r in rows), rows[0][0], max(r[2] for r in rows), rows[-1][0] + 1) if rows else None
+
+
+def is_sharp(env):
+    """Whether the card's left edge goes from see-through to red in one pixel."""
+    at = box(env)
+    if not at:
+        return False
+    ppm = subprocess.run(["grim", "-t", "ppm", "-"], env=env, check=True, capture_output=True).stdout
+    size, px = ppm.split(b"\n", 3)[1], ppm.split(b"\n", 3)[3]
+    i = ((at[1] + at[3]) // 2 * int(size.split()[0]) + at[0]) * 3
+    return px[i:i + 3] == bytes((200, 16, 46)) and px[i - 3] < 60
 
 
 def is_at(got, want):
@@ -190,6 +202,26 @@ def run(prog=OSMUND_BIN):
             time.sleep(5)
             used = cpu_ms() - before
             assert used < 150, f"{used} ms of CPU in 5 idle seconds"
+            # The screen changes its scale while the shell runs: it is drawn anew, not stretched
+            if direct:
+                show_overlay(prog, qml, env, "true")
+                sig = next(d for d in os.listdir(os.path.join(tmp, "hypr")) if d.startswith("osmund_wm"))
+                for scale in (2, SCALE):
+                    with socket.socket(socket.AF_UNIX) as wm:
+                        wm.connect(os.path.join(tmp, "hypr", sig, ".socket.sock"))
+                        wm.sendall(f"keyword monitor ,1920x1080@60,0x0,{scale}".encode())
+                        assert wm.recv(64) == b"ok"
+                    # osmund-wm tells open windows only when they next draw, and new ones at once
+                    ipc("tip", "false")
+                    ipc("tip", "true")
+                    end = time.time() + 15
+                    while not is_sharp(env):
+                        assert time.time() < end, f"still drawn for the old scale after a change to {scale}"
+                        time.sleep(0.2)
+                show_overlay(prog, qml, env, "false")
+                ipc("tip", "false")
+                while box(env):
+                    assert time.time() < end + 15, "the overlay stayed up"
             # The last frame of an animation is the one the compositor turns down most easily
             card_w, card_y = min(640, WIDTH - 40), round(HEIGHT * 0.4)
             card_x = round((WIDTH - card_w) / 2)

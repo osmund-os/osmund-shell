@@ -723,6 +723,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             if wait_ms < 0i32 { break }
             if wait_ms > 0i32 { wake.sleep(wait_ms) }
             if osmund_shell.wl_ffi.read(mut ctx) < 0i32 { break }
+            // The clock can be set after the shell started: a phone starts in 1970 until it hears the time
+            rt.eng.wall_off_ms = std.sys.Clock.wall().ns / 1_000_000i64 - (std.perf.now_ns() / 1_000_000u64).to_i64()
             // Whatever starts to move now starts now, not when the shell last woke
             rt.eng.now_ms = std.perf.now_ns() / 1_000_000u64
 
@@ -733,6 +735,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let ev = osmund_shell.wl_ffi.empty_event()
             while osmund_shell.wl_ffi.poll_event(mut ctx, mut ev) > 0i32 {
                 if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
+                    std.sys.Stdio.eprintln("osmund-shell: the compositor closed window ${ev.surface_id}")
                     rt.running = false
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_ENTER || ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
                     let (ox, oy) = rt.surface_origin(ev.surface_id)
@@ -851,6 +854,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             }
         }
 
+        let ended = osmund_shell.wl_ffi.why_ended(ctx)
+        if !ended.is_empty() { std.sys.Stdio.eprintln("osmund-shell: display closed: $ended") }
         if opts.stats_json {
             let rss = std.perf.rss_bytes() ?? 0u64
             let peak_rss = std.perf.peak_rss_bytes() ?? 0u64

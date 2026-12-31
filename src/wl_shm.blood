@@ -100,6 +100,8 @@ pub struct Client {
     x: i32
     y: i32
     pub broken: bool
+    /// What the compositor said when it hung up
+    pub refused: str
 }
 
 fn put_u32(mut v: Vec<u8>, n: u32) {
@@ -179,6 +181,7 @@ pub fn Client.open(path: str) -> Option<Client> needs { Kernel, std.sys.Unix, st
         width: 0i32, height: 0i32, scale: 1i32, synced: 0u32
         windows: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, over: 0u32, x: 0i32, y: 0i32
         broken: note_at < 0i64
+        refused: ""
     }
     c.ask(DISPLAY, 1u32, [REGISTRY])
     c.round_trip()
@@ -253,7 +256,13 @@ fn Client.say(mut c: Client, kind: u32, window: u32) {
 
 fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8]) {
     if object == DISPLAY {
-        if op == 0u32 { c.broken = true }
+        if op == 0u32 {
+            // object, code, and what it was unhappy about
+            let len = std.num.min(get_u32(d, 8u64).to_u64(), d.len())
+            let why = if len > 1u64 && 12u64 + len <= d.len() { std.text.from_utf8_slice(d[12u64..(12u64 + len - 1u64)]) ?? "" } else { "" }
+            c.refused = "object ${get_u32(d, 0u64)}, code ${get_u32(d, 4u64)}: $why"
+            c.broken = true
+        }
         return
     }
     if object == REGISTRY {

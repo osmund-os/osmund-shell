@@ -199,6 +199,19 @@ pub fn ValueHeap.obj_get(h: ValueHeap, obj_id: u32, key: str) -> QmlVal {
     QmlVal.Undefined
 }
 
+pub fn ValueHeap.obj_delete(mut h: ValueHeap, obj_id: u32, key: str) {
+    let i = obj_id.to_u64()
+    if i >= h.objects.len() || !h.objects[i].contains(key) { return }
+    // Taking one out of a map would move the last into its place; a script counts on their order
+    let old = std.mem.replace(mut h.objects[i], Map.new())
+    let vals = old.values_view()
+    let at = 0u64
+    for k in old.keys_view() {
+        if k != key { h.objects[i].insert(k.clone(), vals[at].clone()) }
+        at += 1u64
+    }
+}
+
 pub fn ValueHeap.obj_has(h: ValueHeap, obj_id: u32, key: str) -> bool {
     let i = obj_id.to_u64()
     if i < h.objects.len() {

@@ -131,6 +131,7 @@ def run(prog=OSMUND_BIN):
                 return subprocess.run([prog, "-p", qml, "ipc", "call", "t", *a], env=env, capture_output=True, text=True, timeout=20).stdout.strip()
 
             assert ipc("reads") == "dock,Files,1,true,true,26,1,41,6,10", ipc("reads")
+            direct = env.get("OSMUND_SHELL_DISPLAY") == "direct"
             for x, want in ((26, (886, 1014, 946, 1034)), (100, (960, 1014, 1020, 1034))):
                 ipc("tipTo", str(x))
                 ipc("tip", "true")
@@ -138,9 +139,12 @@ def run(prog=OSMUND_BIN):
                 while box(env, (34, 197, 94)) != want:
                     assert time.time() < end, f"the popup is at {box(env, (34, 197, 94))}, not {want}"
                     time.sleep(0.1)
+                if direct:  # an open popup follows its anchor
+                    continue
                 ipc("tip", "false")
                 while box(env, (34, 197, 94)):
                     assert time.time() < end, "the popup stayed up"
+            ipc("tip", "false")
             # The last frame of an animation is the one the compositor turns down most easily
             # (Not with Quickshell: osmund-wm's stray wl_callback event ends its connection when an overlay closes)
             for _ in range(5 if prog == OSMUND_BIN else 0):

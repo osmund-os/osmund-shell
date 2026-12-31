@@ -2,7 +2,7 @@
 ///
 /// The shell already draws every pixel itself. This shares them through memory (`wl_shm`) instead of
 /// sending them through a graphics library, so a screen without a graphics driver stays quick, and
-/// touches arrive as touches. Meant for phones: one screen, layer windows, no hardware keyboard.
+/// touches arrive as touches. One screen and layer windows for now.
 ///
 /// Passing a file to the compositor needs a message that points at other memory. That message is
 /// built in a small file the kernel has mapped, by writing to the file, so no pointer is ever used here.
@@ -15,17 +15,18 @@ pub extern service Kernel {
     fn named(nr: i64, ...@ptr name: [u8], flags: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn write_bytes(nr: i64, ...fd: i64, @ptr from: [u8], count: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn put_bytes(nr: i64, ...fd: i64, @ptr from: [u8], count: i64, at: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn get_bytes(nr: i64, ...fd: i64, @ptr mut to: [u8], count: i64, at: i64) -> i64 fails { std.os.Errno } = "syscall"
     fn put_pixels(nr: i64, ...fd: i64, @ptr from: [u32], count: i64, at: i64) -> i64 fails { std.os.Errno } = "syscall"
 }
 
 /// Linux numbers its calls differently on each processor.
 @derive(Copy)
-struct Calls { write: i64, pwrite: i64, mmap: i64, close: i64, sendmsg: i64, memfd: i64, truncate: i64 }
+struct Calls { write: i64, pread: i64, recvmsg: i64, pwrite: i64, mmap: i64, close: i64, sendmsg: i64, memfd: i64, truncate: i64 }
 
 fn calls(arch: std.os.CpuArch) -> Calls {
     match arch {
-        .Aarch64 => Calls { write: 64i64, pwrite: 68i64, mmap: 222i64, close: 57i64, sendmsg: 211i64, memfd: 279i64, truncate: 46i64 }
-        .X86_64 => Calls { write: 1i64, pwrite: 18i64, mmap: 9i64, close: 3i64, sendmsg: 46i64, memfd: 319i64, truncate: 77i64 }
+        .Aarch64 => Calls { write: 64i64, pread: 67i64, recvmsg: 212i64, pwrite: 68i64, mmap: 222i64, close: 57i64, sendmsg: 211i64, memfd: 279i64, truncate: 46i64 }
+        .X86_64 => Calls { write: 1i64, pread: 17i64, recvmsg: 47i64, pwrite: 18i64, mmap: 9i64, close: 3i64, sendmsg: 46i64, memfd: 319i64, truncate: 77i64 }
     }
 }
 
@@ -64,12 +65,23 @@ pub struct Input {
     pub window: u32
     pub x: i32
     pub y: i32
+    /// The mouse button, or for `KEY` the keysym; how far for `WHEEL`
+    pub what: u32
+    /// For `KEY`: the character it types, and Qt's modifier flags
+    pub letter: u32
+    pub mods: i32
 }
 pub const MOVE: u32 = 1u32
 pub const DOWN: u32 = 2u32
 pub const UP: u32 = 3u32
 pub const LEAVE: u32 = 4u32
 pub const CLOSED: u32 = 5u32
+pub const WHEEL: u32 = 6u32
+pub const KEY: u32 = 7u32
+
+/// What fits in one reading, and where in the mail page it goes
+const MAIL: u64 = 4096u64
+const MAIL_ROOM: u64 = 65536u64
 
 pub struct Client {
     pub fd: i32
@@ -77,6 +89,10 @@ pub struct Client {
     /// A page the kernel can read, for the message that carries a file
     note_fd: i64
     note_at: i64
+    /// Pages the kernel can write to, for messages from the compositor and the files they carry
+    mail_fd: i64
+    mail_at: i64
+    files: Vec<i64>
     out: Vec<u8>
     inbox: Vec<u8>
     next: u32
@@ -88,6 +104,15 @@ pub struct Client {
     touch: u32
     pointer: u32
     caps: u32
+    keys: u32
+    pub keyboard: osmund_shell.keyboard.Keyboard
+    keys_window: u32
+    /// Draws the arrow: wp_cursor_shape
+    shapes: u32
+    shapes_from: u32
+    shape: u32
+    entered: u32
+    clicks: i32
     pub width: i32
     pub height: i32
     pub scale: i32
@@ -153,8 +178,20 @@ pub fn Client.flush(mut c: Client) needs { Kernel, std.sys.Clock } {
     c.out.clear()
 }
 
+/// A file in memory that the kernel has mapped too: what is written to one can be read in the other.
+fn shared_pages(nr: Calls, size: i64, access: i64) -> (i64, i64) needs { Kernel } {
+    let name: [u8] = "osmund-note\0"
+    let fd: i64 = try { Kernel.named(nr.memfd, name, 1i64)? } catch { _ => -1i64 }
+    if fd < 0i64 { return (-1i64, -1i64) }
+    let at: i64 = try {
+        let _ = Kernel.call2(nr.truncate, fd, size)?
+        Kernel.call6(nr.mmap, 0i64, size, access, 1i64, fd, 0i64)?
+    } catch { _ => -1i64 }
+    (fd, at)
+}
+
 /// Connects to the compositor at `path`. `.None` when there is none, or it can't show a phone's windows.
-pub fn Client.open(path: str) -> Option<Client> needs { Kernel, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+pub fn Client.open(path: str) -> Option<Client> needs { Kernel, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
     let arch = std.os.host_arch_raw() ?? std.os.CpuArch.X86_64
     let nr = calls(arch)
     let fd: i32 = try {
@@ -164,23 +201,16 @@ pub fn Client.open(path: str) -> Option<Client> needs { Kernel, std.sys.Unix, st
         std.os.into_raw(move s)
     } catch { _ => -1i32 }
     if fd < 0i32 { return .None }
-    let name: [u8] = "osmund-note\0"
-    let note_fd: i64 = try { Kernel.named(nr.memfd, name, 1i64)? } catch { _ => -1i64 }
-    let note_at: i64 = -1i64
-    if note_fd >= 0i64 {
-        note_at = try {
-            let _ = Kernel.call2(nr.truncate, note_fd, 4096i64)?
-            // Read by the kernel, shared with the file
-            Kernel.call6(nr.mmap, 0i64, 4096i64, 1i64, 1i64, note_fd, 0i64)?
-        } catch { _ => -1i64 }
-    }
+    let (note_fd, note_at) = shared_pages(nr, 4096i64, 1i64)
+    let (mail_fd, mail_at) = shared_pages(nr, (MAIL + MAIL_ROOM).to_i64(), 3i64)
     let c = Client {
-        fd, nr, note_fd, note_at
+        fd, nr, note_fd, note_at, mail_fd, mail_at, files: Vec.new()
+        keys: 0u32, keyboard: osmund_shell.keyboard.Keyboard.new(), keys_window: 0u32, shapes: 0u32, shapes_from: 0u32, shape: 0u32, entered: 0u32, clicks: 0i32
         out: Vec.with_capacity(1024u64), inbox: Vec.with_capacity(4096u64), next: 3u32
         compositor: 0u32, shm: 0u32, shell: 0u32, seat: 0u32, output: 0u32, touch: 0u32, pointer: 0u32, caps: 0u32
         width: 0i32, height: 0i32, scale: 1i32, synced: 0u32
         windows: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, over: 0u32, x: 0i32, y: 0i32
-        broken: note_at < 0i64
+        broken: note_at < 0i64 || mail_at < 0i64
         refused: ""
     }
     c.ask(DISPLAY, 1u32, [REGISTRY])
@@ -194,7 +224,12 @@ pub fn Client.open(path: str) -> Option<Client> needs { Kernel, std.sys.Unix, st
     .Some(c)
 }
 
-pub fn Client.close(mut c: Client) needs { Kernel } {
+pub fn Client.close(mut c: Client) needs { Kernel, osmund_shell.keyboard.Xkb } {
+    c.keyboard.close()
+    for f in c.files { shut(c.nr, f) }
+    c.files.clear()
+    if c.mail_fd >= 0i64 { shut(c.nr, c.mail_fd) }
+    c.mail_fd = -1i64
     for w in 0..c.windows.len() {
         for b in 0..c.windows[w].buffers.len() { shut(c.nr, c.windows[w].buffers[b].fd) }
     }
@@ -209,7 +244,7 @@ pub fn Client.close(mut c: Client) needs { Kernel } {
 fn shut(nr: Calls, fd: i64) needs { Kernel } { try { let _ = Kernel.call2(nr.close, fd, 0i64)? } catch { _ => {} } }
 
 /// Waits until the compositor has answered everything sent so far.
-fn Client.round_trip(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock } {
+fn Client.round_trip(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
     let id = c.new_id()
     c.ask(DISPLAY, 0u32, [id])
     c.flush()
@@ -221,16 +256,51 @@ fn Client.round_trip(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock }
     if c.synced != id { c.broken = true }
 }
 
-/// Takes in everything the compositor has sent.
-pub fn Client.read(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock } {
-    let buf: [u8; 4096] = [0u8; 4096]
-    while !c.broken {
-        let n: i64 = try { std.sys.read_raw(c.fd, mut buf)?.to_i64() } catch { e => { if e.code == EAGAIN { 0i64 } else { -1i64 } } }
-        if n < 0i64 { c.broken = true }
-        if n <= 0i64 { break }
-        for i in 0..n.to_u64() { c.inbox.push(buf[i]) }
-        if n < 4096i64 { break }
+/// One reading from the socket. Files come beside the bytes, which only a message with room for them gets.
+fn Client.take_mail(mut c: Client) -> i64 needs { Kernel } {
+    let at = c.mail_at.to_u64()
+    let head: Vec<u8> = Vec.with_capacity(80u64)
+    // msghdr: no address, one buffer (described at 64), 256 bytes for files at 128
+    put_u64(mut head, 0u64); put_u64(mut head, 0u64)
+    put_u64(mut head, at + 64u64); put_u64(mut head, 1u64)
+    put_u64(mut head, at + 128u64); put_u64(mut head, 256u64)
+    put_u64(mut head, 0u64); put_u64(mut head, 0u64)
+    put_u64(mut head, at + MAIL); put_u64(mut head, MAIL_ROOM)
+    let n: i64 = try {
+        let _ = Kernel.put_bytes(c.nr.pwrite, c.mail_fd, head, head.len().to_i64(), 0i64)?
+        // Don't wait, and keep what comes from the programs the shell starts
+        Kernel.call3(c.nr.recvmsg, c.fd.to_i64(), c.mail_at, 0x4000_0040i64)?
+    } catch { e => { if e.code == EAGAIN { return 0i64 }; -1i64 } }
+    // Nothing at all means the compositor is gone
+    if n <= 0i64 { return -1i64 }
+    let side: [u8; 384] = [0u8; 384]
+    try { let _ = Kernel.get_bytes(c.nr.pread, c.mail_fd, mut side, 384i64, 0i64)? } catch { _ => {} }
+    let used = std.num.min(get_u32(side, 40u64).to_u64(), 256u64)
+    let p = 0u64
+    while p + 16u64 <= used {
+        let len = get_u32(side, 128u64 + p).to_u64()
+        if len < 16u64 || p + len > used { break }
+        if get_u32(side, 136u64 + p) == 1u32 && get_u32(side, 140u64 + p) == 1u32 {
+            let f = 16u64
+            while f + 4u64 <= len { c.files.push(get_i32(side, 128u64 + p + f).to_i64()); f += 4u64 }
+        }
+        p += (len + 7u64) / 8u64 * 8u64
     }
+    let body: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    let got: i64 = try { Kernel.get_bytes(c.nr.pread, c.mail_fd, mut body, n, MAIL.to_i64())? } catch { _ => -1i64 }
+    if got != n { return -1i64 }
+    for b in body { c.inbox.push(b) }
+    n
+}
+
+/// Takes in everything the compositor has sent.
+pub fn Client.read(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
+    while !c.broken {
+        let n = c.take_mail()
+        if n < 0i64 { c.broken = true }
+        if n < MAIL_ROOM.to_i64() { break }
+    }
+    let now = std.perf.now_ns() / 1_000_000u64
     let data = std.mem.replace(mut c.inbox, Vec.with_capacity(4096u64))
     let d: [u8] = data
     let at = 0u64
@@ -238,10 +308,11 @@ pub fn Client.read(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock } {
         let size = (get_u32(d, at + 4u64) >> 16u32).to_u64()
         if size < 8u64 { c.broken = true; break }
         if at + size > d.len() { break }
-        c.hear(get_u32(d, at), get_u32(d, at + 4u64) & 0xFFFFu32, d[(at + 8u64)..(at + size)])
+        c.hear(get_u32(d, at), get_u32(d, at + 4u64) & 0xFFFFu32, d[(at + 8u64)..(at + size)], now)
         at += size
     }
     for i in at..d.len() { c.inbox.push(d[i]) }
+    if c.keyboard.again(now) is .Some(p) { c.say_key(p) }
     if c.out.len() > 0u64 { c.flush() }
 }
 
@@ -251,10 +322,48 @@ fn Client.window_of(c: Client, surface: u32) -> u32 {
 }
 
 fn Client.say(mut c: Client, kind: u32, window: u32) {
-    if window != 0u32 { c.input.push(Input { kind, window, x: c.x, y: c.y }) }
+    if window != 0u32 { c.input.push(Input { kind, window, x: c.x, y: c.y, what: 0x110u32, letter: 0u32, mods: 0i32 }) }
 }
 
-fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8]) {
+fn Client.say_key(mut c: Client, p: osmund_shell.keyboard.Press) {
+    c.input.push(Input { kind: KEY, window: c.keys_window, x: 0i32, y: 0i32, what: p.sym, letter: p.letter, mods: p.mods })
+}
+
+fn Client.hear_keyboard(mut c: Client, op: u32, d: [u8], now: u64) needs { Kernel, osmund_shell.keyboard.Xkb } {
+    if op == 0u32 {
+        // The keymap comes as a file: whatever is wrong with it, that has to be closed
+        let f: Option<i64> = try c.files.remove(0u64)
+        if f is .Some(fd) {
+            let size = std.num.min(get_u32(d, 4u64).to_u64(), 4_194_304u64)
+            let text: Vec<u8> = Vec.filled(size, 0u8)
+            let got: i64 = try { Kernel.get_bytes(c.nr.pread, fd, mut text, size.to_i64(), 0i64)? } catch { _ => 0i64 }
+            shut(c.nr, fd)
+            if get_u32(d, 0u64) == 1u32 && got > 0i64 {
+                // Up to its own end, which may come before the file's
+                let end = 0u64
+                while end < got.to_u64() && text[end] != 0u8 { end += 1u64 }
+                text.truncate(end)
+                text.push(0u8)
+                let _ = c.keyboard.learn(text)
+            }
+        }
+    } else if op == 1u32 { c.keys_window = c.window_of(get_u32(d, 4u64)) }
+    else if op == 2u32 { c.keyboard.let_go(); c.keys_window = 0u32 }
+    else if op == 3u32 {
+        let code = get_u32(d, 8u64)
+        if get_u32(d, 12u64) == 0u32 { c.keyboard.release(code) }
+        else if c.keyboard.press(code, now) is .Some(p) { c.say_key(p) }
+    } else if op == 4u32 { c.keyboard.modifiers(get_u32(d, 4u64), get_u32(d, 8u64), get_u32(d, 12u64), get_u32(d, 16u64)) }
+    else if op == 5u32 { c.keyboard.pace(get_i32(d, 0u64), get_i32(d, 4u64)) }
+}
+
+/// The arrow, hand or bar over a window (`wp_cursor_shape`'s numbers).
+pub fn Client.set_shape(mut c: Client, shape: u32) {
+    c.shape = shape
+    if c.shapes != 0u32 && c.pointer != 0u32 && c.over != 0u32 { let at = c.entered; c.ask(c.shapes, 1u32, [at, shape]) }
+}
+
+fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { Kernel, osmund_shell.keyboard.Xkb } {
     if object == DISPLAY {
         if op == 0u32 {
             // object, code, and what it was unhappy about
@@ -275,6 +384,7 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8]) {
         if kind == "wl_compositor" { c.compositor = c.bind(name, kind, has, 4u32) }
         else if kind == "wl_shm" { c.shm = c.bind(name, kind, has, 1u32) }
         else if kind == "zwlr_layer_shell_v1" { c.shell = c.bind(name, kind, has, 3u32) }
+        else if kind == "wp_cursor_shape_manager_v1" { c.shapes_from = c.bind(name, kind, has, 1u32) }
         else if kind == "wl_seat" && c.seat == 0u32 { c.seat = c.bind(name, kind, has, 5u32) }
         else if kind == "wl_output" && c.output == 0u32 { c.output = c.bind(name, kind, has, 2u32) }
         return
@@ -289,10 +399,12 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8]) {
         c.caps = get_u32(d, 0u64)
         if (c.caps & 4u32) != 0u32 && c.touch == 0u32 { let id = c.new_id(); c.touch = id; c.ask(c.seat, 2u32, [id]) }
         if (c.caps & 1u32) != 0u32 && c.pointer == 0u32 { let id = c.new_id(); c.pointer = id; c.ask(c.seat, 0u32, [id]) }
+        if (c.caps & 2u32) != 0u32 && c.keys == 0u32 { let id = c.new_id(); c.keys = id; c.ask(c.seat, 1u32, [id]) }
         return
     }
     if object == c.touch && object != 0u32 { c.hear_touch(op, d); return }
     if object == c.pointer && object != 0u32 { c.hear_pointer(op, d); return }
+    if object == c.keys && object != 0u32 { c.hear_keyboard(op, d, now); return }
     for i in 0..c.windows.len() {
         if c.windows[i].layer == object {
             if op == 1u32 { let id = c.windows[i].id; c.say(CLOSED, id); return }
@@ -365,8 +477,14 @@ fn Client.hear_pointer(mut c: Client, op: u32, d: [u8]) {
         c.over = c.window_of(get_u32(d, 4u64))
         c.x = get_i32(d, 8u64) / 256i32
         c.y = get_i32(d, 12u64) / 256i32
-        // No arrow over a phone's screens
-        c.ask(c.pointer, 0u32, [get_u32(d, 0u64), 0u32, 0u32, 0u32])
+        c.entered = get_u32(d, 0u64)
+        if (c.caps & 6u32) == 4u32 {
+            // No arrow over a phone's screens
+            c.ask(c.pointer, 0u32, [c.entered, 0u32, 0u32, 0u32])
+        } else {
+            if c.shapes == 0u32 && c.shapes_from != 0u32 { let id = c.new_id(); c.shapes = id; c.ask(c.shapes_from, 1u32, [id, c.pointer]) }
+            c.set_shape(1u32)
+        }
         let w = c.over
         c.say(MOVE, w)
     } else if op == 1u32 { let w = c.over; c.say(LEAVE, w); c.over = 0u32 }
@@ -375,9 +493,22 @@ fn Client.hear_pointer(mut c: Client, op: u32, d: [u8]) {
         c.y = get_i32(d, 8u64) / 256i32
         let w = c.over
         c.say(MOVE, w)
-    } else if op == 3u32 && get_u32(d, 8u64) == 0x110u32 {
+    } else if op == 3u32 {
         let w = c.over
         c.say(if get_u32(d, 12u64) != 0u32 { DOWN } else { UP }, w)
+        let n = c.input.len()
+        if w != 0u32 { c.input[n - 1u64].what = get_u32(d, 8u64) }
+    } else if op == 8u32 && get_u32(d, 0u64) == 0u32 { c.clicks = get_i32(d, 4u64) }
+    else if op == 4u32 && get_u32(d, 4u64) == 0u32 {
+        // A wheel says how many notches first; a notch counts for 15, whatever the compositor's own step
+        let far = if c.clicks != 0i32 { c.clicks * 15i32 } else { get_i32(d, 8u64) / 256i32 }
+        c.clicks = 0i32
+        let w = c.over
+        if far != 0i32 && w != 0u32 {
+            c.say(WHEEL, w)
+            let n = c.input.len()
+            c.input[n - 1u64].what = far.to_u32()
+        }
     }
 }
 
@@ -486,7 +617,7 @@ fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Ke
 }
 
 /// Shows a window's new picture. Only what changed is copied.
-pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale: i32, changed: osmund_shell.layout.Rect) -> bool needs { Kernel, std.os.Libc, std.sys.Clock } {
+pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale: i32, changed: osmund_shell.layout.Rect) -> bool needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
     let i = 0u64
     while i < c.windows.len() && c.windows[i].id != id { i += 1u64 }
     if i >= c.windows.len() || w <= 0i32 || h <= 0i32 || pixels.len() < w.to_u64() * h.to_u64() { return false }

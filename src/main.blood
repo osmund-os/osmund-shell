@@ -570,7 +570,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
     let env_path = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
     let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
 
-    provide { ui.WindowHost, ui.WaylandHost, osmund_shell.wake.Kernel, osmund_shell.wl_shm.Kernel, std.os.EpollSys, std.os.Libc } {
+    provide { ui.WindowHost, ui.WaylandHost, osmund_shell.wake.Kernel, osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.os.EpollSys, std.os.Libc } {
         let direct_mode = !opts.direct_fb.is_empty()
         let hl_flag: u32 = if opts.headless || opts.eval_once || direct_mode { 1u32 } else { 0u32 }
         let ctx_opt = osmund_shell.wl_ffi.create(hl_flag, opts.width, opts.height)

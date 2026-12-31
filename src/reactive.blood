@@ -414,6 +414,12 @@ pub struct SceneNode {
     pub comp_w: i32
     pub comp_h: i32
     pub computed_visible: bool
+    /// An Image's `source`, as text, and how it is shown
+    pub picture: str
+    pub fill_mode: i32
+    fill_set: bool
+    pub mirror: bool
+    pub no_cache: bool
     /// What is in it is cut off at its round corners (`ClippingRectangle`)
     pub round_clip: bool
     /// Its contents begin inside its border, not under it (`contentInsideBorder`)
@@ -577,6 +583,11 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         comp_w: 0i32
         comp_h: 0i32
         computed_visible: true
+        picture: ""
+        fill_mode: 0i32
+        fill_set: false
+        mirror: false
+        no_cache: false
         round_clip: false
         content_inside: true
         turned_by: INVALID_NODE
@@ -731,6 +742,9 @@ pub struct Engine {
     /// An animation is writing, so no `Behavior` steps in
     playing: bool
     sym_scale: u32
+    sym_fill: u32
+    sym_mirror: u32
+    sym_cache: u32
     sym_origin: u32
     sym_rotation: u32
     sym_state: u32
@@ -861,6 +875,9 @@ pub fn Engine.new() -> Engine {
         heading: Vec.new()
         playing: false
         sym_scale: 0u32
+        sym_fill: 0u32
+        sym_mirror: 0u32
+        sym_cache: 0u32
         sym_origin: 0u32
         sym_rotation: 0u32
         sym_state: 0u32
@@ -922,6 +939,9 @@ pub fn Engine.new() -> Engine {
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
+    e.sym_fill = e.intern.intern("fillMode")
+    e.sym_mirror = e.intern.intern("mirror")
+    e.sym_cache = e.intern.intern("cache")
     e.sym_origin = e.intern.intern("transformOrigin")
     e.sym_rotation = e.intern.intern("rotation")
     e.sym_state = e.intern.intern("state")
@@ -1193,6 +1213,16 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
             if up >= e.nodes.len() || e.nodes[up].kind != .Shape { break }
             at = up
         }
+    }
+    // Whatever the item is so far: a component made from an Image is one only once its file is read
+    if sym == osmund_shell.intern.SYM_SOURCE {
+        let from = osmund_shell.value.to_string(val)
+        e.nodes[ni].picture = if from == "undefined" || from == "null" { "" } else { move from }
+    } else if sym == e.sym_fill || sym == e.sym_mirror || sym == e.sym_cache {
+        if sym == e.sym_fill { e.nodes[ni].fill_mode = osmund_shell.value.to_i64(val).to_i32(); e.nodes[ni].fill_set = true }
+        else if sym == e.sym_mirror { e.nodes[ni].mirror = osmund_shell.value.to_bool(val) }
+        else { e.nodes[ni].no_cache = !osmund_shell.value.to_bool(val) }
+        e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32)
     }
     if e.nodes[ni].round_clip && sym > osmund_shell.intern.SYM_MAX_HOT && e.intern.resolve(sym) == "contentInsideBorder" {
         e.nodes[ni].content_inside = osmund_shell.value.to_bool(val)
@@ -1551,6 +1581,7 @@ priv fn Engine.instantiate_object(
     let sroot = if own { nid } else { around }
     let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
     node.own_scope = own
+    if tname == "IconImage" { node.fill_mode = osmund_shell.picture.FIT }
     if is_clipping_type(tname) { node.round_clip = true; node.clip = true }
     node.qml_id = qid.clone()
     let on_prop = e.docs[di].arena.objects[obj_id.to_u64()].on_prop.clone()
@@ -1953,6 +1984,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     if base_kind != .Custom {
         if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
+        if base_tname == "IconImage" && !e.nodes[ni].fill_set { e.nodes[ni].fill_mode = osmund_shell.picture.FIT }
         if is_clipping_type(base_tname) { e.nodes[ni].round_clip = true; e.nodes[ni].clip = true }
         e.shape_no += 1u64
         if (base_kind == .RowLayout || base_kind == .ColumnLayout || base_kind == .GridLayout)
@@ -4808,6 +4840,13 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "Ready" { return .Int { v: 1i64 } }
         if prop == "Loading" { return .Int { v: 2i64 } }
         if prop == "Error" { return .Int { v: 3i64 } }
+        if prop == "Stretch" { return .Int { v: 0i64 } }
+        if prop == "PreserveAspectFit" { return .Int { v: 1i64 } }
+        if prop == "PreserveAspectCrop" { return .Int { v: 2i64 } }
+        if prop == "Tile" { return .Int { v: 3i64 } }
+        if prop == "TileVertically" { return .Int { v: 4i64 } }
+        if prop == "TileHorizontally" { return .Int { v: 5i64 } }
+        if prop == "Pad" { return .Int { v: 6i64 } }
     }
     if gname == "Text" {
         if prop == "ElideLeft" { return .Int { v: 0i64 } }

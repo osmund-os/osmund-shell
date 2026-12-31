@@ -1,0 +1,455 @@
+/// OSmund Shell — pictures for `Image`: PNG and SVG files, and live ones from a camera.
+///
+/// A live picture is read from a file that another program keeps writing, named `frame:///path`. All
+/// numbers in it are little-endian. It begins with 64 bytes:
+///
+///     0   "OSFRAME1"
+///     8   u32 width, 12 u32 height, 16 u32 bytes in a row
+///     20  u32 format: 0 = XRGB8888 (bytes B, G, R, unused), 1 = RGB888 (bytes R, G, B)
+///     24  u64 number of this picture: one more for each, 0 while there is none
+///     32  u32 where its pixels begin, 64 or later
+///     36  zeros
+///
+/// The writer takes turns between at least THREE places in the file, writes the pixels first and then
+/// the 64 bytes in one `pwrite`, and never makes the file shorter. A place is written again only after
+/// the picture after next is announced, so a reader that finds the number moved by less than two has a
+/// whole picture.
+namespace osmund_shell.picture
+
+pub const STRETCH: i32 = 0i32
+pub const FIT: i32 = 1i32
+pub const CROP: i32 = 2i32
+
+/// Pictures kept for later may take this much together.
+const KEEP_BYTES: u64 = 48_000_000u64
+/// Without a new picture for this long, a live one is `stale`.
+const STALE_MS: u64 = 2_000u64
+const SIDE_MOST: u32 = 4096u32
+
+pub struct Picture {
+    pub width: i32
+    pub height: i32
+    /// How big it is drawn, with its own shape kept if that was asked for
+    pub show_w: i32
+    pub show_h: i32
+    /// Nothing shows through it anywhere
+    pub solid: bool
+    pub pixels: Vec<u32>
+}
+
+/// A picture that belongs to one item: a live one, or one with `cache: false`.
+struct Own {
+    node: u32
+    source: str
+    key: u64
+    picture: Picture
+    seq: u64
+    came_ms: u64
+}
+
+pub struct Pictures {
+    shared: Map<u64, Picture>
+    shared_bytes: u64
+    own: Vec<Own>
+}
+
+pub fn Pictures.new() -> Pictures { Pictures { shared: Map.new(), shared_bytes: 0u64, own: Vec.new() } }
+
+pub fn Pictures.clear(mut p: Pictures) {
+    p.shared.clear()
+    p.shared_bytes = 0u64
+    p.own.clear()
+}
+
+pub fn Pictures.count(p: Pictures) -> u64 { p.shared.len() + p.own.len() }
+
+/// Bytes of pixels held.
+pub fn Pictures.bytes(p: Pictures) -> u64 {
+    let n = p.shared_bytes
+    for i in 0..p.own.len() { n += p.own[i].picture.pixels.len() * 4u64 }
+    n
+}
+
+pub fn is_live(source: str) -> bool { source.starts_with("frame:") }
+
+priv fn path_of(source: str) -> str {
+    for lead in ["frame://", "file://", "frame:"] { if source.starts_with(lead) { return source[lead.len()..source.len()].clone() } }
+    source.clone()
+}
+
+/// How big something of `w` x `h` is drawn in a box of `bw` x `bh`.
+pub fn shown_size(w: f64, h: f64, bw: i32, bh: i32, fill: i32) -> (i32, i32) {
+    if (fill != FIT && fill != CROP) || w <= 0.0 || h <= 0.0 { return (bw, bh) }
+    let kx = bw.to_f64() / w
+    let ky = bh.to_f64() / h
+    let k = if fill == FIT { std.num.min(kx, ky) } else { std.num.max(kx, ky) }
+    (std.num.max((w * k + 0.5).to_i64(), 1i64).to_i32(), std.num.max((h * k + 0.5).to_i64(), 1i64).to_i32())
+}
+
+/// Box-shrinks a picture by averaging each destination pixel's source block.
+priv fn shrink(src: [u32], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(dw.to_u64() * dh.to_u64())
+    for y in 0..dh {
+        let y0 = (y.to_i64() * sh.to_i64() / dh.to_i64()).to_i32()
+        let y1 = std.num.max(y0 + 1i32, ((y + 1i32).to_i64() * sh.to_i64() / dh.to_i64()).to_i32())
+        for x in 0..dw {
+            let x0 = (x.to_i64() * sw.to_i64() / dw.to_i64()).to_i32()
+            let x1 = std.num.max(x0 + 1i32, ((x + 1i32).to_i64() * sw.to_i64() / dw.to_i64()).to_i32())
+            let a = 0u64; let r = 0u64; let g = 0u64; let b = 0u64
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let v = src[(yy * sw + xx).to_u64()].to_u64()
+                    let va = v >> 24u64
+                    a += va
+                    r += ((v >> 16u64) & 255u64) * va
+                    g += ((v >> 8u64) & 255u64) * va
+                    b += (v & 255u64) * va
+                }
+            }
+            if a == 0u64 { out.push(0u32); continue }
+            let n = ((y1 - y0) * (x1 - x0)).to_u64()
+            out.push((((a / n) << 24u64) | ((r / a) << 16u64) | ((g / a) << 8u64) | (b / a)).to_u32())
+        }
+    }
+    out
+}
+
+priv fn read_file(source: str, bw: i32, bh: i32, fill: i32) -> Picture needs { std.sys.Fs } {
+    let none = Picture { width: 0i32, height: 0i32, show_w: 0i32, show_h: 0i32, solid: false, pixels: Vec.new() }
+    let path = path_of(source)
+    if path.ends_with(".svg") || path.ends_with(".SVG") {
+        let text: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(t) = move text else { return none }
+        let (nw, nh) = osmund_shell.canvas.svg_size(t)
+        let (w, h) = shown_size(nw, nh, bw, bh, fill)
+        // Drawn smaller than shown only when that would be huge
+        let (pw, ph) = (std.num.min(w, 2048i32), std.num.min(h, 2048i32))
+        return Picture { width: pw, height: ph, show_w: w, show_h: h, solid: false, pixels: osmund_shell.canvas.rasterize_svg(t, pw, ph, 0xFFE6EDF3u32) }
+    }
+    if !path.ends_with(".png") && !path.ends_with(".PNG") { return none }
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    let .Some(bs) = move bytes else { return none }
+    let .Some(d) = osmund_shell.png.decode_png(bs) else { return none }
+    let (w, h) = shown_size(d.width.to_f64(), d.height.to_f64(), bw, bh, fill)
+    if w < d.width && h < d.height {
+        return Picture { width: w, height: h, show_w: w, show_h: h, solid: false, pixels: shrink(d.pixels, d.width, d.height, w, h) }
+    }
+    Picture { width: d.width, height: d.height, show_w: w, show_h: h, solid: false, pixels: move d.pixels }
+}
+
+priv fn key_of(source: str, w: i32, h: i32, fill: i32) -> u64 {
+    let tag = "$source@${w}x$h/$fill"
+    let sum: u64 = 14695981039346656037u64
+    let bytes: [u8] = tag
+    for b in bytes { sum = (sum ^ b.to_u64()).wrapping_mul(1099511628211u64) }
+    sum
+}
+
+/// Draws an Image's picture in its box. `keep` is `cache`: whether others may use the picture too.
+pub fn Pictures.draw(
+    mut p: Pictures, mut fb: [u32], fb_w: i32, fb_h: i32,
+    node: u32, source: str, x: i32, y: i32, w: i32, h: i32, fill: i32, mirror: bool, keep: bool,
+    opacity: u32, clip: osmund_shell.layout.Rect,
+) -> u64 needs { std.sys.Fs } {
+    if source.is_empty() || w <= 0i32 || h <= 0i32 || opacity == 0u32 { return 0u64 }
+    let box = osmund_shell.layout.Rect.intersect(clip, osmund_shell.layout.Rect { x: x, y: y, w: w, h: h })
+    let key = key_of(source, w, h, fill)
+    if is_live(source) || !keep {
+        let at = 0u64
+        while at < p.own.len() && p.own[at].node != node { at += 1u64 }
+        if is_live(source) {
+            // `look` reads them
+            if at >= p.own.len() { return 0u64 }
+            let (sw, sh) = shown_size(p.own[at].picture.width.to_f64(), p.own[at].picture.height.to_f64(), w, h, fill)
+            p.own[at].picture.show_w = sw
+            p.own[at].picture.show_h = sh
+        } else if at >= p.own.len() || p.own[at].key != key {
+            let fresh = Own { node: node, source: source.clone(), key: key, picture: read_file(source, w, h, fill), seq: 0u64, came_ms: 0u64 }
+            if at < p.own.len() { p.own[at] = move fresh } else { p.own.push(move fresh) }
+        }
+        return blit(p.own[at].picture, mut fb, fb_w, fb_h, x, y, w, h, mirror, opacity, box)
+    }
+    if !p.shared.contains(key) {
+        let pic = read_file(source, w, h, fill)
+        let size = pic.pixels.len() * 4u64
+        if p.shared_bytes + size > KEEP_BYTES || p.shared.len() > 512u64 {
+            p.shared.clear()
+            p.shared_bytes = 0u64
+        }
+        p.shared_bytes += size
+        p.shared.insert(key, move pic)
+    }
+    let .Some(pic) = p.shared.get_view(key) else { return 0u64 }
+    blit(pic, mut fb, fb_w, fb_h, x, y, w, h, mirror, opacity, box)
+}
+
+priv fn blit(
+    pic: Picture, mut fb: [u32], fb_w: i32, fb_h: i32, x: i32, y: i32, w: i32, h: i32, mirror: bool, opacity: u32, clip: osmund_shell.layout.Rect,
+) -> u64 {
+    if pic.width <= 0i32 || pic.height <= 0i32 || pic.show_w <= 0i32 || pic.show_h <= 0i32 { return 0u64 }
+    // In the middle, as Qt does; what sticks out of the box isn't drawn
+    let left = x + (w - pic.show_w) / 2i32
+    let top = y + (h - pic.show_h) / 2i32
+    let x0 = std.num.max(std.num.max(left, clip.x), 0i32)
+    let y0 = std.num.max(std.num.max(top, clip.y), 0i32)
+    let x1 = std.num.min(std.num.min(left + pic.show_w, clip.x + clip.w), fb_w)
+    let y1 = std.num.min(std.num.min(top + pic.show_h, clip.y + clip.h), fb_h)
+    if x1 <= x0 || y1 <= y0 { return 0u64 }
+    let from: Vec<u32> = Vec.with_capacity((x1 - x0).to_u64())
+    for px in x0..x1 {
+        let sx = ((px - left).to_i64() * pic.width.to_i64() / pic.show_w.to_i64()).to_i32()
+        from.push((if mirror { pic.width - 1i32 - sx } else { sx }).to_u32())
+    }
+    let wide = from.len()
+    let as_is = pic.solid && opacity >= 255u32
+    let last = 0xFFFF_FFFF_FFFFu64
+    for py in y0..y1 {
+        let row = ((py - top).to_i64() * pic.height.to_i64() / pic.show_h.to_i64()).to_u64() * pic.width.to_u64()
+        let out = py.to_u64() * fb_w.to_u64() + x0.to_u64()
+        if as_is {
+            if row == last {
+                // Shown bigger than it is, a row is often the one above again
+                let above = out - fb_w.to_u64()
+                let k = 0u64
+                while k + 8u64 <= wide { std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(fb, above + k), mut fb, out + k); k += 8u64 }
+                while k < wide { fb[out + k] = fb[above + k]; k += 1u64 }
+            } else {
+                let line = pic.pixels[row..(row + pic.width.to_u64())]
+                for k in 0..wide { fb[out + k] = line[from[k].to_u64()] }
+            }
+            last = row
+            continue
+        }
+        for k in 0..from.len() {
+            let c = pic.pixels[row + from[k].to_u64()]
+            let a = c >> 24u32
+            if a == 255u32 && opacity >= 255u32 { fb[out + k] = c; continue }
+            let strong = if opacity >= 255u32 { a } else { (a * opacity + 127u32) / 255u32 }
+            if strong > 0u32 { fb[out + k] = osmund_shell.font.blend_aa(fb[out + k], c, strong) }
+        }
+    }
+    (x1 - x0).to_u64() * (y1 - y0).to_u64()
+}
+
+pub struct FrameHead {
+    pub width: i32
+    pub height: i32
+    pub row: u64
+    pub format: u32
+    pub seq: u64
+    pub from: u64
+}
+
+priv fn le(b: [u8], at: u64, n: u64) -> u64 {
+    let v = 0u64
+    for i in 0..n { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+/// The first 64 bytes of a live picture's file, or nothing when anything in them can't be right.
+pub fn read_head(b: [u8], file_len: u64) -> Option<FrameHead> {
+    if b.len() < 64u64 { return .None }
+    let magic: [u8] = "OSFRAME1"
+    for i in 0..8u64 { if b[i] != magic[i] { return .None } }
+    let w = le(b, 8u64, 4u64)
+    let h = le(b, 12u64, 4u64)
+    let row = le(b, 16u64, 4u64)
+    let format = le(b, 20u64, 4u64)
+    let seq = le(b, 24u64, 8u64)
+    let from = le(b, 32u64, 4u64)
+    let most = SIDE_MOST.to_u64()
+    if seq == 0u64 || w == 0u64 || h == 0u64 || w > most || h > most || format > 1u64 || from < 64u64 { return .None }
+    let need = w * (if format == 0u64 { 4u64 } else { 3u64 })
+    // Every one of these is small by now, so the sum can't run over
+    if row < need || row > most * 8u64 || from + row * (h - 1u64) + need > file_len { return .None }
+    .Some(FrameHead { width: w.to_i32(), height: h.to_i32(), row: row, format: format.to_u32(), seq: seq, from: from })
+}
+
+/// Looks whether a live picture has changed, and takes the new one. True when it has.
+pub fn Pictures.look(mut p: Pictures, node: u32, source: str, now_ms: u64) -> bool needs { std.sys.Fs } {
+    let at = 0u64
+    while at < p.own.len() && p.own[at].node != node { at += 1u64 }
+    if at < p.own.len() && p.own[at].source != source {
+        let _ = try p.own.remove(at)
+        at = p.own.len()
+    }
+    let had = if at < p.own.len() { p.own[at].seq } else { 0u64 }
+    let news = take_frame(path_of(source), had)
+    let .Some((seq, pic)) = move news else { return false }
+    let fresh = Own { node: node, source: source.clone(), key: 0u64, picture: move pic, seq: seq, came_ms: now_ms }
+    if at < p.own.len() { p.own[at] = move fresh } else { p.own.push(move fresh) }
+    true
+}
+
+/// No picture at all, or none for a while.
+pub fn Pictures.is_stale(p: Pictures, node: u32, now_ms: u64) -> bool {
+    for i in 0..p.own.len() { if p.own[i].node == node && p.own[i].seq != 0u64 { return now_ms >= p.own[i].came_ms + STALE_MS } }
+    true
+}
+
+priv fn take_frame(path: str, had: u64) -> Option<(u64, Picture)> needs { std.sys.Fs } {
+    let got: Option<(u64, Picture)> = try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File || st.len < 64u64 { return .None }
+        let .Some(head) = read_head(std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?, st.len) else { return .None }
+        if head.seq == had { return .None }
+        let need = head.width.to_u64() * (if head.format == 0u32 { 4u64 } else { 3u64 })
+        let raw = std.sys.Fs.read_exact_at(fd, head.from, head.row * (head.height.to_u64() - 1u64) + need)?
+        // Two further on, the writer may have been in this place already
+        let .Some(after) = read_head(std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?, st.len) else { return .None }
+        if after.seq < head.seq || after.seq - head.seq >= 2u64 { return .None }
+        .Some((head.seq, unpack(raw, head)))
+    } catch { _ => .None }
+    got
+}
+
+priv fn unpack(raw: [u8], head: FrameHead) -> Picture {
+    let w = head.width.to_u64()
+    let h = head.height.to_u64()
+    let out: Vec<u32> = Vec.filled(w * h, 0xFF000000u32)
+    let whole = std.simd.u32x8.splat(0xFF000000u32)
+    for y in 0..h {
+        let from = y * head.row
+        let to = y * w
+        let x = 0u64
+        if head.format == 0u32 {
+            // Already in the order of a pixel here; only the unused byte is filled in
+            while x + 8u64 <= w {
+                std.simd.u32x8.store_slice(std.simd.u32x8.load(raw, from + x * 4u64) | whole, mut out, to + x)
+                x += 8u64
+            }
+            while x < w {
+                let at = from + x * 4u64
+                out[to + x] = 0xFF000000u32 | (raw[at + 2u64].to_u32() << 16u32) | (raw[at + 1u64].to_u32() << 8u32) | raw[at].to_u32()
+                x += 1u64
+            }
+        } else {
+            while x < w {
+                let at = from + x * 3u64
+                out[to + x] = 0xFF000000u32 | (raw[at].to_u32() << 16u32) | (raw[at + 1u64].to_u32() << 8u32) | raw[at + 2u64].to_u32()
+                x += 1u64
+            }
+        }
+    }
+    Picture { width: head.width, height: head.height, show_w: head.width, show_h: head.height, solid: true, pixels: move out }
+}
+
+/// Gives back pictures of items that are gone, hidden or show something else.
+pub fn Pictures.tidy(mut p: Pictures, nodes: [osmund_shell.reactive.SceneNode]) {
+    let i = p.own.len()
+    while i > 0u64 {
+        i -= 1u64
+        let n = p.own[i].node.to_u64()
+        let wanted = n < nodes.len() && nodes[n].alive && nodes[n].computed_visible && nodes[n].kind == .Image && nodes[n].picture == p.own[i].source
+        if !wanted { let _ = try p.own.remove(i) }
+    }
+}
+
+priv fn put(mut b: Vec<u8>, at: u64, v: u64, n: u64) { for i in 0..n { b[at + i] = ((v >> (i * 8u64)) & 255u64).to_u8() } }
+
+/// A file with one picture of `w` x `h`: red on its left half, blue on its right, a green row on top.
+priv fn sample_file(w: u64, h: u64, format: u64, seq: u64) -> Vec<u8> {
+    let size = if format == 0u64 { 4u64 } else { 3u64 }
+    let row = w * size + 8u64
+    let b: Vec<u8> = Vec.filled(64u64 + row * h, 0u8)
+    let magic: [u8] = "OSFRAME1"
+    for i in 0..8u64 { b[i] = magic[i] }
+    put(mut b, 8u64, w, 4u64)
+    put(mut b, 12u64, h, 4u64)
+    put(mut b, 16u64, row, 4u64)
+    put(mut b, 20u64, format, 4u64)
+    put(mut b, 24u64, seq, 8u64)
+    put(mut b, 32u64, 64u64, 4u64)
+    for y in 0..h {
+        for x in 0..w {
+            let at = 64u64 + y * row + x * size
+            let red = if format == 0u64 { 2u64 } else { 0u64 }
+            if y == 0u64 { b[at + 1u64] = 255u8 } else if x < w / 2u64 { b[at + red] = 255u8 } else { b[at + 2u64 - red] = 255u8 }
+        }
+    }
+    b
+}
+
+test "a live picture's header is believed only when all of it can be true" {
+    let good = sample_file(20u64, 10u64, 0u64, 7u64)
+    let len = good.len()
+    let .Some(h) = read_head(good, len) else { assert false; return }
+    assert h.width == 20i32 && h.height == 10i32 && h.row == 88u64 && h.seq == 7u64 && h.from == 64u64
+    let bad: [(u64, u64, u64); 12] = [
+        (0u64, 0u64, 1u64), (8u64, 0u64, 4u64), (8u64, 23u64, 4u64), (8u64, 5000u64, 4u64), (8u64, 0xFFFF_FFFFu64, 4u64), (12u64, 0u64, 4u64),
+        (12u64, 11u64, 4u64), (16u64, 0xFFFF_FFFFu64, 4u64), (20u64, 2u64, 4u64), (24u64, 0u64, 8u64), (32u64, 63u64, 4u64), (32u64, 0xFFFF_FFF0u64, 4u64)]
+    for (at, v, n) in bad {
+        let b = good.clone()
+        put(mut b, at, v, n)
+        std.test.assert_eq("$v at $at", read_head(b, len) is .None, true)
+    }
+    assert read_head(good, len - 9u64) is .None && read_head(good[0u64..63u64], len) is .None
+}
+
+test "a live picture is taken once, keeps its shape or fills its box, and is given back" {
+    provide { std.sys.Host } {
+        let path = "/tmp/osmund-frame-${std.perf.now_ns()}"
+        let src = "frame://$path"
+        let p = Pictures.new()
+        // Not there yet
+        assert !p.look(3u32, src, 1000u64) && p.is_stale(3u32, 1000u64)
+        for format in [0u64, 1u64] {
+            std.sys.Fs.write(path, sample_file(20u64, 10u64, format, 5u64 + format))?
+            assert p.look(3u32, src, 2000u64) && !p.look(3u32, src, 2016u64)
+            assert !p.is_stale(3u32, 3999u64) && p.is_stale(3u32, 4000u64)
+            let all = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: 40i32, h: 40i32 }
+            // Twice as wide as high, in a square: bars above and below, or its sides cut off
+            let fit: Vec<u32> = Vec.filled(1600u64, 9u32)
+            let _ = p.draw(mut fit, 40i32, 40i32, 3u32, src, 0i32, 0i32, 40i32, 40i32, FIT, false, true, 255u32, all)
+            let seen: [u32; 5] = [fit[5u64 * 40u64 + 20u64], fit[10u64 * 40u64 + 20u64], fit[20u64 * 40u64 + 5u64], fit[20u64 * 40u64 + 35u64], fit[35u64 * 40u64 + 5u64]]
+            assert seen == [9u32, 0xFF00FF00u32, 0xFFFF0000u32, 0xFF0000FFu32, 9u32]
+            let crop: Vec<u32> = Vec.filled(1600u64, 9u32)
+            let _ = p.draw(mut crop, 40i32, 40i32, 3u32, src, 10i32, 0i32, 20i32, 40i32, CROP, true, true, 255u32, all)
+            let cut: [u32; 5] = [crop[20u64 * 40u64 + 9u64], crop[1u64 * 40u64 + 15u64], crop[20u64 * 40u64 + 11u64], crop[20u64 * 40u64 + 28u64], crop[20u64 * 40u64 + 30u64]]
+            assert cut == [9u32, 0xFF00FF00u32, 0xFF0000FFu32, 0xFFFF0000u32, 9u32]
+        }
+        assert p.bytes() == 800u64
+        // A link is not followed
+        let link = "$path-link"
+        std.sys.Fs.symlink(path, link)?
+        assert !p.look(4u32, "frame://$link", 2100u64)
+        // Gone with its item
+        let none: Vec<osmund_shell.reactive.SceneNode> = Vec.new()
+        p.tidy(none)
+        assert p.bytes() == 0u64
+        let _ = try std.sys.Fs.remove(path)
+        let _ = try std.sys.Fs.remove(link)
+    }
+}
+
+test "an Image keeps its shape when asked, and with cache off holds one picture at a time" {
+    provide { std.sys.Host } {
+        let base = "/tmp/osmund-pic-${std.perf.now_ns()}"
+        for i in 0..5u64 { std.sys.Fs.write_atomic("$base-$i.svg", "<svg viewBox=\"0 0 20 10\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"10\" fill=\"#ff0000\"/></svg>")? }
+        let eng = osmund_shell.reactive.Engine.new()
+        let rid = eng.load_qml_source("pic.qml", "ShellRoot { PanelWindow { implicitWidth: 40; implicitHeight: 40; color: '#000000'; Image { id: pic; width: 40; height: 40; cache: false; fillMode: Image.PreserveAspectFit; source: '$base-0.svg' } } }")
+        let le = osmund_shell.layout.LayoutEngine.new()
+        le.compute(mut eng.nodes, rid, 40i32, 40i32)
+        let id = eng.nodes[rid.to_u64()].id_map.get_view("pic") ?? 0u32
+        let fonts = osmund_shell.font.FontEngine.new()
+        let ren = osmund_shell.render.Renderer.new(40i32, 40i32)
+        for i in 0..5u64 {
+            eng.set_prop(id, "source", .Str { v: "$base-$i.svg" })
+            let _ = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, true, mut fonts, eng.canvases)
+            assert fonts.pictures.bytes() == 3200u64
+        }
+        assert ren.fb[20u64 * 40u64 + 20u64] == 0xFFFF0000u32 && ren.fb[4u64 * 40u64 + 20u64] == 0xFF000000u32
+        eng.set_prop(id, "source", .Str { v: "" })
+        fonts.pictures.tidy(eng.nodes)
+        assert fonts.pictures.bytes() == 0u64
+        eng.set_prop(id, "cache", .Bool { v: true })
+        for i in 0..5u64 {
+            eng.set_prop(id, "source", .Str { v: "$base-$i.svg" })
+            let _ = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, true, mut fonts, eng.canvases)
+        }
+        assert fonts.pictures.count() == 5u64
+        for i in 0..5u64 { let _ = try std.sys.Fs.remove("$base-$i.svg") }
+    }
+}

@@ -774,7 +774,7 @@ priv fn Parser.parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) {
             let set = p.arena.add_expr(.Binary { op: .Assign, left: var, right: filled })
             first.push(p.arena.add_stmt(.Expr { expr: set }))
         }
-        if parts.len() > 0u64 { first.push(p.arena.add_stmt(.VarDecl { is_const: false, decls: move parts })) }
+        if parts.len() > 0u64 { first.push(p.arena.add_stmt(.VarDecl { is_const: false, is_var: false, decls: move parts })) }
         if !p.eat(.Comma) { break }
     }
     let _ = p.eat(.RParen)
@@ -808,6 +808,7 @@ priv fn Parser.parse_block_stmts(mut p: Parser) -> Vec<u32> {
 
 priv fn Parser.parse_var_decl(mut p: Parser) -> u32 {
     let is_const = p.at_kw("const")
+    let is_var = p.at_kw("var")
     let _ = p.advance() // const | let | var
     let decls: Vec<osmund_shell.ast.VarBinding> = Vec.new()
     while !p.at(.Semi) && !p.at(.RBrace) && !p.at(.Eof) {
@@ -828,7 +829,7 @@ priv fn Parser.parse_var_decl(mut p: Parser) -> u32 {
         if !p.eat(.Comma) { break }
     }
     let _ = p.eat(.Semi)
-    p.arena.add_stmt(.VarDecl { is_const: is_const, decls: move decls })
+    p.arena.add_stmt(.VarDecl { is_const: is_const, is_var: is_var, decls: move decls })
 }
 
 priv fn Parser.parse_stmt(mut p: Parser) -> u32 {
@@ -895,7 +896,7 @@ priv fn Parser.parse_stmt(mut p: Parser) -> u32 {
                 let iter = p.parse_comma_expr()
                 let _ = p.eat(.RParen)
                 let stmts: Vec<u32> = Vec.new()
-                stmts.push(p.arena.add_stmt(.VarDecl { is_const: true, decls: move decls }))
+                stmts.push(p.arena.add_stmt(.VarDecl { is_const: true, is_var: false, decls: move decls }))
                 stmts.push(p.parse_stmt())
                 let body = p.arena.add_stmt(.Block { stmts: move stmts })
                 return p.arena.add_stmt(.ForOf { var_name: move whole, is_in: false, iter: iter, body: body })

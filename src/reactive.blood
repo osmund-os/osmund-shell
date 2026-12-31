@@ -642,8 +642,10 @@ priv fn flow_ok(move v: osmund_shell.value.QmlVal) -> EvalFlow {
     EvalFlow { val: move v, returned: false, broke: false, continued: false, thrown: false }
 }
 
-priv struct ScopeFrame {
-    pub vars: Map<str, osmund_shell.value.QmlVal>
+/// Where a script was when something else began to run: its variables and its library.
+priv struct Left {
+    pub env: u32
+    pub module: u32
 }
 
 pub struct PendingFileWrite {
@@ -843,7 +845,9 @@ pub struct Engine {
     pub subsystems_dirty: bool
     pub reload_requested: bool
 
-    priv scopes: Vec<ScopeFrame>
+    /// The variables the running script sees first, and how many blocks and calls are open
+    priv env: u32
+    priv running: u32
 }
 
 pub fn Engine.new() -> Engine {
@@ -969,7 +973,8 @@ pub fn Engine.new() -> Engine {
         damage_dirty: true
         subsystems_dirty: true
         reload_requested: false
-        scopes: Vec.with_capacity(16u64)
+        env: osmund_shell.value.INVALID_REF
+        running: 0u32
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
@@ -1367,7 +1372,7 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return .Undefined }
     // Script that changes a value and then reads one worked out from it must see the new result
-    if e.dirty_queue.len() > 0u64 && !e.flushing && e.active_binding == INVALID_NODE && e.scopes.len() > 0u64 {
+    if e.dirty_queue.len() > 0u64 && !e.flushing && e.active_binding == INVALID_NODE && e.running > 0u32 {
         e.settle_bindings()
         e.subsystems_dirty = true
     }
@@ -1552,29 +1557,13 @@ pub fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
     let lib_oid = e.heap.alloc_object()
     let di = doc_id.to_u64()
     if di >= e.docs.len() { return lib_oid }
-    e.push_scope()
-    let n = e.docs[di].js_stmts.len()
-    for i in 0..n {
-        let sid = e.docs[di].js_stmts[i]
-        let _ = e.eval_stmt(doc_id, INVALID_NODE, INVALID_NODE, sid)
-    }
-    // Export top-level vars & functions from the library frame onto lib_oid, binding `module_oid = lib_oid`
-    if e.scopes.len() > 0u64 {
-        let top_idx = e.scopes.len() - 1u64
-        let keys = e.scopes[top_idx].vars.keys_view().to_vec()
-        for k in keys {
-            if e.scopes[top_idx].vars.get_view(k) is .Some(v) {
-                let owned = v.to_owned()
-                let fixed = match owned {
-                    .Func { doc_id: fd, body_expr, body_stmt, params, owner_node, .. } =>
-                        osmund_shell.value.QmlVal.Func { doc_id: fd, body_expr: body_expr, body_stmt: body_stmt, params: params, owner_node: owner_node, module_oid: lib_oid }
-                    other => other
-                }
-                e.heap.obj_set(lib_oid, k, move fixed)
-            }
-        }
-    }
-    e.pop_scope()
+    // What a library names at its top is kept in `lib_oid` itself, so its functions and whoever imports it
+    // read and change the same variables
+    let was = e.enter(osmund_shell.value.INVALID_REF, lib_oid)
+    let stmts = e.docs[di].js_stmts.clone()
+    e.hoist(doc_id, INVALID_NODE, stmts)
+    for sid in stmts { let _ = e.eval_stmt(doc_id, INVALID_NODE, INVALID_NODE, sid) }
+    e.leave(was)
     lib_oid
 }
 
@@ -1911,7 +1900,7 @@ pub fn Engine.wants_collect(e: Engine) -> bool {
 /// Gives back values and removed items nothing refers to any more. Only call it between events,
 /// when no script is running.
 pub fn Engine.collect(mut e: Engine) {
-    if e.scopes.len() > 0u64 || e.flushing || e.active_binding != INVALID_NODE { return }
+    if e.running > 0u32 || e.flushing || e.active_binding != INVALID_NODE { return }
     if e.dead_nodes.len() > 0u64 { e.forget_dead_nodes() }
 
     let m = osmund_shell.value.Marks.new(e.heap, e.nodes.len())
@@ -1926,6 +1915,7 @@ pub fn Engine.collect(mut e: Engine) {
         }
     }
     for v in e.deferred_calls { m.value(v) }
+    for i in 0..e.bindings.len() { if e.bindings[i].func is .Some(f) { m.value(f) } }
     let libs = e.js_libs.values_view()
     for k in 0..libs.len() { m.object(libs[k]) }
     for id in [e.hypr_workspaces_arr, e.hypr_toplevels_arr, e.hypr_monitors_arr, e.screen_arr_id] { m.array(id) }
@@ -2372,8 +2362,8 @@ priv fn Engine.settle_bindings(mut e: Engine) {
     if e.flushing { return }
     e.flushing = true
     // A script may be in the middle of a function. Its variables are not what a binding means by those names
-    let scopes = std.mem.take(mut e.scopes)
-    let module = std.mem.replace(mut e.cur_module_oid, osmund_shell.value.INVALID_REF)
+    let was = e.enter(osmund_shell.value.INVALID_REF, osmund_shell.value.INVALID_REF)
+    let running = std.mem.replace(mut e.running, 0u32)
     let pass: u32 = 0u32
     while e.dirty_queue.len() > 0u64 && pass < 8u32 {
         pass += 1u32
@@ -2420,8 +2410,8 @@ priv fn Engine.settle_bindings(mut e: Engine) {
             e.dirty_queue.clear()
         }
     }
-    e.scopes = move scopes
-    e.cur_module_oid = module
+    e.running = running
+    e.leave(was)
     e.flushing = false
     if e.heading.len() > 0u64 { e.set_out() }
 }
@@ -3893,42 +3883,92 @@ pub fn Engine.qs_show(e: Engine) -> str {
 // ECMAScript / QML Evaluator
 // =========================================================================
 
-priv fn Engine.push_scope(mut e: Engine) {
-    e.scopes.push(ScopeFrame { vars: Map.new() })
+/// Code from elsewhere starts: it sees the variables in `env` and the names of `module`, not those of whoever
+/// called it. `leave` puts the caller's back.
+priv fn Engine.enter(mut e: Engine, env: u32, module: u32) -> Left {
+    let was = Left { env: e.env, module: e.cur_module_oid }
+    e.env = env
+    e.cur_module_oid = module
+    e.running += 1u32
+    was
+}
+
+priv fn Engine.leave(mut e: Engine, was: Left) {
+    e.env = was.env
+    e.cur_module_oid = was.module
+    if e.running > 0u32 { e.running -= 1u32 }
+}
+
+priv fn Engine.push_scope(mut e: Engine, of_call: bool) {
+    e.env = e.heap.open_frame(e.env, of_call)
+    e.running += 1u32
 }
 
 priv fn Engine.pop_scope(mut e: Engine) {
-    if e.scopes.len() > 0u64 {
-        e.scopes.truncate(e.scopes.len() - 1u64)
+    e.env = e.heap.close_frame(e.env)
+    if e.running > 0u32 { e.running -= 1u32 }
+}
+
+/// The next turn of a `for` gets variables of its own, if a function kept those of this one.
+priv fn Engine.next_turn(mut e: Engine) {
+    let i = e.env.to_u64()
+    if i >= e.heap.frames.len() || !e.heap.frames[i].held { return }
+    let vars = e.heap.frames[i].vars.clone()
+    let up = e.heap.frames[i].up
+    let id = e.heap.open_frame(up, false)
+    e.heap.frames[id.to_u64()].vars = move vars
+    e.env = id
+}
+
+/// Functions can be called above the line that writes them.
+priv fn Engine.hoist(mut e: Engine, doc_id: u32, node_id: u32, stmts: [u32]) {
+    let di = doc_id.to_u64()
+    for sid in stmts {
+        if sid.to_u64() < e.docs[di].arena.stmts.len() && (e.docs[di].arena.stmts[sid.to_u64()] is .FuncStmt { .. }) {
+            let _ = e.eval_stmt(doc_id, node_id, INVALID_NODE, sid)
+        }
     }
 }
 
 priv fn Engine.define_var(mut e: Engine, name: str, move val: osmund_shell.value.QmlVal) {
-    if e.scopes.len() > 0u64 {
-        let top = e.scopes.len() - 1u64
-        e.scopes[top].vars.insert(name.clone(), move val)
-    }
+    let i = e.env.to_u64()
+    if i < e.heap.frames.len() { e.heap.frames[i].vars.insert(name.clone(), move val); return }
+    if e.cur_module_oid != osmund_shell.value.INVALID_REF { e.heap.obj_set(e.cur_module_oid, name, move val) }
+}
+
+/// `var` belongs to the whole function, not to the block it is written in.
+priv fn Engine.define_for_call(mut e: Engine, name: str, move val: osmund_shell.value.QmlVal) {
+    let was = e.env
+    while e.env.to_u64() < e.heap.frames.len() && !e.heap.frames[e.env.to_u64()].of_call { e.env = e.heap.frames[e.env.to_u64()].up }
+    e.define_var(name, move val)
+    e.env = was
 }
 
 priv fn Engine.lookup_local(e: Engine, name: str) -> Option<osmund_shell.value.QmlVal> {
-    let i = e.scopes.len()
-    while i > 0u64 {
-        i -= 1u64
-        if e.scopes[i].vars.get_view(name) is .Some(v) {
-            return .Some(v.to_owned())
-        }
+    let i = e.env.to_u64()
+    while i < e.heap.frames.len() {
+        if e.heap.frames[i].vars.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+        i = e.heap.frames[i].up.to_u64()
+    }
+    // A library's own names
+    if e.cur_module_oid != osmund_shell.value.INVALID_REF && e.heap.obj_has(e.cur_module_oid, name) {
+        return .Some(e.heap.obj_get(e.cur_module_oid, name))
     }
     .None
 }
 
 priv fn Engine.assign_local(mut e: Engine, name: str, move val: osmund_shell.value.QmlVal) -> bool {
-    let i = e.scopes.len()
-    while i > 0u64 {
-        i -= 1u64
-        if e.scopes[i].vars.contains(name) {
-            e.scopes[i].vars.insert(name.clone(), move val)
+    let i = e.env.to_u64()
+    while i < e.heap.frames.len() {
+        if e.heap.frames[i].vars.contains(name) {
+            e.heap.frames[i].vars.insert(name.clone(), move val)
             return true
         }
+        i = e.heap.frames[i].up.to_u64()
+    }
+    if e.cur_module_oid != osmund_shell.value.INVALID_REF && e.heap.obj_has(e.cur_module_oid, name) {
+        e.heap.obj_set(e.cur_module_oid, name, move val)
+        return true
     }
     false
 }
@@ -3960,7 +4000,8 @@ pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, arg
     let stmt_id = hr.stmt_id
     let sroot = e.scope_for(node_id, doc_id)
 
-    e.push_scope()
+    let was = e.enter(osmund_shell.value.INVALID_REF, osmund_shell.value.INVALID_REF)
+    e.push_scope(true)
     if stmt_id != osmund_shell.ast.NO_NODE {
         let _ = e.eval_stmt(doc_id, node_id, sroot, stmt_id)
     } else if expr_id != osmund_shell.ast.NO_NODE {
@@ -3971,6 +4012,7 @@ pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, arg
         }
     }
     e.pop_scope()
+    e.leave(was)
 }
 
 pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
@@ -4299,6 +4341,12 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
                 return .Undefined
             }
         }
+        // A property that holds a function
+        let sym = e.intern.lookup(method_name)
+        if sym != osmund_shell.intern.SYM_INVALID && e.nodes[ni].props.contains(sym) {
+            let held = e.get_prop_by_sym(node_id, sym)
+            if held is .Func { .. } { return e.call_func_val(held, args) }
+        }
         return .Undefined
     }
     let doc_id = mrec.doc_id
@@ -4306,10 +4354,12 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
     let body = mrec.body_stmt
     let sroot = e.scope_for(node_id, doc_id)
 
-    e.push_scope()
+    let was = e.enter(osmund_shell.value.INVALID_REF, osmund_shell.value.INVALID_REF)
+    e.push_scope(true)
     e.bind_params(params, args)
     let flow = e.eval_stmt(doc_id, node_id, sroot, body)
     e.pop_scope()
+    e.leave(was)
     flow.val
 }
 
@@ -4329,13 +4379,10 @@ priv fn Engine.bind_params(mut e: Engine, params: [str], args: [osmund_shell.val
 }
 
 pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
-    let .Func { doc_id, body_expr, body_stmt, params, owner_node, module_oid } = fn_val else { return .Undefined }
+    let .Func { doc_id, body_expr, body_stmt, params, owner_node, module_oid, env } = fn_val else { return .Undefined }
     let sroot = e.scope_for(owner_node, doc_id)
-    let prev_mod = e.cur_module_oid
-    if module_oid != osmund_shell.value.INVALID_REF {
-        e.cur_module_oid = module_oid
-    }
-    e.push_scope()
+    let was = e.enter(env, module_oid)
+    e.push_scope(true)
     e.bind_params(params, args)
     let out = if body_expr != osmund_shell.ast.NO_NODE {
         e.eval_expr(doc_id, owner_node, sroot, body_expr)
@@ -4345,19 +4392,13 @@ pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, ar
         osmund_shell.value.QmlVal.Undefined
     }
     e.pop_scope()
-    e.cur_module_oid = prev_mod
+    e.leave(was)
     out
 }
 
 priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name: str) -> osmund_shell.value.QmlVal {
-    // 1. Local JS lexical scope (skip loop when scope stack is empty during pure binding eval!)
-    if e.scopes.len() > 0u64 {
-        if e.lookup_local(name) is .Some(v) { return v }
-    }
-    // 1b. Active JS library module scope (allows sibling functions & top-level consts inside `.pragma library` files!)
-    if e.cur_module_oid != osmund_shell.value.INVALID_REF && e.heap.obj_has(e.cur_module_oid, name) {
-        return e.heap.obj_get(e.cur_module_oid, name)
-    }
+    // 1. The script's own variables, then those of the library it is in
+    if e.lookup_local(name) is .Some(v) { return v }
     if name == "NaN" { return .Num { v: 0.0 / 0.0 } }
     if name == "Infinity" { return .Num { v: 1.0 / 0.0 } }
     // 2. Well-known QML / Quickshell globals (fast 1-byte guard: skip 19 comparisons for lowercase idents!)
@@ -4435,7 +4476,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
         }
         if e.nodes[node_id.to_u64()].methods.len() > 0u64 {
             if e.nodes[node_id.to_u64()].methods.get_view(name) is .Some(m) {
-                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id, module_oid: osmund_shell.value.INVALID_REF }
+                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
             }
         }
     }
@@ -4447,7 +4488,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
         }
         if e.nodes[scope_root.to_u64()].methods.len() > 0u64 {
             if e.nodes[scope_root.to_u64()].methods.get_view(name) is .Some(m) {
-                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root, module_oid: osmund_shell.value.INVALID_REF }
+                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
             }
         }
     }
@@ -4465,7 +4506,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
             return e.get_prop_by_sym(outer, sym)
         }
         if e.nodes[outer.to_u64()].methods.get_view(name) is .Some(m) {
-            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: outer, module_oid: osmund_shell.value.INVALID_REF }
+            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: outer, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
         }
     }
     // 5c. A list row's own names, and the row itself as `model`
@@ -4521,6 +4562,8 @@ priv const ACCESSIBLE_ROLES: [(str, i64); 76] = [
 
 /// Nested expressions and statements, together, before a script is stopped. At 600 the worst script tried
 /// fills 8.0 of the stack's 8 MB; this leaves a third of it.
+/// A loop that goes round more often than this never ends, and would stop the shell.
+priv const MAX_TURNS: u32 = 20_000_000u32
 priv const MAX_EVAL_DEPTH: u32 = 400u32
 
 /// Names whose properties are kept flat (`font.pixelSize`, `anchor.rect.x`, `Accessible.role`).
@@ -4695,7 +4738,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
             }
             if id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].methods.len() > 0u64 {
                 if e.nodes[id.to_u64()].methods.get_view(prop) is .Some(m) {
-                    return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id, module_oid: osmund_shell.value.INVALID_REF }
+                    return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
                 }
             }
             // A binding also waits for a property that comes with a file still to be read
@@ -6688,10 +6731,11 @@ priv fn Engine.eval_expr(
                 // Reference first statement or wrap block: find existing stmt if 1
                 if body_stmts.len() == 1u64 { body_stmts[0u64] } else { body_stmts[0u64] }
             } else { osmund_shell.ast.NO_NODE }
-            .Func { doc_id: doc_id, body_expr: body_expr, body_stmt: bstmt, params: params, owner_node: node_id, module_oid: e.cur_module_oid }
+            .Func { doc_id: doc_id, body_expr: body_expr, body_stmt: bstmt, params: params, owner_node: node_id, module_oid: e.cur_module_oid, env: e.heap.hold_frame(e.env) }
         }
         .BlockExpr { stmts } => {
-            e.push_scope()
+            e.push_scope(true)
+            e.hoist(doc_id, node_id, stmts)
             let res = osmund_shell.value.QmlVal.Undefined
             for sid in stmts {
                 let f = e.eval_stmt(doc_id, node_id, scope_root, sid)
@@ -7317,7 +7361,8 @@ priv fn Engine.eval_stmt(
         .Empty => flow_ok(.Undefined)
         .Expr { expr } => flow_ok(e.eval_expr(doc_id, node_id, scope_root, expr))
         .Block { stmts } => {
-            e.push_scope()
+            e.push_scope(false)
+            e.hoist(doc_id, node_id, stmts)
             let last = flow_ok(.Undefined)
             for sid in stmts {
                 let f = e.eval_stmt(doc_id, node_id, scope_root, sid)
@@ -7330,12 +7375,12 @@ priv fn Engine.eval_stmt(
             e.pop_scope()
             last
         }
-        .VarDecl { decls, .. } => {
+        .VarDecl { decls, is_var, .. } => {
             for d in decls {
                 let v = if d.init != osmund_shell.ast.NO_NODE {
                     e.eval_expr(doc_id, node_id, scope_root, d.init)
                 } else { osmund_shell.value.QmlVal.Undefined }
-                e.define_var(d.name, move v)
+                if is_var { e.define_for_call(d.name, move v) } else { e.define_var(d.name, move v) }
             }
             flow_ok(.Undefined)
         }
@@ -7351,7 +7396,7 @@ priv fn Engine.eval_stmt(
         }
         .While { cond, body } => {
             let guard: u32 = 0u32
-            while guard < 10000u32 {
+            while guard < MAX_TURNS {
                 guard += 1u32
                 let cv = e.eval_expr(doc_id, node_id, scope_root, cond)
                 if !osmund_shell.value.to_bool(cv) { break }
@@ -7362,12 +7407,12 @@ priv fn Engine.eval_stmt(
             flow_ok(.Undefined)
         }
         .For { init_stmt, cond, step, body } => {
-            e.push_scope()
+            e.push_scope(false)
             if init_stmt != osmund_shell.ast.NO_NODE {
                 let _ = e.eval_stmt(doc_id, node_id, scope_root, init_stmt)
             }
             let guard: u32 = 0u32
-            while guard < 10000u32 {
+            while guard < MAX_TURNS {
                 guard += 1u32
                 if cond != osmund_shell.ast.NO_NODE {
                     let cv = e.eval_expr(doc_id, node_id, scope_root, cond)
@@ -7376,6 +7421,7 @@ priv fn Engine.eval_stmt(
                 let f = e.eval_stmt(doc_id, node_id, scope_root, body)
                 if f.returned || f.thrown { e.pop_scope(); return f }
                 if f.broke { break }
+                e.next_turn()
                 if step != osmund_shell.ast.NO_NODE {
                     let _ = e.eval_expr(doc_id, node_id, scope_root, step)
                 }
@@ -7404,7 +7450,7 @@ priv fn Engine.eval_stmt(
                 _ => {}
             }
             for item in move seq {
-                e.push_scope()
+                e.push_scope(false)
                 e.define_var(var_name, move item)
                 let f = e.eval_stmt(doc_id, node_id, scope_root, body)
                 e.pop_scope()
@@ -7473,6 +7519,7 @@ priv fn Engine.eval_stmt(
                 params: params
                 owner_node: node_id
                 module_oid: e.cur_module_oid
+                env: e.heap.hold_frame(e.env)
             }
             e.define_var(name, move fv)
             flow_ok(.Undefined)
@@ -7926,4 +7973,52 @@ test "a value ends a binding, and Qt.binding starts one" {
     let _ = eng.invoke_method(rid, "two", none)
     eng.flush_bindings()
     std.test.assert_eq("begun", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "103,30,2,9,6")
+}
+
+test "a function keeps the variables it was written among, and never sees its caller's" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("closures.qml", "Item { id: root; property var kept: null; property var later: []; property string words: 'item'; property int got: 0; function ask(then) { const n = 99; root.kept = then; } function reads() { return words; } function start() { const n = 5; ask(r => { root.got = r + n; }); } function counter() { let n = 0; return { up: () => ++n, now: () => n }; } function calls() { const words = 'caller'; return reads(); } function turns() { const fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); for (const v of ['a', 'b']) fs.push(() => v); return fs.map(f => f()).join(); } function above() { const r = below(); function below() { return 'below'; } return r; } function whole() { if (true) { var x = 3; let y = 4; } return x + typeof y; } function fact(n) { const go = k => k < 2 ? 1 : k * go(k - 1); return go(n); } function same() { const f = () => 1; const g = f; return f === g && f !== reads; } function all() { const a = counter(), b = counter(); a.up(); a.up(); b.up(); return [a.now(), b.now(), calls(), turns(), above(), whole(), fact(5), same()].join(' '); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    std.test.assert_eq("all", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "2 1 item 0,1,2,a,b below 3undefined 120 true")
+    let _ = eng.invoke_method(rid, "start", none)
+    // It outlives the call and a clear-out, and later calls don't write over what it kept
+    eng.collect()
+    let _ = eng.invoke_method(rid, "all", none)
+    let kept = eng.get_prop(rid, "kept")
+    let one: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    one.push(.Int { v: 2i64 })
+    let _ = eng.call_func_val(kept, one)
+    std.test.assert_eq("later", osmund_shell.value.to_i64(eng.get_prop(rid, "got")), 7i64)
+}
+
+test "what functions kept is given back when they are gone" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("frames.qml", "Item { id: root; property var kept: null; function go() { for (let i = 0; i < 200; i++) { const t = [i]; root.kept = () => t[0]; } return root.kept(); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    let _ = eng.invoke_method(rid, "go", none)
+    eng.collect()
+    let most = eng.heap.frames.len()
+    for _k in 0..5 { std.test.assert_eq("last", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "199"); eng.collect() }
+    assert eng.heap.frames.len() <= most + 8u64
+}
+
+test "a library's functions and whoever imports it share its variables, and code it calls doesn't see them" {
+    provide { std.sys.Host } {
+        let dir = "build/lib-test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "Lib.js"), ".pragma library\nvar n = first();\nvar words = 'library';\nfunction first() { return 1; }\nfunction up() { n++; return step(n); }\nfunction step(v) { return v * 10; }\nconst api = { get: () => n };\nfunction run(f) { return f(); }\n")?
+        let file = std.path.join(dir, "main.qml")
+        std.sys.write_text(file, "import QtQuick\nimport 'Lib.js' as Lib\nItem { id: root; property string words: 'item'; function mine() { return words; } function all() { let turns = 0; while (turns < 12000) turns++; Lib.up(); const u = Lib.up(); return [u, Lib.n, Lib.api.get(), Lib.run(() => words), Lib.run(mine), turns].join(); } }")?
+        let eng = Engine.new()
+        let doc = eng.load_document(file)
+        eng.load_imports_for_doc(doc)
+        let rid = eng.instantiate_document(doc, INVALID_NODE, 0u32)
+        eng.flush_bindings()
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        let got = osmund_shell.value.to_string(eng.invoke_method(rid, "all", none))
+        std.sys.Fs.remove_tree(dir)?
+        std.test.assert_eq("library", got, "30,3,3,item,item,12000")
+    }
 }

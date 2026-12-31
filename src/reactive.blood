@@ -414,6 +414,8 @@ pub struct SceneNode {
     pub comp_w: i32
     pub comp_h: i32
     pub computed_visible: bool
+    /// The window it was last laid out in
+    pub window: u32
     pub eff_opacity: f64
     pub has_clip: bool
     pub clip_x: i32
@@ -569,6 +571,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         comp_w: 0i32
         comp_h: 0i32
         computed_visible: true
+        window: INVALID_NODE
         eff_opacity: 1.0
         has_clip: false
         clip_x: 0i32
@@ -678,6 +681,11 @@ pub struct Engine {
     pub dead_nodes: Vec<u32>
     /// Those that make other items (`makes_items`), looked at after everything that happens
     pub makers: Vec<u32>
+    /// Up to date after `sort_kinds`
+    pub kinds: osmund_shell.layout.Kinds
+    priv kinds_of: u64
+    /// Goes up when an item is made, taken away or becomes another kind
+    pub shape_no: u64
     priv free_nodes: Vec<u32>
     priv free_bindings: Vec<u32>
     pub wall_off_ms: i64 // wall clock minus monotonic clock
@@ -690,6 +698,9 @@ pub struct Engine {
     pub desktop_entries: Vec<osmund_shell.services.DesktopEntry>
     pub desktop_scanned: bool
     pub desktop_requested: bool
+    /// Where icons that aren't an app's were found, "" for nowhere, and the ones to look for
+    pub icon_files: Map<str, str>
+    pub icon_wants: Vec<str>
     pub battery: osmund_shell.services.BatteryInfo
     pub power_devices: Vec<osmund_shell.services_live.PowerDevice>
     /// Speakers and microphones, with the objects scripts hold on to
@@ -797,6 +808,9 @@ pub fn Engine.new() -> Engine {
         new_nodes: Vec.new()
         dead_nodes: Vec.new()
         makers: Vec.new()
+        kinds: osmund_shell.layout.Kinds.new()
+        kinds_of: 0u64
+        shape_no: 1u64
         free_nodes: Vec.new()
         free_bindings: Vec.new()
         wall_off_ms: 0i64
@@ -809,6 +823,8 @@ pub fn Engine.new() -> Engine {
         desktop_entries: Vec.new()
         desktop_scanned: false
         desktop_requested: false
+        icon_files: Map.new()
+        icon_wants: Vec.new()
         battery: osmund_shell.services.BatteryInfo { present: false, percentage: 1.0, state: 4i64, status_str: "Full" }
         power_devices: Vec.new()
         audio_nodes: Vec.new()
@@ -1109,6 +1125,17 @@ pub fn SceneNode.hit(n: SceneNode, px: i32, py: i32) -> bool {
     x >= n.abs_x && x < n.abs_x + n.comp_w && y >= n.abs_y && y < n.abs_y + n.comp_h
 }
 
+/// Whether showing or hiding this item makes no difference: what it is in doesn't show, and isn't as big as
+/// what is in it.
+priv fn Engine.is_unseen_change(e: Engine, ni: u64) -> bool {
+    let up = e.nodes[ni].parent.to_u64()
+    if up >= e.nodes.len() || e.nodes[up].computed_visible { return false }
+    match e.nodes[up].kind {
+        .Rectangle => true, .Item => true, .MouseArea => true, .Text => true, .Flickable => true
+        _ => false
+    }
+}
+
 /// Whether a property is part of the picture of an item of this kind. A box may well have a `text` that it only
 /// passes on, as every key and field does.
 priv fn shows_in(kind: NodeKind, sym: u32) -> bool {
@@ -1201,8 +1228,11 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     e.nodes[ni].props.insert(sym, move val)
     if turn { e.control_animation(node_id, if on { "start" } else { "stop" }) }
     e.mark_dependents_dirty(node_id, sym)
-    if nk == .PopupWindow || sym == e.sym_scale || sym == e.sym_origin || moves_things(sym) { e.layout_dirty = true }
-    e.damage_dirty = true
+    // A caret blinking on a page that isn't open is nothing to draw
+    if !(sym == osmund_shell.intern.SYM_VISIBLE && e.is_unseen_change(ni)) {
+        if nk == .PopupWindow || sym == e.sym_scale || sym == e.sym_origin || moves_things(sym) { e.layout_dirty = true }
+        e.damage_dirty = true
+    }
 
     // Fire `on<Prop>Changed` handler ONLY if this node actually has any Changed handlers or active Connections
     if e.nodes[ni].has_changed_handlers || e.connections.len() > 0u64 {
@@ -1519,6 +1549,7 @@ priv fn Engine.instantiate_object(
     }
     if again is .Some(_) { e.nodes[nid.to_u64()] = move node } else { e.nodes.push(move node) }
     e.new_nodes.push(nid)
+    e.shape_no += 1u64
     if makes_items(kind) { e.makers.push(nid) }
 
     if parent != INVALID_NODE && parent.to_u64() < e.nodes.len() {
@@ -1735,6 +1766,7 @@ pub fn Engine.remove_node(mut e: Engine, nid: u32) {
             e.invoke_handler(ni.to_u32(), "Component.onDestruction", none)
         }
     }
+    e.shape_no += 1u64
     for id in stack {
         let ni = id.to_u64()
         e.nodes[ni].alive = false
@@ -1858,9 +1890,17 @@ priv fn Engine.forget_dead_nodes(mut e: Engine) {
         blank.completed_fired = true
         e.nodes[id.to_u64()] = move blank
     }
+    e.shape_no += 1u64
     let kept: Vec<u32> = Vec.with_capacity(e.makers.len())
     for id in e.makers { if e.nodes[id.to_u64()].alive { kept.push(id) } }
     e.makers = move kept
+}
+
+/// Brings `kinds` up to date.
+pub fn Engine.sort_kinds(mut e: Engine) {
+    if e.kinds_of == e.shape_no { return }
+    e.kinds.sort(e.nodes)
+    e.kinds_of = e.shape_no
 }
 
 /// Whether items of this kind make others from a component: one for each entry of a model, or when told to.
@@ -1897,6 +1937,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     if base_kind != .Custom {
         if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
+        e.shape_no += 1u64
         if (base_kind == .RowLayout || base_kind == .ColumnLayout || base_kind == .GridLayout)
             && !e.nodes[ni].props.contains(osmund_shell.intern.SYM_SPACING) {
             e.nodes[ni].spacing = 5.0
@@ -2203,7 +2244,10 @@ priv fn Engine.sync_subsystem_metadata(mut e: Engine) {
 /// whenever their `model` (Int, Array, or ListModel) changes at runtime.
 /// Runs `onPaint` of each visible Canvas that asked for it, or that has a new size.
 pub fn Engine.paint_canvases(mut e: Engine) {
-    for i in 0..e.nodes.len() {
+    e.sort_kinds()
+    for at in 0..e.kinds.canvases.len() {
+        if at >= e.kinds.canvases.len() { break }
+        let i = e.kinds.canvases[at].to_u64()
         if e.nodes[i].kind != .Canvas || !e.nodes[i].computed_visible { continue }
         let w = e.nodes[i].comp_w
         let h = e.nodes[i].comp_h
@@ -2676,9 +2720,12 @@ pub fn Engine.dispatch_wheel(mut e: Engine, px: i32, py: i32, delta_y: i32) {
     let cy_sym = e.intern.intern("contentY")
     let ch_sym = e.intern.intern("contentHeight")
     let changed = false
-    let i = e.nodes.len()
-    while i > 0u64 {
-        i -= 1u64
+    e.sort_kinds()
+    let over = e.kinds.pointed.clone()
+    let at = over.len()
+    while at > 0u64 {
+        at -= 1u64
+        let i = over[at].to_u64()
         if !e.nodes[i].computed_visible { continue }
         let k = e.nodes[i].kind
         if k != .Flickable && k != .ListView && k != .GridView && k != .MouseArea && k != .WheelHandler { continue }
@@ -3087,9 +3134,11 @@ priv fn Engine.begin_drag(mut e: Engine, px: i32, py: i32, hit_ma: u32) {
     e.drag_list = INVALID_NODE
     e.dragging = false
     if hit_ma != INVALID_NODE && e.nodes[hit_ma.to_u64()].handlers.contains("onPositionChanged") { return }
-    let i = e.nodes.len()
-    while i > 0u64 {
-        i -= 1u64
+    e.sort_kinds()
+    let at = e.kinds.pointed.len()
+    while at > 0u64 {
+        at -= 1u64
+        let i = e.kinds.pointed[at].to_u64()
         let k = e.nodes[i].kind
         if (k != .Flickable && k != .ListView && k != .GridView) || !e.nodes[i].computed_visible { continue }
         if !e.under_pointer(i, px, py) { continue }
@@ -3135,7 +3184,11 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
     let hover_sym = e.intern.intern("hovered")
     let cursor_sym = e.intern.intern("cursorShape")
     let desired_cursor: u32 = 1u32
-    for i in 0..e.nodes.len() {
+    e.sort_kinds()
+    // What a handler makes or takes away has to wait for the next time
+    let over = e.kinds.pointed.clone()
+    for id in over {
+        let i = id.to_u64()
         let k = e.nodes[i].kind
         if k == .MouseArea {
             if !e.nodes[i].computed_visible { continue }
@@ -3187,7 +3240,10 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
 pub fn Engine.dispatch_pointer_leave(mut e: Engine) {
     let changed = false
     let hover_sym = e.intern.intern("hovered")
-    for i in 0..e.nodes.len() {
+    e.sort_kinds()
+    let over = e.kinds.pointed.clone()
+    for id in over {
+        let i = id.to_u64()
         let k = e.nodes[i].kind
         let nid = e.nodes[i].id
         if k == .MouseArea {
@@ -3221,9 +3277,11 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
 
     // Focus any clicked TextInput / TextEdit
     if pressed {
-        let ti = e.nodes.len()
-        while ti > 0u64 {
-            ti -= 1u64
+        e.sort_kinds()
+        let at = e.kinds.texts.len()
+        while at > 0u64 {
+            at -= 1u64
+            let ti = e.kinds.texts[at].to_u64()
             if e.nodes[ti].kind == .TextInput && e.nodes[ti].computed_visible {
                 let inside = e.under_pointer(ti, px, py)
                 if inside {
@@ -3240,9 +3298,11 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
     let pressed_sym = e.intern.intern("pressed")
     let en_sym = e.intern.intern("enabled")
     let hit_ma = INVALID_NODE
-    let i = e.nodes.len()
-    while i > 0u64 {
-        i -= 1u64
+    e.sort_kinds()
+    let at = e.kinds.pointed.len()
+    while at > 0u64 {
+        at -= 1u64
+        let i = e.kinds.pointed[at].to_u64()
         if e.nodes[i].kind != .MouseArea || !e.nodes[i].computed_visible { continue }
         let nid = e.nodes[i].id
         let en_v = e.get_prop_by_sym(nid, en_sym)
@@ -4211,7 +4271,9 @@ priv fn edge_side(bits: i64, low: i64, high: i64) -> i32 {
 /// Works out where each open `PopupWindow` with an `anchor` goes. True when one moved.
 pub fn Engine.place_popups(mut e: Engine, room_w: i32, room_h: i32) -> bool {
     let moved = false
-    for i in 0..e.nodes.len() {
+    e.sort_kinds()
+    for at in 0..e.kinds.popups.len() {
+        let i = e.kinds.popups[at].to_u64()
         if e.nodes[i].kind != .PopupWindow || !e.nodes[i].alive || !e.nodes[i].visible { continue }
         let id = e.nodes[i].id
         let item = if e.get_prop(id, "anchor.item") is .NodeRef { id: a } { a } else { INVALID_NODE }
@@ -4955,14 +5017,20 @@ priv fn Engine.eval_builtin_call(
         if method == "iconPath" && args.len() >= 1u64 {
             let name = osmund_shell.value.to_string(args[0u64])
             let fb = if args.len() >= 2u64 { osmund_shell.value.to_string(args[1u64]) } else { "" }
-            if name.starts_with("/") { return .Str { v: move name } }
+            if name.starts_with("/") || name.is_empty() { return .Str { v: move name } }
+            // Both the list of apps and the search for a file come later; whatever asked is told then
+            e.record_service("DesktopEntries")
+            e.desktop_requested = true
             for i in 0..e.desktop_entries.len() {
                 if (e.desktop_entries[i].icon == name || e.desktop_entries[i].id == name) && !e.desktop_entries[i].icon_path.is_empty() {
                     return .Str { v: e.desktop_entries[i].icon_path.clone() }
                 }
             }
-            // `iconPath(name, "")` asks for nothing, rather than a name that isn't a file
-            if args.len() >= 2u64 && args[1u64] is .Str { .. } && fb.is_empty() { return .Str { v: "" } }
+            if e.icon_files.get_view(name) is .Some(found) {
+                if !found.is_empty() { return .Str { v: found.to_owned() } }
+            } else if !e.icon_wants.contains(name) { e.icon_wants.push(name.clone()) }
+            // `iconPath(name, true)` and `iconPath(name, "")` ask for nothing, rather than a name that isn't a file
+            if args.len() >= 2u64 && ((args[1u64] is .Str { .. } && fb.is_empty()) || fb == "true") { return .Str { v: "" } }
             if !fb.is_empty() && fb != "true" && fb != "false" { return .Str { v: move fb } }
             return .Str { v: move name }
         }

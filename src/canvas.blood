@@ -324,13 +324,41 @@ priv fn Canvas2D.paint_edges(mut c: Canvas2D, argb: u32) {
     let xs: Vec<f64> = Vec.with_capacity(16u64)
     let dirs: Vec<i32> = Vec.with_capacity(16u64)
     let step = 1.0 / SUB.to_f64()
+    if y1 <= y0 { return }
+    // Every edge waits at the row it begins in; a round line has thousands, and few of them in one row
+    let none = 0xFFFF_FFFFu32
+    let waits: Vec<u32> = Vec.filled((y1 - y0).to_u64(), none)
+    let next: Vec<u32> = Vec.filled(n, none)
+    for i in 0..n {
+        let begins = std.num.min(c.edges[i * 4u64 + 1u64], c.edges[i * 4u64 + 3u64])
+        if begins >= y1.to_f64() { continue }
+        let row = if begins <= y0.to_f64() { 0u64 } else { (begins.to_i32() - y0).to_u64() }
+        next[i] = waits[row]
+        waits[row] = i.to_u32()
+    }
+    let here: Vec<u32> = Vec.with_capacity(64u64)
     for yy in y0..y1 {
         let any = false
+        let kept: u64 = 0u64
+        for k in 0..here.len() {
+            let i = here[k].to_u64()
+            if std.num.max(c.edges[i * 4u64 + 1u64], c.edges[i * 4u64 + 3u64]) <= yy.to_f64() { continue }
+            here[kept] = here[k]
+            kept += 1u64
+        }
+        here.truncate(kept)
+        let more = waits[(yy - y0).to_u64()]
+        while more != none {
+            here.push(more)
+            more = next[more.to_u64()]
+        }
+        if here.len() == 0u64 { continue }
         for s in 0..SUB {
             let fy = yy.to_f64() + (s.to_f64() + 0.5) * step
             xs.clear()
             dirs.clear()
-            for i in 0..n {
+            for at in 0..here.len() {
+                let i = here[at].to_u64()
                 let ay = c.edges[i * 4u64 + 1u64]
                 let by = c.edges[i * 4u64 + 3u64]
                 if (ay <= fy) == (by <= fy) { continue }
@@ -835,4 +863,26 @@ test "SVG mask cuts a hole instead of being painted" {
     assert pix[1u64 * 20u64 + 18u64] == 0u32
     assert pix[10u64 * 20u64 + 6u64] == 0u32
     assert pix[10u64 * 20u64 + 13u64] == 0xFFC8102Eu32
+}
+
+test "icons with round joins look as they always did" {
+    let sum: u64 = 14695981039346656037u64
+    for d in ["M4 9.5v5h3.5l4.5 4v-13l-4.5 4z M15.5 9a4.2 4.2 0 0 1 0 6 M18 6.5a8 8 0 0 1 0 11", "M12 4a8 8 0 1 0 0 16a8 8 0 1 0 0-16z M12 7.5V12l3 2", "M-3 -2L30 11 M3.500 6.500h6l2 2.500h9v10h-17z", "M5 17a7 7 0 0 1 14 0z M9 30C2 3 20 -9 15 28"] {
+        for size in [20i32, 57i32, 102i32] {
+            let c = Canvas2D.new(size, size)
+            c.sx = size.to_f64() / 24.0
+            c.sy = c.sx
+            c.line_width = 1.75
+            c.cap = 1i32
+            c.join = 1i32
+            c.fill_argb = 0x60C8102Eu32
+            c.stroke_argb = 0xFFF8FAFCu32
+            c.begin_path()
+            c.add_svg_path(d)
+            c.fill()
+            c.stroke()
+            for p in c.pixels { sum = (sum ^ p.to_u64()).wrapping_mul(1099511628211u64) }
+        }
+    }
+    std.test.assert_eq("picture", sum, 8195252678224943956u64)
 }

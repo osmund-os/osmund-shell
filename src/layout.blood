@@ -68,8 +68,56 @@ priv struct WalkEntry {
     clip_h: i32
 }
 
+/// The items of each sort, in the order they were made: most work concerns a few of them, and a phone's
+/// pages have thousands.
+pub struct Kinds {
+    pub texts: Vec<u32>
+    pub sized: Vec<u32>    // as big as what is in them
+    pub pointed: Vec<u32>  // the pointer or a finger does something there
+    pub windows: Vec<u32>
+    pub popups: Vec<u32>
+    pub canvases: Vec<u32>
+}
+
+pub fn Kinds.new() -> Kinds {
+    Kinds {
+        texts: Vec.with_capacity(64u64), sized: Vec.with_capacity(64u64), pointed: Vec.with_capacity(64u64)
+        windows: Vec.with_capacity(16u64), popups: Vec.with_capacity(16u64), canvases: Vec.with_capacity(16u64)
+    }
+}
+
+pub fn Kinds.sort(mut k: Kinds, nodes: [osmund_shell.reactive.SceneNode]) {
+    k.texts.clear()
+    k.sized.clear()
+    k.pointed.clear()
+    k.windows.clear()
+    k.popups.clear()
+    k.canvases.clear()
+    for i in 0..nodes.len() {
+        if !nodes[i].alive { continue }
+        let id = i.to_u32()
+        match nodes[i].kind {
+            .Text => k.texts.push(id)
+            .TextInput => { k.texts.push(id); k.pointed.push(id) }
+            .MouseArea | .HoverHandler | .WheelHandler | .Flickable => k.pointed.push(id)
+            .ListView => { k.sized.push(id); k.pointed.push(id) }
+            .GridView => k.pointed.push(id)
+            .Row | .Column | .Grid | .Flow | .RowLayout | .ColumnLayout | .GridLayout | .Loader | .LazyLoader => k.sized.push(id)
+            .PanelWindow | .FloatingWindow => k.windows.push(id)
+            .PopupWindow => { k.windows.push(id); k.popups.push(id) }
+            .Canvas => k.canvases.push(id)
+            _ => {}
+        }
+    }
+}
+
 pub struct LayoutEngine {
     pub paint_list: Vec<u32>
+    /// What the last round found showing
+    pub shown: Vec<u32>
+    /// Which state of the tree that was (`Engine.shape_no`), 0 for an unknown one
+    pub shape: u64
+    priv own: Kinds
     priv stack: Vec<WalkEntry>
     // Columns and rows of the layout being worked on
     priv cols: Vec<Track>
@@ -88,6 +136,9 @@ pub struct LayoutEngine {
 pub fn LayoutEngine.new() -> LayoutEngine {
     LayoutEngine {
         paint_list: Vec.with_capacity(512u64)
+        shown: Vec.with_capacity(512u64)
+        shape: 0u64
+        own: Kinds.new()
         stack: Vec.with_capacity(512u64)
         cols: Vec.with_capacity(512u64)
         rows: Vec.with_capacity(512u64)
@@ -488,10 +539,11 @@ priv fn gaps_of(n: osmund_shell.reactive.SceneNode) -> (f64, f64) {
 
 /// Works out how big each row, column, grid and flow must be for its children, children
 /// first (a child is always created after its parent, so its index is higher).
-priv fn LayoutEngine.measure(mut le: LayoutEngine, mut nodes: [osmund_shell.reactive.SceneNode]) {
-    let i = nodes.len()
-    while i > 0u64 {
-        i -= 1u64
+priv fn LayoutEngine.measure(mut le: LayoutEngine, mut nodes: [osmund_shell.reactive.SceneNode], sized: [u32]) {
+    let at = sized.len()
+    while at > 0u64 {
+        at -= 1u64
+        let i = sized[at].to_u64()
         let kind = nodes[i].kind
         if is_layout_kind(kind) {
             let n = le.collect(nodes, i)
@@ -679,13 +731,31 @@ pub fn LayoutEngine.compute(
     vp_w: i32,
     vp_h: i32,
 ) {
+    let kinds = std.mem.replace(mut le.own, Kinds { texts: Vec.new(), sized: Vec.new(), pointed: Vec.new(), windows: Vec.new(), popups: Vec.new(), canvases: Vec.new() })
+    kinds.sort(nodes)
+    le.compute_with(mut nodes, kinds, 0u64, root_id, vp_w, vp_h)
+    le.own = move kinds
+}
+
+/// The same for a tree whose items are already sorted. While `shape` stays what it was, only what was
+/// showing can stop doing so.
+pub fn LayoutEngine.compute_with(
+    mut le: LayoutEngine,
+    mut nodes: [osmund_shell.reactive.SceneNode],
+    kinds: Kinds,
+    shape: u64,
+    root_id: u32,
+    vp_w: i32,
+    vp_h: i32,
+) {
     let t0 = std.perf.now_ns()
     le.paint_list.clear()
     le.stack.clear()
-    for i in 0..nodes.len() {
-        nodes[i].computed_visible = false
-    }
-    le.measure(mut nodes)
+    if shape == 0u64 || shape != le.shape { for i in 0..nodes.len() { nodes[i].computed_visible = false } }
+    else { for id in le.shown { nodes[id.to_u64()].computed_visible = false } }
+    le.shape = shape
+    le.shown.clear()
+    le.measure(mut nodes, kinds.sized)
     if root_id == osmund_shell.reactive.INVALID_NODE || root_id.to_u64() >= nodes.len() {
         return
     }
@@ -700,7 +770,8 @@ pub fn LayoutEngine.compute(
     let bar_r: i32 = 0i32
     let bar_t: i32 = 0i32
     let bar_b: i32 = 0i32
-    for i in 0..nodes.len() {
+    for wid in kinds.windows {
+        let i = wid.to_u64()
         if nodes[i].kind != .PanelWindow || nodes[i].exclusive_zone <= 0i32 || !nodes[i].visible || !nodes[i].alive { continue }
         let z = nodes[i].exclusive_zone
         let a = nodes[i].anchors_mask
@@ -748,6 +819,7 @@ pub fn LayoutEngine.compute(
         let vis = entry.parent_vis && nodes[ni].visible && nodes[ni].alive
         nodes[ni].computed_visible = vis
         if !vis { continue }
+        le.shown.push(entry.node_id)
         let eff_op = entry.parent_opacity * nodes[ni].opacity
         nodes[ni].eff_opacity = eff_op
         nodes[ni].has_clip = entry.has_clip
@@ -889,6 +961,7 @@ pub fn LayoutEngine.compute(
         // What `scale` does to the picture: this item's around its own point, after its parents'
         let up = nodes[ni].parent.to_u64()
         let top = kind == .PanelWindow || kind == .PopupWindow || kind == .FloatingWindow || kind == .WlSessionLockSurface
+        nodes[ni].window = if top { entry.node_id } else if up < nodes.len() { nodes[up].window } else { osmund_shell.reactive.INVALID_NODE }
         let k0 = if top || up >= nodes.len() { 1.0 } else { nodes[up].map_k }
         let x0 = if top || up >= nodes.len() { 0.0 } else { nodes[up].map_x }
         let y0 = if top || up >= nodes.len() { 0.0 } else { nodes[up].map_y }

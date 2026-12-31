@@ -445,13 +445,7 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     rt.eng.flush_bindings()
     rt.eng.expand_repeaters()
     rt.eng.sync_loaders()
-    if rt.eng.desktop_requested && !rt.eng.desktop_scanned {
-        rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
-        rt.eng.desktop_scanned = true
-        rt.apps_seen = apps_signature()
-        rt.eng.service_changed("DesktopEntries")
-        rt.eng.flush_bindings()
-    }
+    rt.find_apps_and_icons()
     rt.eng.fire_completed_handlers()
     rt.eng.sync_quickshell_extras()
     rt.poll_color_quantizers()
@@ -881,6 +875,7 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
     let tz_off = rt.eng.tz_off_ms
     let tz_steps = rt.eng.tz_steps.clone()
     rt.eng = osmund_shell.reactive.Engine.new()
+    rt.layout.shape = 0u64
     // Same clock and time zone as before: a new engine starts with neither
     rt.eng.wall_off_ms = wall_off
     rt.eng.tz_off_ms = tz_off
@@ -1202,21 +1197,6 @@ pub fn ShellRuntime.close_window(mut rt: ShellRuntime, surface_id: u32) {
     }
 }
 
-priv fn node_in_window_subtree(nodes: [osmund_shell.reactive.SceneNode], nid: u32, win_nid: u32) -> bool {
-    let cur = nid
-    let hops: u32 = 0u32
-    while cur != osmund_shell.reactive.INVALID_NODE && cur.to_u64() < nodes.len() && hops < 32u32 {
-        if cur == win_nid { return true }
-        let k = nodes[cur.to_u64()].kind
-        if cur != nid && (k == .PanelWindow || k == .FloatingWindow || k == .PopupWindow || k == .WlSessionLockSurface) {
-            return false
-        }
-        cur = nodes[cur.to_u64()].parent
-        hops += 1u32
-    }
-    false
-}
-
 /// Emits a deterministic headless scene & hitbox snapshot JSON (layout boxes, surfaces,
 /// interactive MouseArea/HoverHandler/TextInput hitboxes) for zero-compositor CI testing.
 pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
@@ -1246,6 +1226,37 @@ pub fn ShellRuntime.scene_snapshot_json(rt: ShellRuntime) -> str {
     b.to_str() ?? "{}"
 }
 
+/// Tells the bindings that read an item's place or size when it has changed. True when that calls for another round.
+priv fn ShellRuntime.tell_place(mut rt: ShellRuntime, i: u64) -> bool {
+    let moved = false
+    let id = rt.eng.nodes[i].id
+    if rt.eng.nodes[i].abs_x != rt.eng.nodes[i].seen_x || rt.eng.nodes[i].abs_y != rt.eng.nodes[i].seen_y {
+        rt.eng.nodes[i].seen_x = rt.eng.nodes[i].abs_x
+        rt.eng.nodes[i].seen_y = rt.eng.nodes[i].abs_y
+        rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_X)
+        rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_Y)
+        moved = true
+    }
+    if rt.eng.nodes[i].meas_w != rt.eng.nodes[i].seen_mw {
+        rt.eng.nodes[i].seen_mw = rt.eng.nodes[i].meas_w
+        rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
+    }
+    if rt.eng.nodes[i].meas_h != rt.eng.nodes[i].seen_mh {
+        rt.eng.nodes[i].seen_mh = rt.eng.nodes[i].meas_h
+        rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
+    }
+    if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
+        rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w
+        if rt.eng.nodes[i].wrap != 0i32 { moved = true }
+        rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_WIDTH)
+    }
+    if rt.eng.nodes[i].comp_h != rt.eng.nodes[i].seen_h {
+        rt.eng.nodes[i].seen_h = rt.eng.nodes[i].comp_h
+        rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_HEIGHT)
+    }
+    moved
+}
+
 /// Lays the scene out until sizes stop changing: real text widths first, then a
 /// layout, then the bindings that read a size the layout changed. Bounded, so
 /// bindings that disagree with each other can't hang the shell.
@@ -1253,7 +1264,10 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) {
     let pass: u32 = 0u32
     while pass < 6u32 {
         pass += 1u32
-        for i in 0..rt.eng.nodes.len() {
+        rt.eng.sort_kinds()
+        let known = rt.layout.shape == rt.eng.shape_no
+        for at in 0..rt.eng.kinds.texts.len() {
+            let i = rt.eng.kinds.texts[at].to_u64()
             let kind = rt.eng.nodes[i].kind
             if (kind != .Text && kind != .TextInput) || !rt.eng.nodes[i].alive { continue }
             let id = rt.eng.nodes[i].id
@@ -1291,35 +1305,15 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) {
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
         }
-        rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        rt.layout.compute_with(mut rt.eng.nodes, rt.eng.kinds, rt.eng.shape_no, rt.eng.root_node, rt.vp_width, rt.vp_height)
         // A popup's place depends on where what it's anchored to has come to lie
         let moved = rt.eng.place_popups(rt.vp_width, rt.vp_height)
-        for i in 0..rt.eng.nodes.len() {
-            let id = rt.eng.nodes[i].id
-            if rt.eng.nodes[i].abs_x != rt.eng.nodes[i].seen_x || rt.eng.nodes[i].abs_y != rt.eng.nodes[i].seen_y {
-                rt.eng.nodes[i].seen_x = rt.eng.nodes[i].abs_x
-                rt.eng.nodes[i].seen_y = rt.eng.nodes[i].abs_y
-                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_X)
-                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_Y)
-                moved = true
-            }
-            if rt.eng.nodes[i].meas_w != rt.eng.nodes[i].seen_mw {
-                rt.eng.nodes[i].seen_mw = rt.eng.nodes[i].meas_w
-                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_WIDTH)
-            }
-            if rt.eng.nodes[i].meas_h != rt.eng.nodes[i].seen_mh {
-                rt.eng.nodes[i].seen_mh = rt.eng.nodes[i].meas_h
-                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
-            }
-            if rt.eng.nodes[i].comp_w != rt.eng.nodes[i].seen_w {
-                rt.eng.nodes[i].seen_w = rt.eng.nodes[i].comp_w
-                if rt.eng.nodes[i].wrap != 0i32 { moved = true }
-                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_WIDTH)
-            }
-            if rt.eng.nodes[i].comp_h != rt.eng.nodes[i].seen_h {
-                rt.eng.nodes[i].seen_h = rt.eng.nodes[i].comp_h
-                rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_HEIGHT)
-            }
+        // Only what shows has been given a place, and only what is as big as its contents a size
+        if known {
+            for at in 0..rt.layout.shown.len() { if rt.tell_place(rt.layout.shown[at].to_u64()) { moved = true } }
+            for at in 0..rt.eng.kinds.sized.len() { if rt.tell_place(rt.eng.kinds.sized[at].to_u64()) { moved = true } }
+        } else {
+            for i in 0..rt.eng.nodes.len() { if rt.tell_place(i) { moved = true } }
         }
         if rt.eng.dirty_queue.len() == 0u64 && !moved { break }
         rt.eng.flush_bindings()
@@ -1520,7 +1514,9 @@ pub fn ShellRuntime.present_wayland(
     // 3. Ensure each visible PanelWindow / PopupWindow / FloatingWindow / WlSessionLockSurface has
     //    its own surface, synced layer props, window-local input mask, and dedicated Renderer!
     let mask_sym = rt.eng.intern.intern("mask")
-    for i in 0..rt.eng.nodes.len() {
+    rt.eng.sort_kinds()
+    for at in 0..rt.eng.kinds.windows.len() {
+        let i = rt.eng.kinds.windows[at].to_u64()
         let kind = rt.eng.nodes[i].kind
         let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow
         if !is_win || !rt.eng.nodes[i].alive || !rt.eng.nodes[i].computed_visible { continue }
@@ -1671,7 +1667,7 @@ pub fn ShellRuntime.present_wayland(
             rt.win_paint.clear()
             for pi in 0..rt.layout.paint_list.len() {
                 let pnid = rt.layout.paint_list[pi]
-                if node_in_window_subtree(rt.eng.nodes, pnid, nid) {
+                if rt.eng.nodes[pnid.to_u64()].window == nid {
                     rt.win_paint.push(pnid)
                 }
             }
@@ -1918,6 +1914,28 @@ pub fn ShellRuntime.apply_hypr_events(mut rt: ShellRuntime, evs: [osmund_shell.h
     if hypr_dirty { rt.eng.damage_dirty = true }
 }
 
+/// Reads the list of apps once something asks for it, also a page opened later, and looks for the icons asked for.
+priv fn ShellRuntime.find_apps_and_icons(mut rt: ShellRuntime) needs { std.sys.Fs, std.sys.Env } {
+    let news = false
+    if rt.eng.desktop_requested && !rt.eng.desktop_scanned {
+        rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
+        rt.eng.desktop_scanned = true
+        rt.apps_seen = apps_signature()
+        news = true
+    }
+    if rt.eng.icon_wants.len() > 0u64 {
+        for name in std.mem.replace(mut rt.eng.icon_wants, Vec.new()) {
+            let found = osmund_shell.services.resolve_icon_path(name, "")
+            if !found.is_empty() { news = true }
+            rt.eng.icon_files.insert(name.clone(), move found)
+        }
+    }
+    if news {
+        rt.eng.service_changed("DesktopEntries")
+        rt.eng.flush_bindings()
+    }
+}
+
 /// Changes when an app is installed or removed.
 priv fn apps_signature() -> str needs { std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
@@ -1935,12 +1953,14 @@ priv fn apps_signature() -> str needs { std.sys.Fs, std.sys.Env } {
 /// here is looked at now and then instead.
 pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64, woke: u32) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let told = (rt.told | woke)
+    rt.find_apps_and_icons()
     if rt.eng.desktop_scanned && ((told & osmund_shell.wake.FILES) != 0u32 || now_ms >= rt.apps_checked_ms + 60_000u64 || rt.idle_ms <= 250u64 && now_ms >= rt.apps_checked_ms + 2_000u64) {
         rt.apps_checked_ms = now_ms
         told = told & (osmund_shell.wake.FILES ^ 0xFFFFFFFFu32)
         let sig = apps_signature()
         if sig != rt.apps_seen {
             rt.apps_seen = move sig
+            rt.eng.icon_files.clear()
             rt.eng.desktop_entries = osmund_shell.services.scan_desktop_entries()
             rt.eng.service_changed("DesktopEntries")
         }
@@ -3073,5 +3093,73 @@ test "modular layout package switch loads active package QML and purges uninstal
         assert rt.resolve_local_qml(0u32, "Taskbar") is .None
         assert rt.font_eng.cached_image_count() == 0u64
         assert rt.hot_reload_count == 1u64
+    }
+}
+
+test "an icon asked for before the apps are read, or on a page opened later, is found" {
+    provide { std.sys.Host } {
+        let rt = ShellRuntime.new(320i32, 200i32)
+        let rid = rt.eng.load_qml_source("icons.qml", "ShellRoot { id: root; property string mine: Quickshell.iconPath('osmund-test-app', true); property string none: Quickshell.iconPath('osmund-no-such-icon', true) }")
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "mine")) == ""
+        assert rt.eng.desktop_requested && rt.eng.icon_wants.len() == 2u64
+        // Read later than it was asked for
+        rt.find_apps_and_icons()
+        assert rt.eng.desktop_scanned && rt.eng.icon_wants.len() == 0u64
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "mine")) == ""
+        rt.eng.icon_files.insert("osmund-test-app", "/there/osmund-test-app.png")
+        rt.eng.service_changed("DesktopEntries")
+        rt.eng.flush_bindings()
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "mine")) == "/there/osmund-test-app.png"
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "none")) == ""
+    }
+}
+
+test "layouts with short lists place everything where a full search does" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { id: root; property int n: 3; property bool open: true; property bool beam: true; property string word: 'a'; PanelWindow { id: win; implicitWidth: 300; implicitHeight: 400; Column { id: col; spacing: 4; Repeater { model: root.n; Rectangle { required property int index; width: line.implicitWidth + 10; height: 20; Text { id: line; text: root.word + index } } } Row { id: row; spacing: 2; visible: root.open; Rectangle { width: 10 + col.width; height: 5 } Loader { active: root.open; sourceComponent: Component { Rectangle { width: 30; height: 12 } } } } } Item { id: page; visible: !root.open; width: 50; height: 50; Rectangle { id: caret; visible: root.beam; width: 1; height: 9 } } } }"
+        let a = ShellRuntime.new(320i32, 420i32)
+        let b = ShellRuntime.new(320i32, 420i32)
+        let ra = a.eng.load_qml_source("lists.qml", src)
+        let rb = b.eng.load_qml_source("lists.qml", src)
+        let steps: [(str, i64); 9] = [("n", 5i64), ("open", 0i64), ("n", 2i64), ("open", 1i64), ("word", 77777i64), ("n", 6i64), ("open", 0i64), ("word", 1i64), ("open", 1i64)]
+        for (name, v) in steps {
+            for which in 0..2 {
+                let val: osmund_shell.value.QmlVal = if name == "open" { .Bool { v: v == 1i64 } } else if name == "word" { .Str { v: "$v" } } else { .Int { v: v } }
+                if which == 0 {
+                    a.eng.set_prop(ra, name, move val)
+                    a.eng.flush_bindings(); a.eng.expand_repeaters(); a.eng.sync_loaders()
+                    a.settle_layout()
+                } else {
+                    b.eng.set_prop(rb, name, move val)
+                    b.eng.flush_bindings(); b.eng.expand_repeaters(); b.eng.sync_loaders()
+                    // As if nothing were known about the round before
+                    b.layout.shape = 0u64
+                    b.settle_layout()
+                }
+            }
+            for id in a.layout.paint_list { assert a.eng.nodes[id.to_u64()].window == (a.eng.nodes[ra.to_u64()].id_map.get_view("win") ?? 0u32) }
+            assert a.eng.nodes.len() == b.eng.nodes.len() && a.layout.paint_list == b.layout.paint_list
+            for i in 0..a.eng.nodes.len() {
+                assert a.eng.nodes[i].computed_visible == b.eng.nodes[i].computed_visible
+                assert a.eng.nodes[i].abs_x == b.eng.nodes[i].abs_x && a.eng.nodes[i].abs_y == b.eng.nodes[i].abs_y
+                assert a.eng.nodes[i].comp_w == b.eng.nodes[i].comp_w && a.eng.nodes[i].comp_h == b.eng.nodes[i].comp_h
+            }
+        }
+        // A caret on a page that is shut is no reason to draw, on one that is open it is
+        a.eng.layout_dirty = false
+        a.eng.damage_dirty = false
+        a.eng.set_prop(ra, "beam", .Bool { v: false })
+        a.eng.flush_bindings()
+        let caret = a.eng.nodes[ra.to_u64()].id_map.get_view("caret") ?? 0u32
+        a.eng.layout_dirty = false
+        a.eng.damage_dirty = false
+        a.eng.set_prop(caret, "visible", .Bool { v: true })
+        assert !a.eng.layout_dirty && !a.eng.damage_dirty
+        a.eng.set_prop(ra, "open", .Bool { v: false })
+        a.eng.flush_bindings()
+        a.settle_layout()
+        assert a.eng.nodes[caret.to_u64()].computed_visible
+        a.eng.set_prop(caret, "visible", .Bool { v: false })
+        assert a.eng.layout_dirty && a.eng.damage_dirty
     }
 }

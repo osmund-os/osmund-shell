@@ -112,3 +112,7 @@ osmund-shell ai diagnose
 osmund-shell mcp
 osmund-shell ai stop
 ```
+
+## License
+
+[MIT](LICENSE). Notices for built binaries: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).

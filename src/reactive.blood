@@ -414,6 +414,12 @@ pub struct SceneNode {
     pub comp_w: i32
     pub comp_h: i32
     pub computed_visible: bool
+    /// What is in it is cut off at its round corners (`ClippingRectangle`)
+    pub round_clip: bool
+    /// Its contents begin inside its border, not under it (`contentInsideBorder`)
+    pub content_inside: bool
+    /// The outermost item that turns it, itself included
+    pub turned_by: u32
     /// The window it was last laid out in
     pub window: u32
     pub eff_opacity: f64
@@ -571,6 +577,9 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         comp_w: 0i32
         comp_h: 0i32
         computed_visible: true
+        round_clip: false
+        content_inside: true
+        turned_by: INVALID_NODE
         window: INVALID_NODE
         eff_opacity: 1.0
         has_clip: false
@@ -1185,6 +1194,10 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
             at = up
         }
     }
+    if e.nodes[ni].round_clip && sym > osmund_shell.intern.SYM_MAX_HOT && e.intern.resolve(sym) == "contentInsideBorder" {
+        e.nodes[ni].content_inside = osmund_shell.value.to_bool(val)
+        e.layout_dirty = true
+    }
     if sym == e.sym_scale { e.nodes[ni].grow = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
     if sym == e.sym_origin { e.nodes[ni].grow_from = osmund_shell.value.to_i64(val).to_i32() }
     if sym == e.sym_rotation { e.nodes[ni].rotation = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
@@ -1538,6 +1551,7 @@ priv fn Engine.instantiate_object(
     let sroot = if own { nid } else { around }
     let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
     node.own_scope = own
+    if is_clipping_type(tname) { node.round_clip = true; node.clip = true }
     node.qml_id = qid.clone()
     let on_prop = e.docs[di].arena.objects[obj_id.to_u64()].on_prop.clone()
     if !on_prop.is_empty() && parent.to_u64() < e.nodes.len() {
@@ -1896,6 +1910,8 @@ priv fn Engine.forget_dead_nodes(mut e: Engine) {
     e.makers = move kept
 }
 
+priv fn is_clipping_type(tname: str) -> bool { tname == "ClippingRectangle" || tname == "ClippingWrapperRectangle" }
+
 /// Brings `kinds` up to date.
 pub fn Engine.sort_kinds(mut e: Engine) {
     if e.kinds_of == e.shape_no { return }
@@ -1937,6 +1953,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     if base_kind != .Custom {
         if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
+        if is_clipping_type(base_tname) { e.nodes[ni].round_clip = true; e.nodes[ni].clip = true }
         e.shape_no += 1u64
         if (base_kind == .RowLayout || base_kind == .ColumnLayout || base_kind == .GridLayout)
             && !e.nodes[ni].props.contains(osmund_shell.intern.SYM_SPACING) {

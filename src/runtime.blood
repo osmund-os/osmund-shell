@@ -921,23 +921,79 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
     std.num.clamp(best, 1u64, 60_000u64).to_i32()
 }
 
-/// Takes new pictures for the live Images on the screen (`picture.blood`).
-pub fn ShellRuntime.poll_frames(mut rt: ShellRuntime, now_ms: u64) needs { std.sys.Fs } {
+/// Takes new pictures for the live Images on the screen (`picture.blood`): the compositor shows them by
+/// itself where it can, and they are copied where it can't.
+pub fn ShellRuntime.poll_frames(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx, now_ms: u64) needs { std.sys.Fs, osmund_shell.wl_shm.Kernel, std.sys.Clock } {
+    let was_live = rt.live
     rt.live = false
     rt.eng.sort_kinds()
+    let below: Vec<u32> = Vec.new()
     for at in 0..rt.eng.kinds.pictures.len() {
         let id = rt.eng.kinds.pictures[at]
         let i = id.to_u64()
         if !osmund_shell.picture.is_live(rt.eng.nodes[i].picture) || !rt.eng.nodes[i].computed_visible || !rt.eng.nodes[i].alive { continue }
         rt.live = true
-        if rt.font_eng.pictures.look(id, rt.eng.nodes[i].picture, now_ms) {
+        let under = rt.show_below(mut ctx, i, now_ms)
+        // What was shown last isn't what there is now
+        if !under && rt.eng.nodes[i].hole { let _ = rt.font_eng.pictures.forget(id) }
+        if under { below.push(id) }
+        else if rt.font_eng.pictures.look(id, rt.eng.nodes[i].picture, now_ms) {
+            rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
+            rt.eng.damage_dirty = true
+        }
+        if rt.eng.nodes[i].hole != under {
+            rt.eng.nodes[i].hole = under
             rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
             rt.eng.damage_dirty = true
         }
         let stale = rt.font_eng.pictures.is_stale(id, now_ms)
         rt.eng.set_prop(id, "stale", .Bool { v: stale })
+        // What a program has to write for nobody to have to scale it
+        let fine = std.num.max(osmund_shell.wl_ffi.fine_scale(ctx), osmund_shell.layout.WHOLE)
+        rt.eng.set_prop(id, "pixelWidth", .Int { v: osmund_shell.layout.at_scale(rt.eng.nodes[i].comp_w, fine).to_i64() })
+        rt.eng.set_prop(id, "pixelHeight", .Int { v: osmund_shell.layout.at_scale(rt.eng.nodes[i].comp_h, fine).to_i64() })
     }
+    if was_live || rt.live { osmund_shell.wl_ffi.keep_under(mut ctx, below) }
     if rt.eng.dirty_queue.len() > 0u64 { rt.eng.flush_bindings() }
+}
+
+/// Lets the compositor show a live Image below its window. False when it has to be drawn here after all.
+priv fn ShellRuntime.show_below(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx, i: u64, now_ms: u64) -> bool needs { std.sys.Fs, osmund_shell.wl_shm.Kernel, std.sys.Clock } {
+    if osmund_shell.wl_ffi.fine_scale(ctx) <= 0i32 || rt.eng.nodes[i].mirror || rt.eng.nodes[i].eff_opacity < 1.0 { return false }
+    let win = rt.eng.nodes[i].window.to_u64()
+    if win >= rt.eng.nodes.len() || rt.eng.nodes[win].surface_id == 0u32 { return false }
+    let up = i
+    while up < rt.eng.nodes.len() {
+        if rt.eng.nodes[up].rotation != 0.0 || rt.eng.nodes[up].grow != 1.0 { return false }
+        if up == win { break }
+        up = rt.eng.nodes[up].parent.to_u64()
+    }
+    let box = osmund_shell.layout.Rect { x: rt.eng.nodes[i].abs_x - rt.eng.nodes[win].abs_x, y: rt.eng.nodes[i].abs_y - rt.eng.nodes[win].abs_y, w: rt.eng.nodes[i].comp_w, h: rt.eng.nodes[i].comp_h }
+    let clip = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: rt.eng.nodes[win].comp_w, h: rt.eng.nodes[win].comp_h }
+    if rt.eng.nodes[i].has_clip {
+        clip = osmund_shell.layout.Rect.intersect(clip, osmund_shell.layout.Rect {
+            x: rt.eng.nodes[i].clip_x - rt.eng.nodes[win].abs_x, y: rt.eng.nodes[i].clip_y - rt.eng.nodes[win].abs_y, w: rt.eng.nodes[i].clip_w, h: rt.eng.nodes[i].clip_h
+        })
+    }
+    if move osmund_shell.picture.find(rt.eng.nodes[i].picture) is .Some(found) {
+        let head = found.head
+        let place = osmund_shell.picture.place_in(head.width, head.height, box, clip, rt.eng.nodes[i].fill_mode)
+        if place.w <= 0i32 || place.h <= 0i32 || place.from_w <= 0i32 || place.from_h <= 0i32 {
+            let (fd, _i, _l, _h) = found.apart()
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        }
+        if osmund_shell.wl_ffi.show_under(mut ctx, rt.eng.nodes[win].surface_id, rt.eng.nodes[i].id, move found, place) {
+            if rt.font_eng.pictures.note(rt.eng.nodes[i].id, rt.eng.nodes[i].picture, head, now_ms) {
+                rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
+                rt.eng.damage_dirty = true
+            }
+            return true
+        }
+    }
+    // Missing, or just being made again: the last picture stays for a moment
+    rt.eng.nodes[i].hole && osmund_shell.wl_ffi.has_under(ctx, rt.eng.nodes[i].id)
+        && !osmund_shell.picture.has_ended(rt.eng.nodes[i].picture) && !rt.font_eng.pictures.is_stale(rt.eng.nodes[i].id, now_ms)
 }
 
 /// Fires due `Timer` nodes based on monotonic millisecond clock.
@@ -1511,6 +1567,8 @@ pub fn ShellRuntime.present_wayland(
         round += 1u32
     }
     rt.eng.damage_dirty = false
+    // A live picture moves with the item that shows it
+    if rt.live { let now = rt.eng.now_ms; rt.poll_frames(mut ctx, now) }
 
     // 1. Nothing here may look like a locked screen without being one
     rt.refuse_session_lock()

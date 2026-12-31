@@ -62,6 +62,32 @@ struct Window {
     buffers: Vec<Buffer>
 }
 
+/// A live picture that lies below a window and shows through a hole in it. The compositor reads it from the
+/// file of the program that makes it (`picture.blood`); nothing is copied here.
+struct Under {
+    node: u32
+    window: u32
+    surface: u32
+    sub: u32
+    view: u32
+    pool: u32
+    fd: i64
+    /// Which file that is, and its size when it was handed over
+    inode: u64
+    len: u64
+    shots: Vec<Shot>
+    seq: u64
+    place: Place
+}
+
+/// One of the places in the file, as a buffer.
+@derive(Copy)
+struct Shot { id: u32, from: u32, w: i32, h: i32, row: i32 }
+
+/// Where it shows, in points inside its window, and which part of the picture that is, in 256ths of a pixel.
+@derive(Copy, Eq)
+pub struct Place { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub from_x: i32, pub from_y: i32, pub from_w: i32, pub from_h: i32 }
+
 @derive(Copy)
 pub struct Input {
     pub kind: u32
@@ -132,6 +158,8 @@ pub struct Client {
     about: u32
     synced: u32
     windows: Vec<Window>
+    subs: u32
+    unders: Vec<Under>
     pub input: Vec<Input>
     finger: i32
     finger_window: u32
@@ -211,7 +239,7 @@ fn Client.start(fd: i32, nr: Calls, note_fd: i64, note_at: i64, mail_fd: i64, ma
         out: Vec.with_capacity(1024u64), inbox: Vec.with_capacity(4096u64), next: 3u32
         compositor: 0u32, shm: 0u32, shell: 0u32, seat: 0u32, output: 0u32, touch: 0u32, pointer: 0u32, caps: 0u32
         width: 0i32, height: 0i32, scale: 1i32, logical_w: 0i32, logical_h: 0i32, asked: 0i32, asked_last: false, name: "", views: 0u32, parts: 0u32, outputs: 0u32, about: 0u32, synced: 0u32
-        windows: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, over: 0u32, x: 0i32, y: 0i32
+        windows: Vec.new(), subs: 0u32, unders: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, over: 0u32, x: 0i32, y: 0i32
         broken: note_at < 0i64 || mail_at < 0i64
         refused: ""
     }
@@ -402,6 +430,7 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
         if kind == "wl_compositor" { c.compositor = c.bind(name, kind, has, 4u32) }
         else if kind == "wl_shm" { c.shm = c.bind(name, kind, has, 1u32) }
         else if kind == "zwlr_layer_shell_v1" { c.shell = c.bind(name, kind, has, 3u32) }
+        else if kind == "wl_subcompositor" { c.subs = c.bind(name, kind, has, 1u32) }
         else if kind == "wp_viewporter" { c.views = c.bind(name, kind, has, 1u32) }
         else if kind == "wp_fractional_scale_manager_v1" { c.parts = c.bind(name, kind, has, 1u32) }
         else if kind == "zxdg_output_manager_v1" { c.outputs = c.bind(name, kind, has, 3u32); c.ask_about() }
@@ -636,7 +665,113 @@ pub fn Client.touchable(mut c: Client, id: u32, rects: [i32]) {
     c.ask(area, 0u32, [])
 }
 
+/// Whether live pictures can be shown without copying them.
+pub fn Client.can_show_under(c: Client) -> bool { c.subs != 0u32 && c.views != 0u32 && c.shm != 0u32 }
+
+pub fn Client.has_under(c: Client, node: u32) -> bool {
+    for i in 0..c.unders.len() { if c.unders[i].node == node { return true } }
+    false
+}
+
+/// The file a live picture was last shown from.
+pub fn Client.under_file(c: Client, node: u32, window: u32) -> Option<(u64, u64)> {
+    for i in 0..c.unders.len() { if c.unders[i].node == node && c.unders[i].window == window { return .Some((c.unders[i].inode, c.unders[i].len)) } }
+    .None
+}
+
+/// Hands over the file of a live picture. Takes `fd`.
+pub fn Client.open_under(mut c: Client, node: u32, window: u32, fd: i64, inode: u64, len: u64) -> bool needs { Kernel, std.sys.Clock } {
+    c.drop_under(node)
+    let parent = 0u32
+    for i in 0..c.windows.len() { if c.windows[i].id == window && c.windows[i].ready { parent = c.windows[i].surface } }
+    if parent == 0u32 || !c.can_show_under() || len > 2_000_000_000u64 { shut(c.nr, fd); return false }
+    let pool = c.new_id()
+    if !c.send_pool(pool, fd, len.to_i64()) { shut(c.nr, fd); return false }
+    let surface = c.new_id()
+    c.ask(c.compositor, 0u32, [surface])
+    let sub = c.new_id()
+    c.ask(c.subs, 1u32, [sub, surface, parent])
+    c.ask(sub, 3u32, [parent])
+    // Its pictures come when they come, not with the window's
+    c.ask(sub, 5u32, [])
+    let view = c.new_id()
+    c.ask(c.views, 1u32, [view, surface])
+    // Touches are the window's
+    let area = c.new_id()
+    c.ask(c.compositor, 1u32, [area])
+    c.ask(surface, 5u32, [area])
+    c.ask(area, 0u32, [])
+    c.unders.push(Under {
+        node, window, surface, sub, view, pool, fd, inode, len, shots: Vec.new(), seq: 0u64
+        place: Place { x: -1i32, y: -1i32, w: 0i32, h: 0i32, from_x: 0i32, from_y: 0i32, from_w: 0i32, from_h: 0i32 }
+    })
+    true
+}
+
+/// Shows picture number `seq`, which lies at `from` in the file, or the same one in another place.
+pub fn Client.show_under(mut c: Client, node: u32, seq: u64, from: u32, w: i32, h: i32, row: i32, place: Place) needs { Kernel, std.sys.Clock } {
+    let i = 0u64
+    while i < c.unders.len() && c.unders[i].node != node { i += 1u64 }
+    if i >= c.unders.len() || (c.unders[i].seq == seq && c.unders[i].place == place) { return }
+    let surface = c.unders[i].surface
+    let shot = 0u32
+    for s in c.unders[i].shots { if s.from == from && s.w == w && s.h == h && s.row == row { shot = s.id } }
+    if shot == 0u32 {
+        // Another size of picture: the old places are no use any more
+        if c.unders[i].shots.len() >= 8u64 {
+            for k in 0..c.unders[i].shots.len() { c.ask(c.unders[i].shots[k].id, 0u32, []) }
+            c.unders[i].shots.clear()
+        }
+        shot = c.new_id()
+        c.ask(c.unders[i].pool, 0u32, [shot, from, w.to_u32(), h.to_u32(), row.to_u32(), 1u32])
+        c.unders[i].shots.push(Shot { id: shot, from: from, w: w, h: h, row: row })
+    }
+    let old = c.unders[i].place
+    if old != place {
+        c.ask(c.unders[i].view, 1u32, [place.from_x.to_u32(), place.from_y.to_u32(), place.from_w.to_u32(), place.from_h.to_u32()])
+        c.ask(c.unders[i].view, 2u32, [place.w.to_u32(), place.h.to_u32()])
+        if old.x != place.x || old.y != place.y { c.ask(c.unders[i].sub, 1u32, [place.x.to_u32(), place.y.to_u32()]) }
+    }
+    c.ask(surface, 1u32, [shot, 0u32, 0u32])
+    c.ask(surface, 9u32, [0u32, 0u32, w.to_u32(), h.to_u32()])
+    c.ask(surface, 6u32, [])
+    // Where it lies counts from the window's next picture on
+    if old.x != place.x || old.y != place.y { for k in 0..c.windows.len() { if c.windows[k].id == c.unders[i].window { c.ask(c.windows[k].surface, 6u32, []) } } }
+    c.unders[i].seq = seq
+    c.unders[i].place = place
+    c.flush()
+}
+
+pub fn Client.drop_under(mut c: Client, node: u32) needs { Kernel } {
+    let i = c.unders.len()
+    while i > 0u64 {
+        i -= 1u64
+        if c.unders[i].node != node { continue }
+        c.ask(c.unders[i].view, 0u32, [])
+        c.ask(c.unders[i].sub, 0u32, [])
+        c.ask(c.unders[i].surface, 0u32, [])
+        for k in 0..c.unders[i].shots.len() { c.ask(c.unders[i].shots[k].id, 0u32, []) }
+        c.ask(c.unders[i].pool, 1u32, [])
+        shut(c.nr, c.unders[i].fd)
+        let _ = try c.unders.remove(i)
+    }
+}
+
+/// Takes away every live picture that isn't one of these.
+pub fn Client.keep_under(mut c: Client, nodes: [u32]) needs { Kernel } {
+    let gone: Vec<u32> = Vec.new()
+    for i in 0..c.unders.len() {
+        let kept = false
+        for n in nodes { if n == c.unders[i].node { kept = true } }
+        if !kept { gone.push(c.unders[i].node) }
+    }
+    for n in gone { c.drop_under(n) }
+}
+
 pub fn Client.close_window(mut c: Client, id: u32) needs { Kernel, std.sys.Clock } {
+    let below: Vec<u32> = Vec.new()
+    for i in 0..c.unders.len() { if c.unders[i].window == id { below.push(c.unders[i].node) } }
+    for n in below { c.drop_under(n) }
     for i in 0..c.windows.len() {
         if c.windows[i].id != id { continue }
         if c.windows[i].part != 0u32 { c.ask(c.windows[i].part, 0u32, []) }
@@ -657,13 +792,8 @@ fn Client.drop_buffer(mut c: Client, i: u64, b: u64) needs { Kernel } {
     shut(c.nr, c.windows[i].buffers[b].fd)
 }
 
-/// Makes shared memory for one picture and tells the compositor about it.
-fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Kernel, std.sys.Clock } {
-    let bytes = w.to_i64() * h.to_i64() * 4i64
-    let name: [u8] = "osmund-shell\0"
-    let fd: i64 = try { Kernel.named(c.nr.memfd, name, 1i64)? } catch { _ => -1i64 }
-    if fd < 0i64 { return .None }
-    let pool = c.new_id()
+/// wl_shm.create_pool, the one request here that carries a file.
+fn Client.send_pool(mut c: Client, pool: u32, fd: i64, bytes: i64) -> bool needs { Kernel, std.sys.Clock } {
     // Everything before it has to be on its way first
     c.flush()
     let at = c.note_at.to_u64()
@@ -682,11 +812,21 @@ fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Ke
     // wl_shm.create_pool
     put_u32(mut note, c.shm); put_u32(mut note, 16u32 << 16u32); put_u32(mut note, pool); put_u32(mut note, bytes.to_u32())
     let sent = try {
-        let _ = Kernel.call2(c.nr.truncate, fd, bytes)?
         let _ = Kernel.put_bytes(c.nr.pwrite, c.note_fd, note, note.len().to_i64(), 0i64)?
         Kernel.call3(c.nr.sendmsg, c.fd.to_i64(), c.note_at, 0x4000i64)? == 16i64
     } catch { _ => false }
-    if !sent { shut(c.nr, fd); c.broken = true; return .None }
+    sent
+}
+
+/// Makes shared memory for one picture and tells the compositor about it.
+fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Kernel, std.sys.Clock } {
+    let bytes = w.to_i64() * h.to_i64() * 4i64
+    let name: [u8] = "osmund-shell\0"
+    let fd: i64 = try { Kernel.named(c.nr.memfd, name, 1i64)? } catch { _ => -1i64 }
+    if fd < 0i64 { return .None }
+    let sized = try { let _ = Kernel.call2(c.nr.truncate, fd, bytes)?; true } catch { _ => false }
+    let pool = c.new_id()
+    if !sized || !c.send_pool(pool, fd, bytes) { shut(c.nr, fd); c.broken = true; return .None }
     let id = c.new_id()
     // ARGB8888, colours already multiplied by alpha
     c.ask(pool, 0u32, [id, 0u32, w.to_u32(), h.to_u32(), w.to_u32() * 4u32, 0u32])

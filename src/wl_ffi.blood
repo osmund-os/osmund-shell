@@ -464,6 +464,23 @@ pub fn set_buffer_scale(mut ctx: OssCtx, surface_id: u32, scale: i32) needs { ui
     }
 }
 
+/// Shows a live picture below a window without copying it. False when this display can't.
+pub fn show_under(mut ctx: OssCtx, surface_id: u32, node: u32, move found: osmund_shell.picture.Found, place: osmund_shell.wl_shm.Place) -> bool needs { osmund_shell.wl_shm.Kernel, std.sys.Clock, std.sys.Fs } {
+    let (fd, inode, len, head) = found.apart()
+    if ctx.direct.len() == 0u64 || !ctx.direct[0u64].can_show_under() { std.sys.Fs.close_quiet(move fd); return false }
+    if ctx.direct[0u64].under_file(node, surface_id) is .Some(was) && was == (inode, len) { std.sys.Fs.close_quiet(move fd) }
+    else if !ctx.direct[0u64].open_under(node, surface_id, std.os.into_raw(move fd).to_i64(), inode, len) { return false }
+    ctx.direct[0u64].show_under(node, head.seq, head.from.to_u32(), head.width, head.height, head.row.to_i32(), place)
+    true
+}
+
+pub fn has_under(ctx: OssCtx, node: u32) -> bool { ctx.direct.len() > 0u64 && ctx.direct[0u64].has_under(node) }
+
+/// Takes away live pictures that are no longer shown.
+pub fn keep_under(mut ctx: OssCtx, nodes: [u32]) needs { osmund_shell.wl_shm.Kernel } {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].keep_under(nodes) }
+}
+
 pub fn commit_frame(
     pixels: [u32],
     mut ctx: OssCtx,

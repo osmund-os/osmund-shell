@@ -2171,6 +2171,9 @@ pub fn Engine.flush_bindings(mut e: Engine) {
 priv fn Engine.settle_bindings(mut e: Engine) {
     if e.flushing { return }
     e.flushing = true
+    // A script may be in the middle of a function. Its variables are not what a binding means by those names
+    let scopes = std.mem.take(mut e.scopes)
+    let module = std.mem.replace(mut e.cur_module_oid, osmund_shell.value.INVALID_REF)
     let pass: u32 = 0u32
     while e.dirty_queue.len() > 0u64 && pass < 8u32 {
         pass += 1u32
@@ -2211,6 +2214,8 @@ priv fn Engine.settle_bindings(mut e: Engine) {
             e.dirty_queue.clear()
         }
     }
+    e.scopes = move scopes
+    e.cur_module_oid = module
     e.flushing = false
     if e.heading.len() > 0u64 { e.set_out() }
 }
@@ -7364,4 +7369,18 @@ test "Image visible binding reads bare status so Dock running-app icons replace 
     assert rid != INVALID_NODE
     assert osmund_shell.value.to_bool(eng.get_prop(rid, "emptyShown")) == false
     assert osmund_shell.value.to_bool(eng.get_prop(rid, "fileShown")) == true
+}
+
+test "a binding worked out while a script runs doesn't see the script's own variables" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("names.qml", "Item { id: root; property int n: 0; property string label: 'mine'; property string shown: label + n; Image { id: pic; source: root.n > 0 ? '/a.png' : ''; visible: status === Image.Ready } function go(): string { const label = 'theirs'; const status = 'busy'; root.n = 1; const now = root.shown; return now + ' ' + label + ' ' + pic.visible; } function later() { root.n = 0; root.n = 2; } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    // The script reads a value that has to be worked out first, and still has its own variables afterwards
+    std.test.assert_eq("in the script", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "mine1 theirs true")
+    // And the binding still knows what it depends on
+    let _ = eng.invoke_method(rid, "later", none)
+    eng.flush_bindings()
+    let pic = eng.nodes[rid.to_u64()].id_map.get_view("pic") ?? 0u32
+    std.test.assert_eq("after it", (osmund_shell.value.to_string(eng.get_prop(rid, "shown")), osmund_shell.value.to_bool(eng.get_prop(pic, "visible"))), ("mine2", true))
 }

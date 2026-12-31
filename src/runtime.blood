@@ -71,6 +71,7 @@ pub struct ShellRuntime {
     pub active_layout_pkg: str
     pub active_layout_pkg_dir: str
     pub safe_areas: Map<str, SafeAreaInsets>
+    priv os_safe_area: SafeAreaInsets
     priv safe_area_cfg_path: str
     priv safe_area_cfg_mtime_ns: i64
     priv safe_area_cfg_size: u64
@@ -121,6 +122,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         active_layout_pkg: ""
         active_layout_pkg_dir: ""
         safe_areas: Map.new()
+        os_safe_area: empty_safe_area()
         safe_area_cfg_path: ""
         safe_area_cfg_mtime_ns: -1i64
         safe_area_cfg_size: 0u64
@@ -547,14 +549,23 @@ pub fn ShellRuntime.active_monitor_name(rt: ShellRuntime) -> str {
     "default"
 }
 
-/// Resolves the active `SafeAreaInsets` for the current monitor (falling back to `"primary"`, `"default"`, `"*"`).
+/// Resolves the active `SafeAreaInsets` for the current monitor, auto-merging OS/mobile notch
+/// `safe_insets` (`ui.DisplayMetrics`) with `~/.config/osmund/display-safe-areas.json`.
 pub fn ShellRuntime.active_safe_area(rt: ShellRuntime) -> SafeAreaInsets {
-    let mon = rt.active_monitor_name()
-    if rt.safe_areas.get_view(mon) is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
-    if rt.safe_areas.get_view("primary") is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
-    if rt.safe_areas.get_view("default") is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
-    if rt.safe_areas.get_view("*") is .Some(v) { return SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
-    empty_safe_area()
+    let cfg = {
+        let mon = rt.active_monitor_name()
+        if rt.safe_areas.get_view(mon) is .Some(v) { SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+        else if rt.safe_areas.get_view("primary") is .Some(v) { SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+        else if rt.safe_areas.get_view("default") is .Some(v) { SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+        else if rt.safe_areas.get_view("*") is .Some(v) { SafeAreaInsets { top: v.top, right: v.right, bottom: v.bottom, left: v.left } }
+        else { empty_safe_area() }
+    }
+    SafeAreaInsets {
+        top: std.num.max(cfg.top, rt.os_safe_area.top)
+        right: std.num.max(cfg.right, rt.os_safe_area.right)
+        bottom: std.num.max(cfg.bottom, rt.os_safe_area.bottom)
+        left: std.num.max(cfg.left, rt.os_safe_area.left)
+    }
 }
 
 /// Applies per-monitor `SafeAreaInsets` live onto `LayoutEngine` and marks layout/damage dirty.
@@ -1068,6 +1079,8 @@ pub fn ShellRuntime.sync_wayland_outputs(
     mut rt: ShellRuntime,
     ctx: osmund_shell.wl_ffi.OssCtx,
 ) {
+    let (st, sr, sb, sl) = osmund_shell.wl_ffi.display_safe_insets(ctx)
+    rt.os_safe_area = SafeAreaInsets { top: st, right: sr, bottom: sb, left: sl }
     let cnt = osmund_shell.wl_ffi.output_count(ctx)
     if cnt == 0u32 { return }
     rt.eng.screens.clear()
@@ -1523,7 +1536,10 @@ pub fn ipc_client_request(sock_path: str, req_line: str) -> str needs { std.sys.
     let bytes: [u8] = payload
     std.sys.Net.send(fd, bytes)?
     let resp = std.bytes.Bytes.with_capacity(512u64)
-    let _ = std.sys.Net.recv_upto(fd, mut resp, 65536u64)?
+    while resp.len() < 65536u64 {
+        let got = std.sys.Net.recv_upto(fd, mut resp, 65536u64 - resp.len())?
+        if got == 0u64 { break }
+    }
     resp.to_str()?
 }
 
@@ -1598,6 +1614,7 @@ pub fn ShellRuntime.poll_ipc_listener(
         try {
             let client = std.sys.Net.accept_nonblocking(listener)?
             defer std.sys.Net.close_quiet(move client)
+            let _ = try std.sys.Net.set_nonblocking(client, false)
             let req_buf = std.bytes.Bytes.with_capacity(256u64)
             let n = std.sys.Net.recv_upto(client, mut req_buf, 8192u64)?
             if n > 0u64 {
@@ -1776,16 +1793,23 @@ pub fn ShellRuntime.has_new_work(rt: ShellRuntime) -> bool {
 }
 
 /// Sends queued `Hyprland.dispatch(cmd)` calls over the window manager's socket.
-pub fn ShellRuntime.flush_dispatches(mut rt: ShellRuntime) needs { std.sys.Unix, std.sys.Net } {
-    if rt.eng.hypr_dispatch_queue.len() == 0u64 { return }
-    let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
-    for c in move cmds {
-        let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+pub fn ShellRuntime.flush_dispatches(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if rt.eng.hypr_dispatch_queue.len() > 0u64 {
+        let cmds = std.mem.take(mut rt.eng.hypr_dispatch_queue)
+        for c in move cmds {
+            let _ = osmund_shell.hyprland.hypr_dispatch_sock(rt.hypr_sock_cmd, c)
+        }
+    }
+    if rt.eng.i3_dispatch_queue.len() > 0u64 {
+        let icmds = std.mem.take(mut rt.eng.i3_dispatch_queue)
+        for c in move icmds {
+            let _ = osmund_shell.i3.dispatch(c)
+        }
     }
 }
 
-/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS) when requested by QML.
-pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Process, std.sys.Unix, std.sys.Net } {
+/// Refreshes live Linux services (PipeWire, Bluetooth, NetworkManager, MPRIS, SystemTray) when requested by QML.
+pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Unix, std.sys.Net } {
     rt.flush_dispatches()
 
     if rt.enable_processes && rt.eng.services_requested {
@@ -1794,7 +1818,19 @@ pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Pro
         rt.eng.bt_enabled = rt.eng.bt_state.enabled
         rt.eng.net_state = osmund_shell.services_live.probe_network()
         rt.eng.mpris_players = osmund_shell.services_live.probe_mpris()
-        for name in ["Bluetooth", "Networking", "Mpris"] { rt.eng.service_changed(name) }
+        let tray_ids = osmund_shell.services_live.probe_system_tray()
+        rt.eng.tray_items.clear()
+        for tid in move tray_ids {
+            rt.eng.tray_items.push(osmund_shell.services_live.TrayItem {
+                id: tid.clone()
+                title: tid.clone()
+                icon: ""
+                tooltip_title: tid
+                tooltip_desc: ""
+                has_menu: false
+            })
+        }
+        for name in ["Bluetooth", "Networking", "Mpris", "SystemTray"] { rt.eng.service_changed(name) }
         rt.eng.flush_bindings()
         rt.eng.services_requested = false
     }

@@ -954,7 +954,7 @@ priv fn paint_items(
                     line_y += line_h
                 }
             }
-            .Image => {
+            .Image | .ScreencopyView => {
                 if n.props.get_view(osmund_shell.intern.SYM_SOURCE) is .Some(sv) {
                     let src_s = osmund_shell.value.to_string(sv)
                     if !src_s.is_empty() && src_s != "undefined" {
@@ -965,6 +965,8 @@ priv fn paint_items(
                             )
                         }
                     }
+                } else if n.kind == .ScreencopyView && col != 0u32 {
+                    px_count += draw_rounded_rect(mut fb, fb_w, fb_h, lx, ly, n.comp_w, n.comp_h, n.radius, col, 0i32, 0u32, eff_clip)
                 }
             }
             .Shape => {

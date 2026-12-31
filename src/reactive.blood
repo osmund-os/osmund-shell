@@ -236,6 +236,8 @@ pub struct TimerState {
     pub running: bool
     pub repeat: bool
     pub next_fire_ms: u64
+    pub triggered_on_start: bool
+    pub started_once: bool
 }
 
 pub struct ProcessState {
@@ -1236,6 +1238,16 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
     if sym == osmund_shell.intern.SYM_TEXT {
         return .Str { v: e.nodes[ni].text.clone() }
     }
+    // Qt Quick Image.status: Null=0, Ready=1, Loading=2, Error=3.
+    // Dock.qml hides the fallback letter while `status === Image.Ready`.
+    if e.nodes[ni].kind == .Image && sym == osmund_shell.intern.SYM_STATUS {
+        e.record_dep(node_id, osmund_shell.intern.SYM_SOURCE)
+        let src = if e.nodes[ni].props.get_view(osmund_shell.intern.SYM_SOURCE) is .Some(sv) {
+            osmund_shell.value.to_string(sv)
+        } else { "" }
+        if src.is_empty() || src == "undefined" { return .Int { v: 0i64 } }
+        return .Int { v: 1i64 }
+    }
     if e.nodes[ni].props.get_view(sym) is .Some(v) {
         return v.to_owned()
     }
@@ -1602,6 +1614,8 @@ priv fn Engine.instantiate_object(
             running: false
             repeat: false
             next_fire_ms: 0u64
+            triggered_on_start: false
+            started_once: false
         })
     } else if kind == .Process {
         e.processes.push(ProcessState {
@@ -2086,6 +2100,8 @@ priv fn Engine.sync_subsystem_metadata(mut e: Engine) {
         let run = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_RUNNING))
         let rep = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_REPEAT))
         if iv > 0i64 { e.timers[i].interval_ms = iv.to_u64() }
+        let tos_sym = e.intern.intern("triggeredOnStart")
+        e.timers[i].triggered_on_start = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, tos_sym))
         e.timers[i].running = run
         e.timers[i].repeat = rep
     }
@@ -3635,7 +3651,8 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
                 || name == "Notifications" || name == "NotificationUrgency" || name == "Greetd" || name == "GreetdState"
                 || name == "Polkit" || name == "Pam" || name == "PamResult"
                 || name == "ToplevelManager" || name == "WindowManager"
-                || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock" {
+                || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock"
+                || name == "Image" {
                 return .Str { v: "__GLOBAL__$name" }
             }
             // Namespace-aliased imports (`import qs.Commons as Commons`)
@@ -3685,7 +3702,8 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
             if e.nodes[node_id.to_u64()].props.contains(sym)
                 || sym == osmund_shell.intern.SYM_WIDTH || sym == osmund_shell.intern.SYM_HEIGHT
                 || sym == osmund_shell.intern.SYM_VISIBLE || sym == osmund_shell.intern.SYM_TEXT
-                || sym == osmund_shell.intern.SYM_IMPLICIT_WIDTH || sym == osmund_shell.intern.SYM_IMPLICIT_HEIGHT {
+                || sym == osmund_shell.intern.SYM_IMPLICIT_WIDTH || sym == osmund_shell.intern.SYM_IMPLICIT_HEIGHT
+                || (sym == osmund_shell.intern.SYM_STATUS && e.nodes[node_id.to_u64()].kind == .Image) {
                 return e.get_prop_by_sym(node_id, sym)
             }
         }
@@ -3826,7 +3844,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
 /// again when `service_changed` is called for it.
 priv fn is_live_service(gname: str) -> bool {
     gname == "DesktopEntries" || gname == "UPower" || gname == "Networking" || gname == "Bluetooth"
-        || gname == "Pipewire" || gname == "Mpris" || gname == "Hyprland"
+        || gname == "Pipewire" || gname == "Mpris" || gname == "Hyprland" || gname == "ToplevelManager"
 }
 priv fn Engine.record_service(mut e: Engine, gname: str) {
     if e.active_binding == INVALID_NODE || !is_live_service(gname) { return }
@@ -3886,6 +3904,21 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "focusedWorkspace" {
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "id", .Int { v: e.hypr_focused_ws })
+            let tops: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            if e.hypr_toplevels_arr != osmund_shell.value.INVALID_REF {
+                let tn = e.heap.arr_len(e.hypr_toplevels_arr)
+                for ti in 0..tn {
+                    let tv = e.heap.arr_get(e.hypr_toplevels_arr, ti)
+                    if tv is .Object { id: cid } {
+                        let wv = e.heap.obj_get(cid, "workspace")
+                        let wid = if wv is .Object { id: woid } { osmund_shell.value.to_i64(e.heap.obj_get(woid, "id")) } else { 0i64 }
+                        if wid == e.hypr_focused_ws { tops.push(tv) }
+                    }
+                }
+            }
+            let toid = e.heap.alloc_object()
+            e.heap.obj_set(toid, "values", .Array { id: e.heap.alloc_array(move tops) })
+            e.heap.obj_set(oid, "toplevels", .Object { id: toid })
             return .Object { id: oid }
         }
         if prop == "activeToplevel" {
@@ -4170,6 +4203,12 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             return .Object { id: oid }
         }
     }
+    if gname == "Image" {
+        if prop == "Null" { return .Int { v: 0i64 } }
+        if prop == "Ready" { return .Int { v: 1i64 } }
+        if prop == "Loading" { return .Int { v: 2i64 } }
+        if prop == "Error" { return .Int { v: 3i64 } }
+    }
     if gname == "Text" {
         if prop == "ElideLeft" { return .Int { v: 0i64 } }
         if prop == "ElideRight" { return .Int { v: 1i64 } }
@@ -4420,7 +4459,7 @@ priv fn Engine.eval_builtin_call(
             let fb = if args.len() >= 2u64 { osmund_shell.value.to_string(args[1u64]) } else { "" }
             if name.starts_with("/") { return .Str { v: move name } }
             for i in 0..e.desktop_entries.len() {
-                if e.desktop_entries[i].icon == name && !e.desktop_entries[i].icon_path.is_empty() {
+                if (e.desktop_entries[i].icon == name || e.desktop_entries[i].id == name) && !e.desktop_entries[i].icon_path.is_empty() {
                     return .Str { v: e.desktop_entries[i].icon_path.clone() }
                 }
             }
@@ -5265,6 +5304,14 @@ priv fn Engine.eval_method_on_val(
             let mv = e.heap.obj_get(id, method)
             if mv is .Func { .. } {
                 return e.call_func_val(mv, args)
+            }
+            if method == "activate" || method == "close" {
+                let addr = osmund_shell.value.to_string(e.heap.obj_get(id, "address"))
+                if !addr.is_empty() && addr != "undefined" {
+                    let cmd = if method == "activate" { "focuswindow address:$addr" } else { "closewindow address:$addr" }
+                    e.hypr_dispatch_queue.push(cmd)
+                    e.hypr_refresh_requested = true
+                }
             }
             .Undefined
         }
@@ -6695,4 +6742,27 @@ test "1:1 Quickshell 0.3.2 parity: enums, PersistentProperties, ScriptModel, Ela
     for _ in 0..4u64 { px.push(0xFF040B1Cu32) }
     let cols = quantize_argb_hex(px, 2u64)
     assert cols.len() == 2u64 && cols[0u64] == "#c8102e" && cols[1u64] == "#040b1c"
+}
+
+test "Image.status is Null without a source so Dock fallback letters stay visible" {
+    let src = "ShellRoot {\n  id: root\n  property int ready: Image.Ready\n  property int nullStatus: Image.Null\n  Image { id: emptyIcon; source: \"\" }\n  Image { id: fileIcon; source: \"/usr/share/obuntu/quickshell/shell.qml\" }\n  property bool hideLetter: emptyIcon.status === Image.Ready\n  property bool showFile: fileIcon.status === Image.Ready\n}"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("image_status.qml", src)
+    assert rid != INVALID_NODE
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "ready")) == 1i64
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "nullStatus")) == 0i64
+    assert osmund_shell.value.to_bool(eng.get_prop(rid, "hideLetter")) == false
+    assert osmund_shell.value.to_bool(eng.get_prop(rid, "showFile")) == true
+    let empty_id = eng.nodes[rid.to_u64()].id_map.get_view("emptyIcon") ?? INVALID_NODE
+    assert empty_id != INVALID_NODE
+    assert osmund_shell.value.to_i64(eng.get_prop(empty_id, "status")) == 0i64
+}
+
+test "Image visible binding reads bare status so Dock running-app icons replace fallback letters" {
+    let src = "ShellRoot {\n  id: root\n  Image { id: emptyIcon; source: \"\"; visible: status === Image.Ready }\n  Image { id: fileIcon; source: \"/usr/share/icons/hicolor/64x64/apps/brave-browser.png\"; visible: status === Image.Ready }\n  property bool emptyShown: emptyIcon.visible\n  property bool fileShown: fileIcon.visible\n}"
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("image_status_ident.qml", src)
+    assert rid != INVALID_NODE
+    assert osmund_shell.value.to_bool(eng.get_prop(rid, "emptyShown")) == false
+    assert osmund_shell.value.to_bool(eng.get_prop(rid, "fileShown")) == true
 }

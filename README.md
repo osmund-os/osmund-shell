@@ -22,7 +22,7 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 | **Binary Size (`--opt z` / `--opt 3` / Linux GPU)** | **1.44 MB** (headless) · **1.70 MiB** (`--opt z` GPU) / **2.33 MiB** (`--opt 3` GPU) | **10.82 MB** (`11,077 KB`) | **4.6× – 7.5× smaller** |
 | **Dynamic Shared Libraries (`ldd`, headless / GPU)** | **10** (headless) · **~26** (live GPU via `ui` + `wgpu-native`) | **97** | **3.7× – 9.7× fewer libs** |
 | **QML Hot-Reload (`p50`)** | **0.087 ms** (`reactive.qml` CI) · **~28 ms** (full 97-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **54× faster micro reload** |
-| **Quickshell 0.3.2 Functional & Differential Parity** | **61 Bloodlang tests + functional runtime & live differential suite** | Reference | **Drop-In QML & CLI** |
+| **Quickshell 0.3.2 Functional & Differential Parity** | **65 Bloodlang tests + functional runtime & live differential suite** | Reference | **Drop-In QML & CLI** |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
@@ -75,7 +75,7 @@ Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 61 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 65 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

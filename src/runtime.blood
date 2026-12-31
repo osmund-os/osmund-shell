@@ -912,8 +912,13 @@ pub fn ShellRuntime.poll_timers(mut rt: ShellRuntime, now_ms: u64) -> u64 {
     for i in 0..rt.eng.timers.len() {
         if !rt.eng.timers[i].running { continue }
         if rt.eng.timers[i].next_fire_ms == 0u64 {
-            rt.eng.timers[i].next_fire_ms = now_ms + rt.eng.timers[i].interval_ms
-            continue
+            if rt.eng.timers[i].triggered_on_start && !rt.eng.timers[i].started_once {
+                rt.eng.timers[i].started_once = true
+                rt.eng.timers[i].next_fire_ms = now_ms
+            } else {
+                rt.eng.timers[i].next_fire_ms = now_ms + rt.eng.timers[i].interval_ms
+                continue
+            }
         }
         if now_ms >= rt.eng.timers[i].next_fire_ms {
             let nid = rt.eng.timers[i].node_id
@@ -1565,26 +1570,14 @@ pub fn ShellRuntime.present_wayland(
                             for _c in rt.eng.nodes[pnid].text.chars() { mb.push_str("●") }
                             mb.to_str() ?? rt.eng.nodes[pnid].text.clone()
                         } else { rt.eng.nodes[pnid].text.clone() }
-                        let off = text_bytes.len().to_u32()
-                        text_bytes.push_str(disp)
-                        let blen = text_bytes.len().to_u32() - off
                         let fam = rt.eng.nodes[pnid].font_family
                         let wt = rt.eng.nodes[pnid].font_weight
-                        let has_pua = false
-                        let dbytes: [u8] = disp
-                        let dpos: u64 = 0u64
-                        while dpos < dbytes.len() {
-                            let (cp, nxt) = osmund_shell.font.decode_utf8_at(dbytes, dpos)
-                            dpos = nxt
-                            if (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32 {
-                                has_pua = true
-                                break
-                            }
-                        }
-                        let face: u8 = if has_pua || fam.contains("Nerd") || fam.contains("Symbols") {
+                        let px_i = std.num.clamp(if rt.eng.nodes[pnid].font_px > 0i32 { rt.eng.nodes[pnid].font_px } else { 12i32 }, 7i32, 160i32)
+                        let px_f = px_i.to_f32()
+                        let base_face: u8 = if fam.contains("Nerd") || fam.contains("Symbols") {
                             ui.FACE_USER
                         } else if fam.contains("Mono") || fam.contains("mono") || fam.contains("Code") {
-                            ui.FACE_MONO
+                            if wt >= 650i32 { 18u8 } else { 17u8 }
                         } else if wt >= 650i32 {
                             ui.FACE_BOLD
                         } else if wt >= 550i32 {
@@ -1594,11 +1587,48 @@ pub fn ShellRuntime.present_wayland(
                         } else {
                             ui.FACE_REGULAR
                         }
+                        // Split mixed icon+label strings: Symbols Nerd Font has PUA icons but no
+                        // digits or '%', and JetBrains Mono has no '✦'. Qt falls those back per glyph.
+                        let dbytes: [u8] = disp
+                        let total_w = rt.font_eng.measure_text(fam, px_i, wt, disp).0.to_f32()
                         let ha = rt.eng.nodes[pnid].h_align
-                        let al: u8 = if (ha & 4i32) != 0i32 { 1u8 } else if (ha & 2i32) != 0i32 { 2u8 } else { 0u8 }
-                        let px_f = std.num.clamp(if rt.eng.nodes[pnid].font_px > 0i32 { rt.eng.nodes[pnid].font_px } else { 12i32 }, 7i32, 160i32).to_f32()
-                        let tr_rect = ui.Rect.new(lx, ly, lw, lh)
-                        text_runs.push(ui.engine.text_run(tr_rect, surf_clip, off, blen, px_f, face, al, r_u8, g_u8, b_u8, a_u8))
+                        let run_x = lx
+                        if (ha & 4i32) != 0i32 { run_x = lx + (lw - total_w) / 2.0f32 }
+                        else if (ha & 2i32) != 0i32 { run_x = lx + (lw - total_w) }
+                        let seg_start: u64 = 0u64
+                        let dpos: u64 = 0u64
+                        let cur_face: u8 = 0u8
+                        let have_seg = false
+                        while dpos <= dbytes.len() {
+                            let at_end = dpos == dbytes.len()
+                            let face_here: u8 = if at_end { 0u8 } else {
+                                let (cp, _nxt) = osmund_shell.font.decode_utf8_at(dbytes, dpos)
+                                if (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32 { ui.FACE_USER }
+                                else if cp == 0x2726u32 || cp == 0x2727u32 { 19u8 }
+                                else { base_face }
+                            }
+                            if !have_seg {
+                                cur_face = face_here
+                                have_seg = true
+                                seg_start = dpos
+                            } else if at_end || face_here != cur_face {
+                                let seg = disp[seg_start..dpos].clone()
+                                if !seg.is_empty() {
+                                    let off = text_bytes.len().to_u32()
+                                    text_bytes.push_str(seg)
+                                    let blen = text_bytes.len().to_u32() - off
+                                    let sw = rt.font_eng.measure_text(fam, px_i, wt, seg).0.to_f32()
+                                    let tr_rect = ui.Rect.new(run_x, ly, std.num.max(sw, 1.0f32) + 2.0f32, lh)
+                                    text_runs.push(ui.engine.text_run(tr_rect, surf_clip, off, blen, px_f, cur_face, 0u8, r_u8, g_u8, b_u8, a_u8))
+                                    run_x += sw
+                                }
+                                if at_end { break }
+                                cur_face = face_here
+                                seg_start = dpos
+                            }
+                            if at_end { break }
+                            dpos = osmund_shell.font.decode_utf8_at(dbytes, dpos).1
+                        }
                     }
                     let _ = osmund_shell.wl_ffi.commit_frame_with_text(
                         rt.surfaces[s_idx].renderer.fb, text_runs, text_bytes.view_of(), mut ctx, sid,
@@ -1810,6 +1840,10 @@ pub fn ShellRuntime.apply_hypr_events(mut rt: ShellRuntime, evs: [osmund_shell.h
         } else if ev.name == "activewindow" {
             let ps = ev.data.split(",")
             if ps.len() >= 2u64 { rt.eng.hypr_active_title = ps[1u64].clone(); hypr_dirty = true }
+            rt.eng.hypr_refresh_requested = true
+        } else if ev.name == "openwindow" || ev.name == "closewindow" || ev.name == "movewindow" || ev.name == "fullscreen" || ev.name == "changefloatingmode" || ev.name == "windowtitle" {
+            rt.eng.hypr_refresh_requested = true
+            hypr_dirty = true
         }
     }
     if hypr_dirty { rt.eng.damage_dirty = true }
@@ -2028,12 +2062,67 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
         seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
-            rt.eng.hypr_toplevels_arr = id
+            rt.eng.hypr_toplevels_arr = enrich_hypr_clients(mut rt.eng.heap, id)
+        }
+    }
+    if osmund_shell.hyprland.hypr_request_sock(rt.hypr_sock_cmd, "j/activewindow") is .Some(txt) {
+        seen.push(txt)
+        let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
+        if v is .Object { id } {
+            let title = osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "title"))
+            if title != "undefined" { rt.eng.hypr_active_title = title }
         }
     }
     if seen != rt.hypr_seen {
         rt.hypr_seen = move seen
         rt.eng.service_changed("Hyprland")
+        rt.eng.service_changed("ToplevelManager")
+    }
+}
+
+/// Maps Hyprland `j/clients` JSON onto Quickshell `Toplevel` / `HyprlandToplevel` fields
+/// (`appId`, `activated`, `wayland`) so Dock.qml can list running apps without QML changes.
+pub fn enrich_hypr_clients(mut heap: osmund_shell.value.ValueHeap, arr_id: u32) -> u32 {
+    let n = heap.arr_len(arr_id)
+    let mapped: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(n)
+    for i in 0..n {
+        let item = heap.arr_get(arr_id, i)
+        if item is .Object { id: oid } {
+            let class_s = osmund_shell.value.to_string(heap.obj_get(oid, "class"))
+            let app = if class_s.is_empty() || class_s == "undefined" {
+                osmund_shell.value.to_string(heap.obj_get(oid, "initialClass"))
+            } else { class_s }
+            heap.obj_set(oid, "appId", .Str { v: app })
+            let fh = osmund_shell.value.to_i64(heap.obj_get(oid, "focusHistoryID"))
+            heap.obj_set(oid, "activated", .Bool { v: fh == 0i64 })
+            heap.obj_set(oid, "wayland", .Object { id: oid })
+            mapped.push(item)
+        }
+    }
+    heap.alloc_array(move mapped)
+}
+
+test "Hyprland clients expose Quickshell Toplevel appId, activated, and wayland" {
+    let eng_heap_src = "[{\"class\":\"brave-browser\",\"title\":\"Home\",\"focusHistoryID\":2,\"address\":\"0xabc\",\"workspace\":{\"id\":1,\"name\":\"1\"}},{\"class\":\"com.t3tools.T3Code\",\"title\":\"Shell\",\"focusHistoryID\":0,\"address\":\"0xdef\",\"workspace\":{\"id\":1,\"name\":\"1\"}}]"
+    let rt = ShellRuntime.new(800i32, 600i32)
+    let parsed = osmund_shell.value.parse_json_val(mut rt.eng.heap, eng_heap_src)
+    if parsed is .Array { id } {
+        let mapped = enrich_hypr_clients(mut rt.eng.heap, id)
+        assert rt.eng.heap.arr_len(mapped) == 2u64
+        let a = rt.eng.heap.arr_get(mapped, 0u64)
+        let b = rt.eng.heap.arr_get(mapped, 1u64)
+        if a is .Object { id: aoid } {
+            assert osmund_shell.value.to_string(rt.eng.heap.obj_get(aoid, "appId")) == "brave-browser"
+            assert osmund_shell.value.to_bool(rt.eng.heap.obj_get(aoid, "activated")) == false
+        }
+        if b is .Object { id: boid } {
+            assert osmund_shell.value.to_string(rt.eng.heap.obj_get(boid, "appId")) == "com.t3tools.T3Code"
+            assert osmund_shell.value.to_bool(rt.eng.heap.obj_get(boid, "activated")) == true
+            let way = rt.eng.heap.obj_get(boid, "wayland")
+            assert osmund_shell.value.strict_eq(way, b)
+        }
+    } else {
+        assert false
     }
 }
 

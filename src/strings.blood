@@ -1,0 +1,170 @@
+/// OSmund Shell — JavaScript's strings, counted as JavaScript counts them.
+///
+/// JavaScript counts UTF-16 units: one for most letters, two for an emoji. Text is kept as UTF-8 here, which
+/// can't hold half a character. So a character that counts as two belongs to its first place, and its second
+/// place is empty: putting `s[i]` together for every `i` gives the text back.
+namespace osmund_shell.strings
+
+/// `length`.
+pub fn units(s: str) -> u64 {
+    let b: [u8] = s
+    let n = 0u64
+    for x in b { if (x & 0xC0u8) != 0x80u8 { n += if x >= 0xF0u8 { 2u64 } else { 1u64 } } }
+    n
+}
+
+priv fn width(first: u8) -> u64 { if first < 0x80u8 { 1u64 } else if first < 0xE0u8 { 2u64 } else if first < 0xF0u8 { 3u64 } else { 4u64 } }
+
+/// Where in the bytes the character of a place begins, and whether that place is its second half.
+priv fn spot(s: str, unit: u64) -> (u64, bool) {
+    let b: [u8] = s
+    let at = 0u64
+    let n = 0u64
+    while at < b.len() {
+        if n == unit { return (at, false) }
+        let w = width(b[at])
+        if w == 4u64 {
+            if n + 1u64 == unit { return (at, true) }
+            n += 1u64
+        }
+        n += 1u64
+        at += w
+    }
+    (b.len(), false)
+}
+
+/// The byte a cut at this place goes to: one through the middle of a character goes behind it.
+pub fn cut(s: str, unit: u64) -> u64 {
+    let (at, half) = spot(s, unit)
+    if half { at + 4u64 } else { at }
+}
+
+/// The place of a byte.
+pub fn place(s: str, byte: u64) -> u64 { units(s[0u64..s.floor_char_boundary(byte)]) }
+
+/// `s[i]` and `charAt(i)`; nothing outside the text.
+pub fn at(s: str, unit: i64) -> Option<str> {
+    if unit < 0i64 || unit.to_u64() >= units(s) { return .None }
+    let (from, half) = spot(s, unit.to_u64())
+    if half { return .Some("") }
+    let b: [u8] = s
+    .Some(s[from..(from + width(b[from]))].clone())
+}
+
+/// `charCodeAt(i)`, or with `whole` `codePointAt(i)`.
+pub fn code(s: str, unit: i64, whole: bool) -> Option<i64> {
+    if unit < 0i64 || unit.to_u64() >= units(s) { return .None }
+    let (from, half) = spot(s, unit.to_u64())
+    let (cp, _n) = osmund_shell.font.decode_utf8_at(s, from)
+    if cp < 0x10000u32 { return .Some(cp.to_i64()) }
+    if half { return .Some((0xDC00u32 + ((cp - 0x10000u32) & 0x3FFu32)).to_i64()) }
+    .Some((if whole { cp } else { 0xD800u32 + ((cp - 0x10000u32) >> 10u32) }).to_i64())
+}
+
+/// From one place to another, both inside the text.
+pub fn part(s: str, from: i64, to: i64) -> str {
+    let n = units(s).to_i64()
+    let a = std.num.clamp(from, 0i64, n)
+    let b = std.num.clamp(to, 0i64, n)
+    if a >= b { return "" }
+    let (x, y) = (cut(s, a.to_u64()), cut(s, b.to_u64()))
+    if x >= y { "" } else { s[x..y].clone() }
+}
+
+pub fn index_of(s: str, what: str, from: i64) -> i64 {
+    let n = units(s).to_i64()
+    let start = cut(s, std.num.clamp(from, 0i64, n).to_u64())
+    let found: Option<u64> = try s.find_from(what, start)
+    if found is .Some(p) { place(s, p).to_i64() } else { -1i64 }
+}
+
+/// The last one that begins at `from` or before.
+pub fn last_index_of(s: str, what: str, from: i64) -> i64 {
+    let last = -1i64
+    let at = 0u64
+    while at <= s.len() {
+        let found: Option<u64> = try s.find_from(what, at)
+        let .Some(p) = found else { break }
+        let u = place(s, p).to_i64()
+        if u > from { break }
+        last = u
+        at = p + 1u64
+        while at < s.len() && !s.is_char_boundary(at) { at += 1u64 }
+    }
+    last
+}
+
+/// `padStart` and `padEnd`.
+pub fn pad(s: str, to: i64, with: str, before: bool) -> str {
+    let have = units(s).to_i64()
+    if with.is_empty() || have >= to || to > 16_777_216i64 { return s.clone() }
+    let fill = ""
+    let n = units(with).to_i64()
+    let left = to - have
+    while left >= n { fill.push(with); left -= n }
+    fill.push(part(with, 0i64, left))
+    if before { fill.push(s); return fill }
+    let out = s.clone()
+    out.push(fill)
+    out
+}
+
+/// `split`: at a text, or at nothing for every place of its own.
+pub fn split(s: str, sep: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    if !sep.is_empty() {
+        for p in s.split(sep) { out.push(p.clone()) }
+        return out
+    }
+    for i in 0..units(s) { out.push(at(s, i.to_i64()) ?? "") }
+    out
+}
+
+/// `split` at a pattern. What its brackets catch comes in between, as in JavaScript.
+pub fn split_at(s: str, pattern: str, flags: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let from = 0u64
+    let look = 0u64
+    while look < s.len() {
+        let m = osmund_shell.regex.regex_find_from(pattern, flags, s, look)
+        if !m.matched || m.start >= s.len() { break }
+        if m.end == m.start && m.start == from {
+            // Nothing found right here: on by one character
+            let b: [u8] = s
+            look += width(b[look])
+            if look < s.len() && look > from {
+                let next = osmund_shell.regex.regex_find_from(pattern, flags, s, look)
+                if next.matched && next.start == look && next.end == look { out.push(s[from..look].clone()); from = look }
+            }
+            continue
+        }
+        out.push(s[from..m.start].clone())
+        for g in 1u64..m.groups.len() { out.push(m.groups[g].clone()) }
+        from = m.end
+        look = std.num.max(m.end, look + 1u64)
+    }
+    out.push(s[from..s.len()].clone())
+    out
+}
+
+test "strings are counted and cut as JavaScript does" {
+    let s = "£5 é😀x"
+    assert units(s) == 7u64 && units("") == 0u64 && units("straße") == 6u64
+    let all = ""
+    let seen: Vec<str> = Vec.new()
+    for i in 0..7i64 { let c = at(s, i) ?? "?"; all.push(c); seen.push(move c) }
+    assert all == s && seen[0u64] == "£" && seen[3u64] == "é" && seen[4u64] == "😀" && seen[5u64] == "" && seen[6u64] == "x"
+    assert at(s, 7i64) is .None && at(s, -1i64) is .None
+    assert (code(s, 0i64, false) ?? 0i64) == 163i64 && (code(s, 4i64, false) ?? 0i64) == 55357i64 && (code(s, 5i64, false) ?? 0i64) == 56832i64 && (code(s, 4i64, true) ?? 0i64) == 128512i64
+    assert part(s, 1i64, 3i64) == "5 " && part(s, 3i64, 99i64) == "é😀x" && part(s, 0i64, 4i64) == "£5 é" && part(s, 4i64, 6i64) == "😀" && part(s, 5i64, 2i64) == ""
+    // Cut in the middle of the emoji, it is on one side only
+    let (l, r) = (part(s, 0i64, 5i64), part(s, 5i64, 7i64))
+    l.push(r)
+    assert l == s
+    assert index_of(s, "x", 0i64) == 6i64 && index_of(s, "é", 4i64) == -1i64 && index_of(s, "", 3i64) == 3i64 && index_of("aXaX", "X", 2i64) == 3i64
+    assert last_index_of("éaéa", "éa", 99i64) == 2i64 && last_index_of("éaéa", "éa", 1i64) == 0i64 && last_index_of(s, "q", 99i64) == -1i64
+    assert pad("7", 3i64, "0", true) == "007" && pad("é", 5i64, "ab", false) == "éabab" && pad("x", 4i64, "ab", true) == "abax" && pad("long", 2i64, "0", true) == "long"
+    assert split("é,b", ",").len() == 2u64 && split("é😀", "").len() == 3u64
+    let words = split_at("one  two\tthree", "\\s+", "")
+    assert words.len() == 3u64 && words[1u64] == "two" && split_at("a1b2", "([0-9])", "").len() == 5u64 && split_at("éa", "", "").len() == 2u64 && split_at(" a", "\\s+", "").len() == 2u64
+}

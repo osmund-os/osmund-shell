@@ -758,6 +758,7 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.K
                 else if e.kind == osmund_shell.wl_shm.DOWN { (EVT_POINTER_BUTTON, 1u32) }
                 else if e.kind == osmund_shell.wl_shm.UP { (EVT_POINTER_BUTTON, 0u32) }
                 else if e.kind == osmund_shell.wl_shm.LEAVE { (EVT_POINTER_LEAVE, 0u32) }
+                else if e.kind == osmund_shell.wl_shm.SIZED { (EVT_CONFIGURE, 0u32) }
                 else { (EVT_CLOSED, 0u32) }
             ctx.events.push(if e.kind == osmund_shell.wl_shm.KEY {
                 OssEvent { kind: EVT_KEY, surface_id: e.window, a: e.mods, b: 1i32, u0: e.what, u1: e.letter, time_ms: 0u64 }

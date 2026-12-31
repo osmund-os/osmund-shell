@@ -765,6 +765,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
                     std.sys.Stdio.eprintln("osmund-shell: the compositor closed ${if ev.surface_id == 0u32 { "the display" } else { "window ${ev.surface_id}" }}")
                     if ev.surface_id == 0u32 { rt.running = false } else { rt.close_window(ev.surface_id) }
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_CONFIGURE {
+                    rt.show_again(ev.surface_id)
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_ENTER || ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
                     let (ox, oy) = rt.surface_origin(ev.surface_id)
                     rt.eng.pointer_window = rt.surface_window(ev.surface_id)

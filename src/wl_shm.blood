@@ -107,6 +107,8 @@ pub const LEAVE: u32 = 4u32
 pub const CLOSED: u32 = 5u32
 pub const WHEEL: u32 = 6u32
 pub const KEY: u32 = 7u32
+/// The compositor gave a window another size
+pub const SIZED: u32 = 8u32
 
 /// What fits in one reading, and where in the mail page it goes
 const MAIL: u64 = 4096u64
@@ -477,8 +479,11 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
             c.ask(object, 6u32, [get_u32(d, 0u64)])
             let w = get_i32(d, 4u64)
             let h = get_i32(d, 8u64)
+            let (was_w, was_h) = (c.windows[i].w, c.windows[i].h)
             c.windows[i].w = if w > 0i32 { w } else { c.windows[i].ask_w }
             c.windows[i].h = if h > 0i32 { h } else { c.windows[i].ask_h }
+            // What was shown meanwhile was cut to the old size
+            if c.windows[i].ready && (was_w != c.windows[i].w || was_h != c.windows[i].h) { let id = c.windows[i].id; c.say(SIZED, id) }
             c.windows[i].ready = true
             return
         }

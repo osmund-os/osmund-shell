@@ -1298,6 +1298,15 @@ pub fn ShellRuntime.surface_origin(rt: ShellRuntime, surface_id: u32) -> (i32, i
 }
 
 /// The close button of a `FloatingWindow`: it hides, and the config decides whether to quit.
+/// Shows all of a window again: it has been given another size.
+pub fn ShellRuntime.show_again(mut rt: ShellRuntime, surface_id: u32) {
+    for i in 0..rt.surfaces.len() {
+        if rt.surfaces[i].wl_surface_id != surface_id { continue }
+        rt.surfaces[i].renderer.forget()
+        rt.unsent = true
+    }
+}
+
 pub fn ShellRuntime.close_window(mut rt: ShellRuntime, surface_id: u32) {
     for i in 0..rt.surfaces.len() {
         if rt.surfaces[i].wl_surface_id != surface_id { continue }

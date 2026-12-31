@@ -20,11 +20,12 @@ RED, BLUE, YELLOW, DARK = (255, 0, 0), (0, 0, 255), (255, 255, 0), (16, 16, 16)
 
 QML = """import Quickshell
 import QtQuick
-ShellRoot { id: root; property bool on: true; property real top: 20; property bool turn: false
+ShellRoot { id: root; property bool on: true; property real top: 20; property bool turn: false; property bool tall: false
   PanelWindow { anchors { top: true; bottom: true; left: true; right: true } color: "#101010"
     Image { id: cam; y: root.top; width: 180; height: 240; visible: root.on; fillMode: Image.PreserveAspectCrop; mirror: root.turn; source: "frame://FILE" }
     Rectangle { x: 80; y: root.top + 200; width: 20; height: 20; color: "#ffff00" } }
-  IpcHandler { target: "t"; function show(on: bool): void { root.on = on; } function mirror(on: bool): void { root.turn = on; }
+  PanelWindow { anchors { top: true; right: true } implicitWidth: 40; implicitHeight: root.tall ? 300 : 100; exclusiveZone: -1; color: "#00ff00" }
+  IpcHandler { target: "t"; function tall(on: bool): void { root.tall = on; } function show(on: bool): void { root.on = on; } function mirror(on: bool): void { root.turn = on; }
     function move(y: int): void { root.top = y; } function info(): string { return cam.stale + " " + cam.pixelWidth + "x" + cam.pixelHeight; } } }"""
 
 
@@ -79,6 +80,12 @@ def run(prog=OSMUND_BIN):
             wide = int(size.split()[0])
             return [tuple(pixels[(y * wide + x) * 3:(y * wide + x) * 3 + 3]) for x, y in ((40, top + 20), (140, top + 20), (90, top + 210), (40, top + 250))]
 
+        def side():
+            ppm = subprocess.run(["grim", "-t", "ppm", "-"], env=env, check=True, capture_output=True).stdout
+            _, size, _, pixels = ppm.split(b"\n", 3)
+            wide = int(size.split()[0])
+            return [tuple(pixels[(y * wide + wide - 20) * 3:(y * wide + wide - 20) * 3 + 3]) == (0, 255, 0) for y in (50, 150, 290, 310)]
+
         def until(what, get, want):
             end = time.time() + 15
             while (got := get()) != want:
@@ -98,6 +105,12 @@ def run(prog=OSMUND_BIN):
             shown = [RED, BLUE, YELLOW, DARK]
             until("before the camera runs", lambda: colours(20), nothing)
             until("no picture yet", lambda: ipc("info"), "true 180x240")
+            # A window that asks for more room is drawn into all of it, though the room comes later
+            until("the low window", side, [True, False, False, False])
+            ipc("tall", "true")
+            until("the window made higher", side, [True, True, True, False])
+            ipc("tall", "false")
+            until("and low again", side, [True, False, False, False])
             camera = Camera(frames)
             until("the picture, with the button on it", lambda: colours(20), shown)
             until("a picture came", lambda: ipc("info"), "false 180x240")

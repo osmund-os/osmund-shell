@@ -305,15 +305,21 @@ test "scaled boxes that touch still touch" {
     assert at_scale(1i32, 150i32) == 1i32 && at_scale(2i32, 150i32) == 3i32 && at_scale(-1i32, 150i32) == -1i32
 }
 
+/// How far inside its own edges an item's contents begin.
+priv fn content_edge(n: osmund_shell.reactive.SceneNode) -> i32 {
+    if n.round_clip && n.content_inside { n.border_w.to_i32() } else { 0i32 }
+}
+
 /// Where an anchor line is on screen. `line` is `edge << 32 | node`; -1 means `fallback`.
 /// A line of an item that comes later in the file is one pass old, which
 /// `ShellRuntime.settle_layout` evens out by laying out again until nothing moves.
-priv fn anchor_pos(nodes: [osmund_shell.reactive.SceneNode], line: i64, fallback: i32) -> i32 {
+/// `fallback` is that line of what holds the item, `up`.
+priv fn anchor_pos(nodes: [osmund_shell.reactive.SceneNode], up: u32, line: i64, fallback: i32) -> i32 {
     if line < 0i64 { return fallback }
     let ri = (line & 0xFFFFFFFFi64).to_u64()
     if ri >= nodes.len() { return fallback }
     let k = nodes[ri].kind
-    if k == .ShellRoot || k == .Scope { return fallback }
+    if k == .ShellRoot || k == .Scope || (ri == up.to_u64() && content_edge(nodes[ri]) > 0i32) { return fallback }
     match line >> 32i64 {
         0 => nodes[ri].abs_y
         1 => nodes[ri].abs_y + nodes[ri].comp_h
@@ -913,10 +919,10 @@ pub fn LayoutEngine.compute_with(
                 let has_b = (anc & osmund_shell.reactive.ANC_BOTTOM) != 0u32
                 let has_hc = (anc & osmund_shell.reactive.ANC_HCENTER) != 0u32
                 let has_vc = (anc & osmund_shell.reactive.ANC_VCENTER) != 0u32
-                let ll = anchor_pos(nodes, nodes[ni].anc_left, entry.parent_x) + m_l
-                let lr = anchor_pos(nodes, nodes[ni].anc_right, entry.parent_x + entry.parent_w) - m_r
-                let lt = anchor_pos(nodes, nodes[ni].anc_top, entry.parent_y) + m_t
-                let lb = anchor_pos(nodes, nodes[ni].anc_bottom, entry.parent_y + entry.parent_h) - m_b
+                let ll = anchor_pos(nodes, nodes[ni].parent, nodes[ni].anc_left, entry.parent_x) + m_l
+                let lr = anchor_pos(nodes, nodes[ni].parent, nodes[ni].anc_right, entry.parent_x + entry.parent_w) - m_r
+                let lt = anchor_pos(nodes, nodes[ni].parent, nodes[ni].anc_top, entry.parent_y) + m_t
+                let lb = anchor_pos(nodes, nodes[ni].parent, nodes[ni].anc_bottom, entry.parent_y + entry.parent_h) - m_b
                 if has_l && has_r {
                     x = ll
                     w = std.num.max(lr - ll, 0i32)
@@ -925,7 +931,7 @@ pub fn LayoutEngine.compute_with(
                 } else if has_r {
                     x = lr - w
                 } else if has_hc {
-                    x = anchor_pos(nodes, nodes[ni].anc_hc, entry.parent_x + entry.parent_w / 2i32) - w / 2i32
+                    x = anchor_pos(nodes, nodes[ni].parent, nodes[ni].anc_hc, entry.parent_x + entry.parent_w / 2i32) - w / 2i32
                 }
                 if has_t && has_b {
                     y = lt
@@ -935,7 +941,7 @@ pub fn LayoutEngine.compute_with(
                 } else if has_b {
                     y = lb - h
                 } else if has_vc {
-                    y = anchor_pos(nodes, nodes[ni].anc_vc, entry.parent_y + entry.parent_h / 2i32) - h / 2i32
+                    y = anchor_pos(nodes, nodes[ni].parent, nodes[ni].anc_vc, entry.parent_y + entry.parent_h / 2i32) - h / 2i32
                 }
             }
 
@@ -962,6 +968,8 @@ pub fn LayoutEngine.compute_with(
         let up = nodes[ni].parent.to_u64()
         let top = kind == .PanelWindow || kind == .PopupWindow || kind == .FloatingWindow || kind == .WlSessionLockSurface
         nodes[ni].window = if top { entry.node_id } else if up < nodes.len() { nodes[up].window } else { osmund_shell.reactive.INVALID_NODE }
+        let above = if top || up >= nodes.len() { osmund_shell.reactive.INVALID_NODE } else { nodes[up].turned_by }
+        nodes[ni].turned_by = if above != osmund_shell.reactive.INVALID_NODE { above } else if nodes[ni].rotation != 0.0 { entry.node_id } else { osmund_shell.reactive.INVALID_NODE }
         let k0 = if top || up >= nodes.len() { 1.0 } else { nodes[up].map_k }
         let x0 = if top || up >= nodes.len() { 0.0 } else { nodes[up].map_x }
         let y0 = if top || up >= nodes.len() { 0.0 } else { nodes[up].map_y }
@@ -1155,9 +1163,12 @@ pub fn LayoutEngine.compute_with(
             // Free / anchored children (Flickable applies scroll offset `-contentX, -contentY`)
             let off_x = if kind == .Flickable { -nodes[ni].content_x.to_i32() } else { 0i32 }
             let off_y = if kind == .Flickable { -nodes[ni].content_y.to_i32() } else { 0i32 }
+            // A ClippingRectangle holds its contents inside its border
+            let edge = content_edge(nodes[ni])
             le.push_children(nodes, ni, WalkEntry {
                 node_id: osmund_shell.reactive.INVALID_NODE
-                parent_x: cur_x + off_x, parent_y: cur_y + off_y, parent_w: cur_w, parent_h: cur_h
+                parent_x: cur_x + off_x + edge, parent_y: cur_y + off_y + edge
+                parent_w: std.num.max(cur_w - 2i32 * edge, 0i32), parent_h: std.num.max(cur_h - 2i32 * edge, 0i32)
                 parent_vis: true, assigned_pos: false
                 parent_opacity: ch_op, has_clip: ch_has_clip
                 clip_x: ch_cx, clip_y: ch_cy, clip_w: ch_cw, clip_h: ch_ch
@@ -1216,4 +1227,22 @@ test "QML layout engine positions PanelWindow, RowLayout flex fill, and performs
     // Compiler-enforced @budget(max_heap_allocs: 0) check!
     layout_zero_alloc_probe(mut le, mut eng.nodes, rid)
     assert le.runs == 2u64
+}
+
+test "what is in a ClippingRectangle begins inside its border" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { id: root; PanelWindow { implicitWidth: 200; implicitHeight: 100; ClippingRectangle { id: card; x: 10; y: 10; width: 80; height: 60; border.width: 3; Rectangle { id: a; width: 5; height: 5 } Rectangle { id: b; anchors.right: parent.right; anchors.bottom: parent.bottom; width: 5; height: 5 } Rectangle { id: c; anchors.fill: parent } } } }"
+        let eng = osmund_shell.reactive.Engine.new()
+        let rid = eng.load_qml_source("card.qml", src)
+        let le = LayoutEngine.new()
+        for edge in [3i32, 0i32] {
+            if edge == 0i32 { eng.set_prop(eng.nodes[rid.to_u64()].id_map.get_view("card") ?? 0u32, "contentInsideBorder", .Bool { v: false }) }
+            le.compute(mut eng.nodes, rid, 200i32, 100i32)
+            let want: [(str, i32, i32, i32); 3] = [("a", 10i32 + edge, 10i32 + edge, 5i32), ("b", 85i32 - edge, 65i32 - edge, 5i32), ("c", 10i32 + edge, 10i32 + edge, 80i32 - 2i32 * edge)]
+            for (name, x, y, w) in want {
+                let i = (eng.nodes[rid.to_u64()].id_map.get_view(name) ?? 0u32).to_u64()
+                std.test.assert_eq("$name with an edge of $edge", (eng.nodes[i].abs_x, eng.nodes[i].abs_y, eng.nodes[i].comp_w), (x, y, w))
+            }
+        }
+    }
 }

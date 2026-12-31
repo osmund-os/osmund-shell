@@ -1,0 +1,301 @@
+/// Pure Bloodlang Linux evdev multi-touch reader for `--direct-fb` mobile sessions.
+///
+/// Desktop sessions never construct or open a `TouchInput` (0 syscalls, 0 fds, 0 overhead).
+/// Only activated when `--direct-fb` is passed on the CLI.
+namespace osmund_shell.touch
+
+pub const TOUCH_PRESS: i32 = 1i32
+pub const TOUCH_MOVE: i32 = 2i32
+pub const TOUCH_RELEASE: i32 = 3i32
+
+const EV_SYN: u16 = 0u16
+const EV_KEY: u16 = 1u16
+const EV_ABS: u16 = 3u16
+const SYN_REPORT: u16 = 0u16
+const BTN_TOUCH: u16 = 330u16
+const ABS_X: u16 = 0u16
+const ABS_Y: u16 = 1u16
+const ABS_MT_SLOT: u16 = 47u16
+const ABS_MT_POSITION_X: u16 = 53u16
+const ABS_MT_POSITION_Y: u16 = 54u16
+const ABS_MT_TRACKING_ID: u16 = 57u16
+const EVENT_SIZE: u64 = 24u64
+
+pub struct TouchEvent {
+    pub kind: i32
+    pub x: i32
+    pub y: i32
+}
+
+pub struct TouchInput {
+    raw: i32
+    divisor: i32
+    width: i32
+    height: i32
+    rotate: i32
+    slot: i32
+    down: bool
+    was_down: bool
+    x: i32
+    y: i32
+    moved: bool
+    carry: Vec<u8>
+}
+
+pub fn TouchInput.disabled() -> TouchInput {
+    TouchInput {
+        raw: -1i32
+        divisor: 1i32
+        width: 0i32
+        height: 0i32
+        rotate: 0i32
+        slot: 0i32
+        down: false
+        was_down: false
+        x: 0i32
+        y: 0i32
+        moved: false
+        carry: Vec.new()
+    }
+}
+
+pub fn TouchInput.raw_fd(t: TouchInput) -> i32 { t.raw }
+
+pub fn TouchInput.close(move t: TouchInput) needs { std.os.Libc } {
+    if t.raw >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(t.raw))
+    }
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i64() }
+    else if b >= 97u8 && b <= 102u8 { (b - 87u8).to_i64() }
+    else if b >= 65u8 && b <= 70u8 { (b - 55u8).to_i64() }
+    else { -1i64 }
+}
+
+priv fn parse_hex_u64(s: str) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0..s.len() {
+        let v = hex_val(s.byte(i))
+        if v >= 0i64 {
+            acc = (acc << 4u64) | v.to_u64()
+        }
+    }
+    acc
+}
+
+/// Checks whether a space-separated sysfs hex bitmask (MSB word first, 64 bits per word) has `bit` set.
+priv fn cap_has_bit(text: str, bit: u32) -> bool {
+    let words: Vec<u64> = Vec.new()
+    for part in text.trim().split(" ") {
+        let p = part.trim()
+        if !p.is_empty() {
+            words.push(parse_hex_u64(p))
+        }
+    }
+    if words.len() == 0u64 { return false }
+    let word_from_lsb = (bit / 64u32).to_u64()
+    if word_from_lsb >= words.len() { return false }
+    let idx = words.len() - 1u64 - word_from_lsb
+    let shift = (bit % 64u32).to_u64()
+    ((words[idx] >> shift) & 1u64) != 0u64
+}
+
+priv fn is_touch_device(idx: i32) -> bool needs { std.sys.Fs } {
+    let ev_path = "/sys/class/input/event$idx/device/capabilities/ev"
+    let abs_path = "/sys/class/input/event$idx/device/capabilities/abs"
+    let ev_txt: Option<str> = try std.sys.Fs.read_text(ev_path)
+    let .Some(ev) = move ev_txt else { return false }
+    if !cap_has_bit(ev, 3u32) { return false } // EV_ABS
+    let abs_txt: Option<str> = try std.sys.Fs.read_text(abs_path)
+    let .Some(ab) = move abs_txt else { return false }
+    // ABS_MT_POSITION_X (53) or ABS_X (0)
+    cap_has_bit(ab, 53u32) || cap_has_bit(ab, 0u32)
+}
+
+/// Opens the first Linux touchscreen `/dev/input/event*` non-blocking. Returns disabled on failure.
+pub fn TouchInput.open(divisor: i32, width: i32, height: i32, rotate: i32) -> TouchInput needs { std.sys.Fs, std.os.Libc } {
+    let div = if divisor < 1i32 { 1i32 } else { divisor }
+    let rot = ((rotate % 360i32) + 360i32) % 360i32
+    for idx in 0..16i32 {
+        if !is_touch_device(idx) { continue }
+        let dev = "/dev/input/event$idx"
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open(dev, std.sys.OpenHow.ReadNonBlock)
+        if move opened is .Some(f) {
+            let raw = std.os.into_raw(move f)
+            let _ = try { std.os.Libc.fcntl(raw, 2i32, 1i32)?; true } catch { _ => false }
+            return TouchInput {
+                raw: raw
+                divisor: div
+                width: width
+                height: height
+                rotate: rot
+                slot: 0i32
+                down: false
+                was_down: false
+                x: 0i32
+                y: 0i32
+                moved: false
+                carry: Vec.with_capacity(64u64)
+            }
+        }
+    }
+    TouchInput.disabled()
+}
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8u16)
+}
+
+priv fn read_i32_le(b: [u8], off: u64) -> i32 {
+    let u: u32 = b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+    u.cast_signed()
+}
+
+priv fn map_coords(t: TouchInput, raw_x: i32, raw_y: i32) -> (i32, i32) {
+    let sx = raw_x / t.divisor
+    let sy = raw_y / t.divisor
+    if t.rotate == 90i32 && t.width > 0i32 && t.height > 0i32 {
+        (t.height - 1i32 - sy, sx)
+    } else if t.rotate == 180i32 && t.width > 0i32 && t.height > 0i32 {
+        (t.width - 1i32 - sx, t.height - 1i32 - sy)
+    } else if t.rotate == 270i32 && t.width > 0i32 && t.height > 0i32 {
+        (sy, t.width - 1i32 - sx)
+    } else {
+        (sx, sy)
+    }
+}
+
+pub fn TouchInput.feed_bytes(mut t: TouchInput, chunk: [u8], mut out: Vec<TouchEvent>) {
+    for i in 0..chunk.len() {
+        t.carry.push(chunk[i])
+    }
+    let pos: u64 = 0u64
+    while pos + EVENT_SIZE <= t.carry.len() {
+        let kind = read_u16_le(t.carry.view_of(), pos + 16u64)
+        let code = read_u16_le(t.carry.view_of(), pos + 18u64)
+        let value = read_i32_le(t.carry.view_of(), pos + 20u64)
+        pos += EVENT_SIZE
+
+        if kind == EV_ABS {
+            if code == ABS_MT_SLOT {
+                t.slot = value
+            } else if code == ABS_MT_TRACKING_ID && t.slot == 0i32 {
+                t.down = value >= 0i32
+            } else if (code == ABS_MT_POSITION_X && t.slot == 0i32) || code == ABS_X {
+                t.x = value
+                t.moved = true
+            } else if (code == ABS_MT_POSITION_Y && t.slot == 0i32) || code == ABS_Y {
+                t.y = value
+                t.moved = true
+            }
+        } else if kind == EV_KEY && code == BTN_TOUCH {
+            t.down = value != 0i32
+        } else if kind == EV_SYN && code == SYN_REPORT {
+            let (mx, my) = map_coords(t, t.x, t.y)
+            if t.down && !t.was_down {
+                out.push(TouchEvent { kind: TOUCH_PRESS, x: mx, y: my })
+            } else if !t.down && t.was_down {
+                out.push(TouchEvent { kind: TOUCH_RELEASE, x: mx, y: my })
+            } else if t.down && t.moved {
+                out.push(TouchEvent { kind: TOUCH_MOVE, x: mx, y: my })
+            }
+            t.was_down = t.down
+            t.moved = false
+        }
+    }
+    if pos > 0u64 {
+        let rem: Vec<u8> = Vec.with_capacity(t.carry.len() - pos)
+        for j in pos..t.carry.len() {
+            rem.push(t.carry[j])
+        }
+        t.carry = move rem
+    }
+}
+
+/// Drains any pending evdev events without blocking.
+pub fn TouchInput.poll(mut t: TouchInput) -> Vec<TouchEvent> needs { std.os.Libc } {
+    let out: Vec<TouchEvent> = Vec.new()
+    if t.raw < 0i32 { return move out }
+    let buf: [u8; 384] = [0u8; 384]
+    for _iter in 0..8i32 {
+        let n = try { std.os.Libc.read(t.raw, mut buf)? } catch { _ => 0i64 }
+        if n <= 0i64 { break }
+        t.feed_bytes(buf[0u64..n.to_u64()], mut out)
+    }
+    move out
+}
+
+priv fn mk_ev(kind: u16, code: u16, value: i32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(24u64, 0u8)
+    b[16u64] = (kind & 0xFFu16).to_u8()
+    b[17u64] = ((kind >> 8u16) & 0xFFu16).to_u8()
+    b[18u64] = (code & 0xFFu16).to_u8()
+    b[19u64] = ((code >> 8u16) & 0xFFu16).to_u8()
+    let u = value.cast_unsigned()
+    b[20u64] = (u & 0xFFu32).to_u8()
+    b[21u64] = ((u >> 8u32) & 0xFFu32).to_u8()
+    b[22u64] = ((u >> 16u32) & 0xFFu32).to_u8()
+    b[23u64] = ((u >> 24u32) & 0xFFu32).to_u8()
+    move b
+}
+
+test "tap and drag become scaled press, move and release" {
+    let t = TouchInput.disabled()
+    t.divisor = 2i32
+    let out: Vec<TouchEvent> = Vec.new()
+    let stream: Vec<u8> = Vec.new()
+    for e in [
+        mk_ev(EV_ABS, ABS_MT_TRACKING_ID, 4i32),
+        mk_ev(EV_ABS, ABS_MT_POSITION_X, 400i32),
+        mk_ev(EV_ABS, ABS_MT_POSITION_Y, 600i32),
+        mk_ev(EV_SYN, SYN_REPORT, 0i32),
+        mk_ev(EV_ABS, ABS_MT_POSITION_X, 420i32),
+        mk_ev(EV_SYN, SYN_REPORT, 0i32),
+        mk_ev(EV_ABS, ABS_MT_TRACKING_ID, -1i32),
+        mk_ev(EV_SYN, SYN_REPORT, 0i32),
+    ] {
+        for j in 0..e.len() { stream.push(e[j]) }
+    }
+    t.feed_bytes(stream.view_of(), mut out)
+    assert out.len() == 3u64
+    assert out[0u64].kind == TOUCH_PRESS && out[0u64].x == 200i32 && out[0u64].y == 300i32
+    assert out[1u64].kind == TOUCH_MOVE && out[1u64].x == 210i32 && out[1u64].y == 300i32
+    assert out[2u64].kind == TOUCH_RELEASE && out[2u64].x == 210i32 && out[2u64].y == 300i32
+}
+
+test "second finger does not move primary pointer and partial records buffer cleanly" {
+    let t = TouchInput.disabled()
+    t.divisor = 1i32
+    let out: Vec<TouchEvent> = Vec.new()
+    let p = mk_ev(EV_ABS, ABS_MT_TRACKING_ID, 1i32)
+    t.feed_bytes(p[0u64..10u64], mut out)
+    assert out.len() == 0u64
+    t.feed_bytes(p[10u64..24u64], mut out)
+    let rest: Vec<u8> = Vec.new()
+    for e in [
+        mk_ev(EV_ABS, ABS_MT_POSITION_X, 100i32),
+        mk_ev(EV_ABS, ABS_MT_POSITION_Y, 200i32),
+        mk_ev(EV_SYN, SYN_REPORT, 0i32),
+        mk_ev(EV_ABS, ABS_MT_SLOT, 1i32),
+        mk_ev(EV_ABS, ABS_MT_TRACKING_ID, 2i32),
+        mk_ev(EV_ABS, ABS_MT_POSITION_X, 900i32),
+        mk_ev(EV_SYN, SYN_REPORT, 0i32),
+    ] {
+        for j in 0..e.len() { rest.push(e[j]) }
+    }
+    t.feed_bytes(rest.view_of(), mut out)
+    assert out.len() == 1u64
+    assert out[0u64].kind == TOUCH_PRESS && out[0u64].x == 100i32 && out[0u64].y == 200i32
+}
+
+test "cap_has_bit parses multi-word sysfs evdev bitmasks" {
+    assert cap_has_bit("b", 3u32)
+    assert !cap_has_bit("b", 4u32)
+    assert cap_has_bit("600000 0", 85u32)
+    assert cap_has_bit("60000000000000", 53u32)
+}

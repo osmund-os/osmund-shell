@@ -1241,6 +1241,48 @@ pub fn Renderer.dump_ppm(r: Renderer, path: str) needs { std.sys.Fs } fails { st
     std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
 }
 
+/// Presents the current ARGB8888 framebuffer directly to a Linux fbdev device
+/// (e.g. /dev/fb0) in native little-endian BGRA (a8r8g8b8) format with optional
+/// integer scaling and 0/90/180/270 degree rotation. Opens the existing device
+/// write-only (no create, no truncate, no rename) so the device node is never replaced.
+pub fn Renderer.write_fbdev(r: Renderer, path: str, scale: i32, rotate: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s: u64 = if scale < 1i32 { 1u64 } else { scale.to_u64() }
+    let w: u64 = r.width.to_u64()
+    let h: u64 = r.height.to_u64()
+    let rot = ((rotate % 360i32) + 360i32) % 360i32
+    let out_w: u64 = if rot == 90i32 || rot == 270i32 { h } else { w }
+    let out_h: u64 = if rot == 90i32 || rot == 270i32 { w } else { h }
+    let buf = std.bytes.Bytes.with_capacity(r.fb.len() * 4u64 * s * s)
+    for dy in 0..out_h {
+        let row = std.bytes.Bytes.with_capacity(out_w * 4u64 * s)
+        for dx in 0..out_w {
+            let sx: u64 = if rot == 90i32 { dy }
+                else if rot == 180i32 { w - 1u64 - dx }
+                else if rot == 270i32 { w - 1u64 - dy }
+                else { dx }
+            let sy: u64 = if rot == 90i32 { h - 1u64 - dx }
+                else if rot == 180i32 { h - 1u64 - dy }
+                else if rot == 270i32 { dx }
+                else { dy }
+            let px = r.fb[sy * w + sx]
+            for _k in 0..s {
+                row.push_byte((px & 0xFFu32).to_u8())
+                row.push_byte(((px >> 8u32) & 0xFFu32).to_u8())
+                row.push_byte(((px >> 16u32) & 0xFFu32).to_u8())
+                row.push_byte(((px >> 24u32) & 0xFFu32).to_u8())
+            }
+        }
+        let row_bytes = std.bytes.Bytes.into_vec(move row)
+        for _r in 0..s {
+            buf.push_bytes(row_bytes.view_of())
+        }
+    }
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?
+    defer std.sys.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    std.sys.Fs.write_all(fd, bytes.view_of())?
+}
+
 @budget(max_heap_allocs: 0)
 priv fn render_zero_alloc_probe(
     mut ren: Renderer,

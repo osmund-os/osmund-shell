@@ -21,7 +21,7 @@ It runs OSmund's own desktop QML. It is **not** yet a general replacement for Qu
   | Quickshell 0.3.2 | 200 MiB | 291 MiB | 50 MiB | **0.40%** |
 
   `direct` is new. It has one screen, whole-number scales (no 1.25x), no ordinary windows (`FloatingWindow`) and no kerning yet.
-- **Live windows on the GPU path:** a layer or popup cannot be moved once open, and a `mask` does not let clicks through. `direct` can move them, and sends the mask to the compositor; click-through is not tested yet, because `osmund-wm` ignores empty masks from any program.
+- **Live windows on the GPU path:** a layer or popup cannot be moved once open, and a `mask` does not let clicks through. Both work with `direct`.
 - **No lock screen:** `WlSessionLock` refuses with an error until it speaks the compositor's `ext_session_lock_v1`. Earlier versions opened an ordinary window instead, which locks nothing.
 - CI tests the mouse and keyboard with `direct` only; the GPU path needs a graphics card for that.
 

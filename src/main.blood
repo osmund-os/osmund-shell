@@ -31,6 +31,9 @@ priv struct CliOpts {
     show_help: bool
     show_version: bool
     subcmd: str
+    /// A word that is no command, and options we don't know
+    refused: str
+    unknown: Vec<str>
     sub_args: Vec<str>
 }
 
@@ -57,6 +60,8 @@ priv fn default_opts() -> CliOpts {
         any_display: false
         show_help: false
         show_version: false
+        refused: ""
+        unknown: Vec.new()
         subcmd: ""
         sub_args: Vec.new()
     }
@@ -109,10 +114,27 @@ priv fn parse_cli(args: [str]) -> CliOpts {
                 j += 1u64
             }
             break
-        }
+        } else if a.starts_with("-") {
+            // Quickshell may know it. What follows could be its value
+            o.unknown.push(a.clone())
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") { i += 1u64 }
+        } else if (o.check_qml || o.bench_suite) && o.path.is_empty() { o.path = a.clone() }
+        else { o.refused = a.clone(); break }
         i += 1u64
     }
     o
+}
+
+test "a word that is no command is refused, not taken for a start" {
+    assert parse_cli(["check", "/somewhere"]).refused == "check"
+    assert parse_cli(["-p", "shell.qml", "start"]).refused == "start"
+    let a = parse_cli(["-p", "shell.qml", "--newer", "yes", "-n"])
+    assert a.refused == "" && a.unknown == ["--newer"] && a.no_duplicate && a.path == "shell.qml"
+    let b = parse_cli(["ipc", "call", "t", "word"])
+    assert b.refused == "" && b.subcmd == "ipc" && b.sub_args.len() == 3u64
+    assert parse_cli(["--check-qml", "dir"]).path == "dir"
+    let none: [str] = []
+    assert parse_cli(none).refused == ""
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
@@ -534,6 +556,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
         try { std.sys.Stdio.write_out("${VERSION_STR}\n")? } catch { _ => {} }
         return 0u8
     }
+    // Starting a whole shell for a mistyped word would lay a second one over the first
+    if !opts.refused.is_empty() {
+        std.sys.Stdio.eprintln("osmund-shell: no such command: ${opts.refused}. See osmund-shell --help")
+        return 2u8
+    }
+    for u in opts.unknown { std.sys.Stdio.eprintln("osmund-shell: option not known, passed over: $u") }
     if !opts.subcmd.is_empty() {
         let ipc_cfg = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
         let rc = run_ipc_subcmd(opts.subcmd, opts.sub_args, ipc_cfg, opts.config, opts.any_display)
@@ -796,6 +824,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let now_ms = (std.perf.now_ns() / 1_000_000u64)
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
+            rt.poll_clocks(now_ms)
             rt.poll_frames(mut ctx, now_ms)
             for line in rt.eng.console { std.sys.Stdio.eprintln("qml: $line") }
             rt.eng.console.clear()

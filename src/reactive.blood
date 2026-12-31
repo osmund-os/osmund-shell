@@ -748,6 +748,7 @@ pub struct Engine {
     /// An animation is writing, so no `Behavior` steps in
     playing: bool
     sym_scale: u32
+    sym_font: u32
     sym_fill: u32
     sym_mirror: u32
     sym_cache: u32
@@ -881,6 +882,7 @@ pub fn Engine.new() -> Engine {
         heading: Vec.new()
         playing: false
         sym_scale: 0u32
+        sym_font: 0u32
         sym_fill: 0u32
         sym_mirror: 0u32
         sym_cache: 0u32
@@ -945,6 +947,7 @@ pub fn Engine.new() -> Engine {
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
+    e.sym_font = e.intern.intern("font")
     e.sym_fill = e.intern.intern("fillMode")
     e.sym_mirror = e.intern.intern("mirror")
     e.sym_cache = e.intern.intern("cache")
@@ -1203,6 +1206,18 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     if ni >= e.nodes.len() { return }
     if !e.playing && e.nodes[ni].behaves && e.behave(node_id, sym, val) { return }
 
+    // `font: other.font` and `font: Qt.font({...})` give all of a font at once
+    // (and an item may have a property of its own called font, as a theme does)
+    let lettered = match e.nodes[ni].kind { .Text => true, .TextInput => true, .TextMetrics => true, _ => false }
+    if sym == e.sym_font && lettered {
+        let id = if val is .Str { v } && group_of(v) is .Some((from, _g)) { from } else { INVALID_NODE }
+        for part in ["pixelSize", "family", "weight", "bold"] {
+            let v: osmund_shell.value.QmlVal = if id != INVALID_NODE { e.get_prop(id, "font.$part") } else if val is .Object { id: o } { e.heap.obj_get(o, part) } else { .Undefined }
+            if v is .Undefined || (part == "bold" && id != INVALID_NODE) { continue }
+            e.set_prop(node_id, "font.$part", move v)
+        }
+        return
+    }
     // Skip work if value is unchanged
     if e.nodes[ni].props.get_view(sym) is .Some(old) {
         if osmund_shell.value.strict_eq(old, val) {
@@ -1535,20 +1550,20 @@ pub fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
     lib_oid
 }
 
-priv fn Engine.resolve_component_file(e: Engine, from_doc: u32, type_name: str) -> Option<str> needs { std.sys.Fs } {
-    if type_name.is_empty() { return .None }
-    let fname = "${type_name}.qml"
-    let doc_dir = if from_doc.to_u64() < e.docs.len() { dir_of(e.docs[from_doc.to_u64()].path) } else { e.base_dir.clone() }
-    let cand0 = std.path.join(doc_dir, fname)
-    if std.sys.Fs.exists(cand0) ?? false { return .Some(cand0) }
+/// The folder an import names: `qs.controls` counts from the shell's own folder, `"../more"` from the file that
+/// says so. Nothing for Qt's and Quickshell's modules.
+pub fn Engine.import_folder(e: Engine, from_doc: u32, at: u64) -> str {
+    let named = e.docs[from_doc.to_u64()].imports[at].module_path.clone()
+    if named.starts_with("qs.") { let tail = named[3u64..named.len()].clone(); let inner = tail.replace(".", "/").clone(); return std.path.join(e.base_dir, inner) }
+    if named.starts_with(".") || named.starts_with("/") { return std.path.join(dir_of(e.docs[from_doc.to_u64()].path), named) }
+    ""
+}
 
-    // Search OSmund `qs.*` directories relative to base_dir
-    let subdirs: [str; 6] = ["panels", "overlays", "controls", "theme", "installer", "Commons"]
-    for sub in subdirs {
-        let p = std.path.join(std.path.join(e.base_dir, sub), fname)
-        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
-    }
-    .None
+/// Where a file named in a property is: from the file that names it.
+pub fn Engine.file_from(e: Engine, doc_id: u32, source: str) -> str {
+    let clean = if source.starts_with("file://") { source[7u64..source.len()].clone() } else { source.clone() }
+    if clean.starts_with("/") || doc_id.to_u64() >= e.docs.len() { return clean }
+    std.path.join(dir_of(e.docs[doc_id.to_u64()].path), clean)
 }
 
 pub fn Engine.instantiate_document(mut e: Engine, doc_id: u32, parent: u32, depth: u32) -> u32 {
@@ -1601,6 +1616,15 @@ priv fn Engine.instantiate_object(
     if again is .Some(_) { e.nodes[nid.to_u64()] = move node } else { e.nodes.push(move node) }
     e.new_nodes.push(nid)
     e.shape_no += 1u64
+    if kind == .SystemClock {
+        // Something to follow before the first tick
+        let wall = (std.perf.now_ns() / 1_000_000u64).to_i64() + e.wall_off_ms
+        let p = osmund_shell.value.date_parts(wall + e.tz_at(wall))
+        let named = ["hours", "minutes", "seconds"]
+        for k in 0..3u64 { let s = e.intern.intern(named[k]); e.nodes[nid.to_u64()].props.insert(s, .Int { v: p[3u64 + k] }) }
+        let s = e.intern.intern("date")
+        e.nodes[nid.to_u64()].props.insert(s, .Date { ms: wall })
+    }
     if makes_items(kind) { e.makers.push(nid) }
 
     if parent != INVALID_NODE && parent.to_u64() < e.nodes.len() {
@@ -1975,6 +1999,26 @@ pub fn Engine.hydrate_node_from_doc(mut e: Engine, nid: u32, comp_doc_id: u32) {
     e.hydrate_node_from_ast(nid, comp_doc_id, root_obj, 1u32)
 }
 
+/// What a file's component is made from.
+pub fn Engine.root_type(e: Engine, doc_id: u32) -> str {
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || e.docs[di].root_obj == osmund_shell.ast.NO_NODE { return "" }
+    e.docs[di].arena.objects[e.docs[di].root_obj.to_u64()].type_name.clone()
+}
+
+/// Adds what the component an item's own component is made from has. Its items lie under those already there.
+pub fn Engine.add_base(mut e: Engine, nid: u32, comp_doc_id: u32) {
+    let ni = nid.to_u64()
+    let had = e.nodes[ni].children.len()
+    e.nodes[ni].hydrated = false
+    e.hydrate_node_from_doc(nid, comp_doc_id)
+    let all = std.mem.replace(mut e.nodes[ni].children, Vec.new())
+    let order: Vec<u32> = Vec.with_capacity(all.len())
+    for i in had..all.len() { order.push(all[i]) }
+    for i in 0..had { order.push(all[i]) }
+    e.nodes[ni].children = move order
+}
+
 priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, obj_id: u32, depth: u32) {
     let ni = nid.to_u64()
     let di = comp_doc_id.to_u64()
@@ -2056,6 +2100,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
                 else if ptype == "color" { .Color { argb: 0u32 } }
                 else { .Null }
             e.nodes[ni].props.insert(sym, move defv)
+            e.mark_dependents_dirty(nid, sym)
         }
     }
 
@@ -2815,6 +2860,31 @@ pub fn Engine.dispatch_wheel(mut e: Engine, px: i32, py: i32, delta_y: i32) {
         }
     }
     if changed { e.flush_bindings() }
+}
+
+/// Sets every SystemClock to the time, cut to what it asks for (seconds, unless told otherwise). Says in how
+/// many milliseconds one of them changes next, or nothing when there is none.
+pub fn Engine.tick_clocks(mut e: Engine, wall_ms: i64) -> Option<u64> {
+    e.sort_kinds()
+    let next: Option<u64> = .None
+    let names = ["enabled", "precision", "date", "hours", "minutes", "seconds"]
+    for at in 0..e.kinds.clocks.len() {
+        let id = e.kinds.clocks[at]
+        if e.get_prop(id, names[0u64]) is .Bool { v } && !v { continue }
+        let fine = e.get_prop(id, names[1u64])
+        let unit = match osmund_shell.value.to_i64(fine) { 1 => 3_600_000i64, 2 => 60_000i64, _ => 1_000i64 }
+        let off = e.tz_at(wall_ms)
+        let local = wall_ms + off
+        let into = ((local % unit) + unit) % unit
+        let cut = local - into
+        let p = osmund_shell.value.date_parts(cut)
+        e.set_prop(id, names[2u64], .Date { ms: cut - off })
+        for k in 0..3u64 { e.set_prop(id, names[3u64 + k], .Int { v: p[3u64 + k] }) }
+        let left = std.num.max(unit - into, 1i64).to_u64()
+        next = .Some(std.num.min(next ?? left, left))
+    }
+    if e.dirty_queue.len() > 0u64 { e.flush_bindings() }
+    next
 }
 
 /// Moves everything that is playing on to `now_ms`.
@@ -4199,6 +4269,12 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
     }
     // 7. The object's own `font`, `border`, `anchor`...
     if is_group(name) && node_id != INVALID_NODE { return group_ref(node_id, name) }
+    // It may come with a file still to be read
+    if e.active_binding != INVALID_NODE && node_id != INVALID_NODE {
+        let sym = e.intern.intern(name)
+        e.record_dep(node_id, sym)
+        if scope_root != INVALID_NODE { e.record_dep(scope_root, sym) }
+    }
     .Undefined
 }
 
@@ -4398,12 +4474,17 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
                     return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id, module_oid: osmund_shell.value.INVALID_REF }
                 }
             }
-            let sym = e.intern.lookup(prop)
+            // A binding also waits for a property that comes with a file still to be read
+            let sym = if e.active_binding != INVALID_NODE { e.intern.intern(prop) } else { e.intern.lookup(prop) }
             if sym != osmund_shell.intern.SYM_INVALID {
                 let v = e.get_prop_by_sym(id, sym)
                 if !(v is .Undefined) { return v }
             }
-            if is_group(prop) { return group_ref(id, prop) }
+            if is_group(prop) {
+                // Who takes a whole font over follows it
+                if prop == "font" { for part in ["font.pixelSize", "font.family", "font.weight"] { let s = e.intern.intern(part); e.record_dep(id, s) } }
+                return group_ref(id, prop)
+            }
             e.unset_prop(id, prop)
         }
         .Object { id } => {
@@ -4893,6 +4974,11 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         }
         if prop == "active" { return .Bool { v: true } }
     }
+    if gname == "SystemClock" {
+        if prop == "Hours" { return .Int { v: 1i64 } }
+        if prop == "Minutes" { return .Int { v: 2i64 } }
+        if prop == "Seconds" { return .Int { v: 3i64 } }
+    }
     if gname == "Animation" {
         if prop == "Infinite" { return .Int { v: -1i64 } }
     }
@@ -5210,6 +5296,8 @@ priv fn Engine.eval_builtin_call(
             let f = if args.len() >= 2u64 { osmund_shell.value.to_f64(args[1u64]) } else { 2.0 }
             return .Color { argb: osmund_shell.value.qt_darker(osmund_shell.value.val_to_color(args[0u64]), f) }
         }
+        // Its parts are taken over one by one when it is given to a `font`
+        if method == "font" && args.len() >= 1u64 { return args[0u64].clone() }
         if method == "resolvedUrl" && args.len() >= 1u64 {
             let rel = osmund_shell.value.to_string(args[0u64])
             return .Str { v: std.path.join(e.base_dir, rel) }
@@ -6766,6 +6854,23 @@ priv fn Engine.choose_audio(mut e: Engine, oid: u32, sink: bool) {
     e.service_changed("Pipewire")
 }
 
+/// Whose property a plain name in a script is: the item's own, or that of the component around it, from the
+/// inside out, as when it is read.
+priv fn Engine.owner_of(e: Engine, node_id: u32, scope_root: u32, name: str) -> u32 {
+    let sym = e.intern.lookup(name)
+    if sym == osmund_shell.intern.SYM_INVALID || e.nodes[node_id.to_u64()].props.contains(sym) { return node_id }
+    let at = scope_root
+    let ups: u32 = 0u32
+    while at != INVALID_NODE && at.to_u64() < e.nodes.len() && ups < MAX_COMPONENT_DEPTH {
+        if at != node_id && e.nodes[at.to_u64()].props.contains(sym) { return at }
+        let up = e.nodes[at.to_u64()].scope_root
+        if up == at { break }
+        at = up
+        ups += 1u32
+    }
+    node_id
+}
+
 /// `delete object.field`, `delete object[key]` and `delete list[i]`, which leaves a gap. Anything else stays.
 priv fn Engine.eval_delete(mut e: Engine, doc_id: u32, node_id: u32, scope_root: u32, target: u32) -> bool {
     let di = doc_id.to_u64()
@@ -6809,7 +6914,8 @@ priv fn Engine.eval_assign_target(
         .Ident { name } => {
             if !e.assign_local(name, val.clone()) {
                 if node_id != INVALID_NODE {
-                    e.set_prop(node_id, name, move val)
+                    let owner = e.owner_of(node_id, scope_root, name)
+                    e.set_prop(owner, name, move val)
                 }
             }
         }

@@ -84,6 +84,8 @@ pub struct ShellRuntime {
     pub unsent: bool
     /// A live picture is on the screen
     pub live: bool
+    /// When a SystemClock shows something else next
+    pub clock_ms: Option<u64>
     /// What `list` says about this shell
     pub instance_info: str
     pub ai_mcp_enabled: bool
@@ -141,6 +143,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         ipc_silent: false
         unsent: false
         live: false
+        clock_ms: .None
         instance_info: ""
         ai_model_name: ""
         parse_us: 0u64
@@ -290,12 +293,12 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
         rt.qml_path_cache.insert(move cache_key, c0.clone())
         return .Some(c0)
     }
-    // `import "../shell"`: a folder named by its path, looked up from the file that imports it
+    // A folder this file imports, by its path or as part of the shell (`qs.home`)
     let n_imp = if from_doc.to_u64() < rt.eng.docs.len() { rt.eng.docs[from_doc.to_u64()].imports.len() } else { 0u64 }
     for i in 0..n_imp {
-        let dir = rt.eng.docs[from_doc.to_u64()].imports[i].module_path.clone()
-        if !dir.starts_with(".") && !dir.starts_with("/") { continue }
-        let p = std.path.join(std.path.join(doc_dir, dir), fname)
+        let dir = rt.eng.import_folder(from_doc, i)
+        if dir.is_empty() { continue }
+        let p = std.path.join(dir, fname)
         if std.sys.Fs.exists(p) ?? false {
             rt.qml_path_cache.insert(move cache_key, p.clone())
             return .Some(p)
@@ -335,13 +338,13 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
         if kind != .LazyLoader && kind != .Loader { continue }
         let nid = rt.eng.nodes[i].id
         if !load_lazy {
-            let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym))
+            let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym)) || (kind == .Loader && !rt.eng.nodes[i].props.contains(active_sym))
             let is_load = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, loading_sym))
             if !is_act && !is_load { continue }
         }
         let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
         if src_raw.is_empty() || src_raw == "undefined" { continue }
-        let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
+        let clean = rt.eng.file_from(rt.eng.nodes[i].doc_id, src_raw)
         if !(std.sys.Fs.exists(clean) ?? false) { continue }
         let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
         if existing_item is .NodeRef { .. } { continue }
@@ -357,6 +360,23 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
 
     rt.load_new_components()
     rt.record_watched_docs()
+}
+
+/// A component can be made from another file's, and that from a third: what each of them has comes along.
+priv fn ShellRuntime.load_bases(mut rt: ShellRuntime, nid: u32, from: u32) needs { std.sys.Fs } {
+    let doc = from
+    let steps: u32 = 0u32
+    while rt.eng.nodes[nid.to_u64()].kind == .Custom && steps < osmund_shell.reactive.MAX_COMPONENT_DEPTH {
+        steps += 1u32
+        let base = rt.eng.root_type(doc)
+        let .Some(path) = rt.resolve_local_qml(doc, base) else { return }
+        let next = rt.eng.load_document(path)
+        if next == osmund_shell.reactive.INVALID_NODE || next == doc { return }
+        rt.eng.load_imports_for_doc(next)
+        rt.load_qmldir_imports(next)
+        rt.eng.add_base(nid, next)
+        doc = next
+    }
 }
 
 /// Loads the files of components among the nodes from `start` on. Lists that grow while the shell
@@ -379,6 +399,7 @@ pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs
                     rt.eng.load_imports_for_doc(cdoc)
                     rt.load_qmldir_imports(cdoc)
                     rt.eng.hydrate_node_from_doc(nid, cdoc)
+                    rt.load_bases(nid, cdoc)
                 }
             }
             if rt.eng.nodes.len() > MAX_NODES { break }
@@ -393,6 +414,7 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
     let active_sym = rt.eng.intern.intern("active")
     let loading_sym = rt.eng.intern.intern("loading")
     let hydrated: u64 = 0u64
+    let loaded: Vec<u32> = Vec.new()
     for at in 0..rt.eng.makers.len() {
         let i = rt.eng.makers[at].to_u64()
         let kind = rt.eng.nodes[i].kind
@@ -400,18 +422,20 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
         let nid = rt.eng.nodes[i].id
         let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
         if existing_item is .NodeRef { .. } { continue }
-        let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym))
+        // A Loader is active unless told otherwise, a LazyLoader isn't
+        let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym)) || (kind == .Loader && !rt.eng.nodes[i].props.contains(active_sym))
         let is_load = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, loading_sym))
         if !is_act && !is_load { continue }
         let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
         if src_raw.is_empty() || src_raw == "undefined" { continue }
-        let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
+        let clean = rt.eng.file_from(rt.eng.nodes[i].doc_id, src_raw)
         if !(std.sys.Fs.exists(clean) ?? false) { continue }
         let doc_id = rt.eng.load_document(clean)
         if doc_id != osmund_shell.reactive.INVALID_NODE {
             let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
             if child != osmund_shell.reactive.INVALID_NODE {
                 rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM, .NodeRef { id: child })
+                loaded.push(nid)
                 hydrated += 1u64
             }
         }
@@ -424,6 +448,10 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
         rt.eng.expand_repeaters()
         rt.eng.sync_loaders()
         rt.eng.fire_completed_handlers()
+        if rt.eng.new_nodes.len() > 0u64 { rt.load_new_components() }
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        for id in loaded { rt.eng.invoke_handler(id, "onLoaded", none) }
+        rt.eng.flush_bindings()
     }
     hydrated
 }
@@ -903,6 +931,7 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
     if rt.eng.moving() || rt.unsent { return 8i32 }
     let best: u64 = rt.idle_ms
     if rt.live { best = 16u64 }
+    if rt.clock_ms is .Some(at) { best = std.num.min(best, if at > now_ms { at - now_ms } else { 1u64 }) }
     if rt.told != 0u32 { best = std.num.min(best, 120u64) }
     if rt.unheard { best = std.num.min(best, 30u64) }
     for i in 0..rt.eng.timers.len() {
@@ -919,6 +948,12 @@ pub fn ShellRuntime.next_wake_ms(rt: ShellRuntime, now_ms: u64) -> i32 {
         }
     }
     std.num.clamp(best, 1u64, 60_000u64).to_i32()
+}
+
+/// Moves the clocks on when it is time, or when the time was set.
+pub fn ShellRuntime.poll_clocks(mut rt: ShellRuntime, now_ms: u64) {
+    let left = rt.eng.tick_clocks(now_ms.to_i64() + rt.eng.wall_off_ms)
+    rt.clock_ms = if left is .Some(ms) { .Some(now_ms + ms) } else { .None }
 }
 
 /// Takes new pictures for the live Images on the screen (`picture.blood`): the compositor shows them by
@@ -3279,5 +3314,64 @@ test "a press goes to what lies in front in the window touched, however new what
         let _ = rt.handle_ipc_line("AI_CLICK\tcall")
         std.test.assert_eq("an assistant's press", osmund_shell.value.to_string(rt.eng.get_prop(rid, "got")), "call ")
         assert rt.eng.pointer_window == page
+    }
+}
+
+test "a folder of any name is imported, and a Loader finds its file beside the one that names it" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/osmund-import-${std.perf.now_ns()}"
+        std.sys.Fs.make_dir_all("$dir/home/deep")?
+        std.sys.write_text("$dir/home/Tile.qml", "import QtQuick\nItem { property string said: 'tile'; property int loads: 0; property alias inner: box.item; Loader { id: box; source: 'Piece.qml'; onLoaded: loads = loads + 1 } }")?
+        std.sys.write_text("$dir/home/Piece.qml", "import QtQuick\nItem { property string said: 'piece' }")?
+        // What it is made from is read last, and only that says there is a span
+        std.sys.write_text("$dir/home/Base.qml", "import QtQuick\nRectangle { property var span: ({ h: 1 }); property int step: 1 }")?
+        std.sys.write_text("$dir/home/Card.qml", "import QtQuick\nBase { id: w; property alias big: t.font.pixelSize; Text { id: t; text: 'x'; font.pixelSize: w.span.h > 1 ? 51 : 34; property int own: step * 2 } property alias own: t.own }")?
+        std.sys.write_text("$dir/home/deep/Low.qml", "import QtQuick\nItem { property string said: 'low' }")?
+        std.sys.write_text("$dir/shell.qml", "import Quickshell\nimport qs.home\nimport qs.home.deep\nShellRoot { id: root; Tile { id: a } Low { id: b } Card { id: card } function sizes(): string { return card.big + ' ' + card.own; } function said(): string { return [a.said, a.inner ? a.inner.said : 'none', a.loads, b.said].join(' '); } }")?
+        let rt = ShellRuntime.new(320i32, 200i32)
+        assert rt.boot("$dir/shell.qml", false)
+        let _ = rt.poll_lazy_loaders()
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        let root = rt.eng.root_node
+        std.test.assert_eq("found", osmund_shell.value.to_string(rt.eng.invoke_method(root, "said", none)), "tile piece 1 low")
+        let card = rt.eng.nodes[root.to_u64()].id_map.get_view("card") ?? 0u32
+        rt.eng.flush_bindings()
+        let sizes = osmund_shell.value.to_string(rt.eng.invoke_method(root, "sizes", none))
+        let val = osmund_shell.value.parse_json_val(mut rt.eng.heap, "{\"h\":2}")
+        rt.eng.set_prop(card, "span", move val)
+        rt.eng.set_prop(card, "step", .Int { v: 5i64 })
+        rt.eng.flush_bindings()
+        std.test.assert_eq("before", sizes, "34 2")
+        std.test.assert_eq("after", osmund_shell.value.to_string(rt.eng.invoke_method(root, "sizes", none)), "51 10")
+        let _ = try std.sys.Fs.remove_tree(dir)
+    }
+}
+
+test "a SystemClock shows the time from the start, and no finer than asked" {
+    provide { std.sys.Host } {
+        let rt = ShellRuntime.new(320i32, 200i32)
+        let rid = rt.eng.load_qml_source("clock.qml", "ShellRoot { id: root; SystemClock { id: s } SystemClock { id: m; precision: SystemClock.Minutes } property string both: [s.hours, s.minutes, s.seconds, m.seconds, s.date.getTime(), m.date.getTime()].join(' ') }")
+        // 31 December 2026, 22:41:07.250 UTC
+        let left = rt.eng.tick_clocks(1_798_756_867_250i64)
+        std.test.assert_eq("both", osmund_shell.value.to_string(rt.eng.get_prop(rid, "both")), "22 41 7 0 1798756867000 1798756860000")
+        assert (left ?? 0u64) == 750u64
+        let _ = rt.eng.tick_clocks(1_798_756_920_000i64)
+        std.test.assert_eq("a minute on", osmund_shell.value.to_string(rt.eng.get_prop(rid, "both")), "22 42 0 0 1798756920000 1798756920000")
+    }
+}
+
+test "font: other.font takes all of it over and follows it" {
+    provide { std.sys.Host } {
+        let rt = ShellRuntime.new(320i32, 200i32)
+        let rid = rt.eng.load_qml_source("font.qml", "ShellRoot { id: root; property int size: 21; property string font: 'Own'; Text { id: a; text: 'a'; font.pixelSize: root.size; font.family: 'Inter'; font.weight: Font.Bold } Text { id: b; text: 'b'; font: a.font } Text { id: c; text: 'c'; font: Qt.font({ pixelSize: 9, family: 'Mono' }) } }")
+        rt.eng.flush_bindings()
+        let b = (rt.eng.nodes[rid.to_u64()].id_map.get_view("b") ?? 0u32).to_u64()
+        let c = (rt.eng.nodes[rid.to_u64()].id_map.get_view("c") ?? 0u32).to_u64()
+        assert rt.eng.nodes[b].font_px == 21i32 && rt.eng.nodes[b].font_weight == 700i32 && rt.eng.nodes[b].font_family == "Inter"
+        assert rt.eng.nodes[c].font_px == 9i32 && rt.eng.nodes[c].font_family == "Mono"
+        assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "font")) == "Own"
+        rt.eng.set_prop(rid, "size", .Int { v: 30i64 })
+        rt.eng.flush_bindings()
+        assert rt.eng.nodes[b].font_px == 30i32
     }
 }

@@ -43,6 +43,10 @@ pub struct Renderer {
     priv fb_zeroed: bool
     priv prev_snaps: Vec<NodeSnap>
     pub last_damage: osmund_shell.layout.Rect
+    /// The same as a few separate boxes, in real pixels
+    pub damage: osmund_shell.layout.Region
+    /// Where each item was in `prev_snaps`, by its number, plus one
+    priv snap_at: Vec<u32>
     pub frames_rendered: u64
     pub total_ns: u64
     pub max_ns: u64
@@ -61,6 +65,8 @@ pub fn Renderer.new(w: i32, h: i32) -> Renderer {
         fb_zeroed: true
         prev_snaps: Vec.with_capacity(256u64)
         last_damage: osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: cw, h: ch }
+        damage: osmund_shell.layout.Region.new()
+        snap_at: Vec.new()
         frames_rendered: 0u64
         total_ns: 0u64
         max_ns: 0u64
@@ -77,12 +83,17 @@ pub fn Renderer.new_lazy() -> Renderer {
         fb_zeroed: true
         prev_snaps: Vec.with_capacity(128u64)
         last_damage: osmund_shell.layout.Rect.empty()
+        damage: osmund_shell.layout.Region.new()
+        snap_at: Vec.new()
         frames_rendered: 0u64
         total_ns: 0u64
         max_ns: 0u64
         pixels_painted: 0u64
     }
 }
+
+/// Makes the next picture a whole one.
+pub fn Renderer.forget(mut r: Renderer) { r.prev_snaps.clear() }
 
 pub fn Renderer.resize(mut r: Renderer, w: i32, h: i32) {
     if w <= 0i32 || h <= 0i32 {
@@ -226,6 +237,18 @@ priv fn circle_cover(dx: f64, dy: f64, r: f64) -> u32 {
     if d >= 1.0 { 255u32 } else if d <= 0.0 { 0u32 } else { (d * 255.0 + 0.5).to_i64().to_u32() }
 }
 
+/// How many pixels of a corner's row, next to the straight part, are as plain as that: all inside the circle.
+priv fn run_inside(ly: i32, h: i32, r: i32, rad: f64, bw: i32, inner: f64) -> i32 {
+    // The border's own rows bend with it, and a border as deep as the corner leaves nothing round inside
+    if bw > 0i32 && (ly < bw || ly >= h - bw || inner < 1.0) { return 0i32 }
+    let edge = (if bw > 0i32 { inner } else { rad }) - 0.5
+    let dy = if ly < r { std.num.max(rad - ly.to_f64() - 0.5, 0.0) } else { std.num.max(ly.to_f64() + 0.5 - (h.to_f64() - rad), 0.0) }
+    if edge <= dy { return 0i32 }
+    // A pixel short of it, so rounding can't take one that is on the edge
+    let run = std.f64.floor(std.f64.sqrt(edge * edge - dy * dy)).to_i64().to_i32() - 1i32
+    std.num.clamp(run, 0i32, std.num.max(r - bw, 0i32))
+}
+
 /// Rounded rectangle with an optional border inside its edge. Corners have smooth edges;
 /// everything between them is filled in whole runs.
 pub fn draw_rounded_rect(
@@ -265,8 +288,9 @@ pub fn draw_rounded_rect(
         let row_off = yy.to_u64() * w_u
         let corner = ly < r || ly >= h - r
         // The straight part of the row: between the corners, or all of it
-        let sx0 = if corner { std.num.max(x + r, x0) } else { x0 }
-        let sx1 = if corner { std.num.min(x + w - r, x1) } else { x1 }
+        let bend = if corner { r - run_inside(ly, h, r, rad, bw, inner) } else { 0i32 }
+        let sx0 = if corner { std.num.max(x + bend, x0) } else { x0 }
+        let sx1 = if corner { std.num.min(x + w - bend, x1) } else { x1 }
         if sx1 > sx0 {
             if bw > 0i32 && (ly < bw || ly >= h - bw) {
                 if bord_a > 0u32 { fill_span_simd(mut fb, row_off, sx0.to_u64(), sx1.to_u64(), border_argb) }
@@ -282,8 +306,8 @@ pub fn draw_rounded_rect(
         let cy = if ly < r { rad } else { h.to_f64() - rad }
         let dy = ly.to_f64() + 0.5 - cy
         for side in 0..2 {
-            let from = if side == 0 { x0 } else { std.num.max(x + w - r, std.num.max(x + r, x0)) }
-            let to = if side == 0 { std.num.min(x + r, x1) } else { x1 }
+            let from = if side == 0 { x0 } else { std.num.max(x + w - bend, std.num.max(x + bend, x0)) }
+            let to = if side == 0 { std.num.min(x + bend, x1) } else { x1 }
             for xx in from..to {
                 let lx = xx - x
                 let mid = lx.to_f64() + 0.5
@@ -444,7 +468,79 @@ priv fn shown_box(n: osmund_shell.reactive.SceneNode, ox: i32, oy: i32) -> osmun
     osmund_shell.layout.Rect { x: x0 - ox, y: y0 - oy, w: x1 - x0, h: y1 - y0 }
 }
 
-/// Computes minimal dirty bounding rect in window-local coordinates (shifted by `-ox, -oy`).
+priv fn snap_of(n: osmund_shell.reactive.SceneNode, nid: u32, ox: i32, oy: i32) -> NodeSnap {
+    let box = shown_box(n, ox, oy)
+    NodeSnap {
+        node_id: nid
+        x: box.x, y: box.y, w: box.w, h: box.h
+        color: n.color, border_color: n.border_color
+        border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
+        opacity_u8: std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
+        text_hash: (if n.kind == .Text || n.kind == .TextInput { n.text_hash } else { 0u64 }) ^ (n.paint_no.to_u64() << 32u64)
+    }
+}
+
+/// The last item that hides all of `box` (in pixels): nothing before it needs drawing there.
+priv fn hidden_before(nodes: [osmund_shell.reactive.SceneNode], paint_list: [u32], ox: i32, oy: i32, s: i32, box: osmund_shell.layout.Rect) -> Option<u64> {
+    let at = paint_list.len()
+    while at > 0u64 {
+        at -= 1u64
+        let ni = paint_list[at].to_u64()
+        if ni >= nodes.len() { continue }
+        let n = nodes[ni]
+        if n.kind != .Rectangle && n.kind != .PanelWindow && n.kind != .PopupWindow && n.kind != .FloatingWindow { continue }
+        if (n.color >> 24u32) != 255u32 || n.has_grad || n.eff_opacity < 1.0 { continue }
+        let sf = s.to_f64() / 120.0
+        let edge = if n.border_w > 0.0 { std.f64.ceil(n.border_w * sf).to_i64().to_i32() + 1i32 } else { 0i32 }
+        let x0 = osmund_shell.layout.at_scale(n.abs_x - ox, s) + edge
+        let y0 = osmund_shell.layout.at_scale(n.abs_y - oy, s) + edge
+        let x1 = osmund_shell.layout.at_scale(n.abs_x - ox + n.comp_w, s) - edge
+        let y1 = osmund_shell.layout.at_scale(n.abs_y - oy + n.comp_h, s) - edge
+        if box.x < x0 || box.y < y0 || box.x + box.w > x1 || box.y + box.h > y1 { continue }
+        if n.radius > 0.0 {
+            let r = std.f64.ceil(n.radius * sf).to_i64().to_i32() + 1i32
+            let beside = box.x >= x0 + r && box.x + box.w <= x1 - r
+            let between = box.y >= y0 + r && box.y + box.h <= y1 - r
+            if !beside && !between { continue }
+        }
+        if n.has_clip {
+            let cx = osmund_shell.layout.at_scale(n.clip_x - ox, s)
+            let cy = osmund_shell.layout.at_scale(n.clip_y - oy, s)
+            if box.x < cx || box.y < cy || box.x + box.w > osmund_shell.layout.at_scale(n.clip_x - ox + n.clip_w, s)
+                || box.y + box.h > osmund_shell.layout.at_scale(n.clip_y - oy + n.clip_h, s) { continue }
+        }
+        // Turned or scaled, it covers something else
+        let up = ni
+        let plain = true
+        while up < nodes.len() {
+            if nodes[up].rotation != 0.0 || nodes[up].grow != 1.0 { plain = false; break }
+            up = nodes[up].parent.to_u64()
+        }
+        if plain { return .Some(at) }
+    }
+    .None
+}
+
+/// Marks where an item was or is as changed.
+priv fn Renderer.stain(mut r: Renderer, s: NodeSnap) {
+    let x0 = std.num.max(s.x, 0i32)
+    let y0 = std.num.max(s.y, 0i32)
+    r.damage.add(osmund_shell.layout.Rect { x: x0, y: y0, w: std.num.min(s.x + s.w, r.width) - x0, h: std.num.min(s.y + s.h, r.height) - y0 })
+}
+
+/// A blurred item is made of all that lies under it, so it is drawn whole or not at all.
+priv fn Renderer.whole_blurs(mut r: Renderer, nodes: [osmund_shell.reactive.SceneNode], paint_list: [u32], ox: i32, oy: i32) {
+    if r.damage.is_empty() { return }
+    for nid in paint_list {
+        if nodes[nid.to_u64()].blur_radius <= 0i32 { continue }
+        let s = snap_of(nodes[nid.to_u64()], nid, ox, oy)
+        let box = osmund_shell.layout.Rect { x: s.x, y: s.y, w: s.w, h: s.h }
+        for b in r.damage.boxes { if osmund_shell.layout.Rect.intersects(b, box) { r.stain(s); break } }
+    }
+}
+
+/// Finds what differs from the last picture, in window-local points (shifted by `-ox, -oy`): into
+/// `r.damage` as boxes, and returned as one box around them.
 priv fn Renderer.compute_damage_offset(
     mut r: Renderer,
     nodes: [osmund_shell.reactive.SceneNode],
@@ -454,47 +550,56 @@ priv fn Renderer.compute_damage_offset(
     force_full: bool,
 ) -> osmund_shell.layout.Rect {
     let full = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: r.width, h: r.height }
-    if force_full || r.prev_snaps.len() == 0u64 || r.prev_snaps.len() != paint_list.len() {
+    r.damage.boxes.clear()
+    if force_full || r.prev_snaps.len() == 0u64 {
         r.prev_snaps.clear()
-        for i in 0..paint_list.len() {
-            let nid = paint_list[i]
-            let n = nodes[nid.to_u64()]
-            let box = shown_box(n, ox, oy)
-            r.prev_snaps.push(NodeSnap {
-                node_id: nid
-                x: box.x, y: box.y, w: box.w, h: box.h
-                color: n.color, border_color: n.border_color
-                border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
-                opacity_u8: std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
-                text_hash: n.text_hash ^ (n.paint_no.to_u64() << 32u64)
-            })
-        }
+        for nid in paint_list { r.prev_snaps.push(snap_of(nodes[nid.to_u64()], nid, ox, oy)) }
+        r.damage.add(full)
         return full
     }
-
-    let dmg = osmund_shell.layout.Rect.empty()
-    for i in 0..paint_list.len() {
-        let nid = paint_list[i]
-        let n = nodes[nid.to_u64()]
-        let box = shown_box(n, ox, oy)
-        let cur = NodeSnap {
-            node_id: nid
-            x: box.x, y: box.y, w: box.w, h: box.h
-            color: n.color, border_color: n.border_color
-            border_w: n.border_w.to_i32(), radius: n.radius.to_i32()
-            opacity_u8: std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u8()
-            text_hash: n.text_hash ^ (n.paint_no.to_u64() << 32u64)
-        }
-        let prev = r.prev_snaps[i]
-        if cur != prev {
-            let old_r = osmund_shell.layout.Rect { x: prev.x, y: prev.y, w: prev.w, h: prev.h }
-            let new_r = osmund_shell.layout.Rect { x: cur.x, y: cur.y, w: cur.w, h: cur.h }
-            dmg = osmund_shell.layout.Rect.union_rect(dmg, old_r)
-            dmg = osmund_shell.layout.Rect.union_rect(dmg, new_r)
+    let same = r.prev_snaps.len() == paint_list.len()
+    if same { for i in 0..paint_list.len() { if r.prev_snaps[i].node_id != paint_list[i] { same = false; break } } }
+    if same {
+        for i in 0..paint_list.len() {
+            let cur = snap_of(nodes[paint_list[i].to_u64()], paint_list[i], ox, oy)
+            let prev = r.prev_snaps[i]
+            if cur == prev { continue }
+            r.stain(prev)
+            r.stain(cur)
             r.prev_snaps[i] = cur
         }
+        r.whole_blurs(nodes, paint_list, ox, oy)
+        return r.damage.around()
     }
-    osmund_shell.layout.Rect.intersect(dmg, full)
+    // Items came, went or changed places. What stayed as it was, in the same order, needs nothing
+    while r.snap_at.len() < nodes.len() { r.snap_at.push(0u32) }
+    for i in 0..r.prev_snaps.len() { r.snap_at[r.prev_snaps[i].node_id.to_u64()] = i.to_u32() + 1u32 }
+    let now: Vec<NodeSnap> = Vec.with_capacity(paint_list.len())
+    let reached: u32 = 0u32
+    for nid in paint_list {
+        let cur = snap_of(nodes[nid.to_u64()], nid, ox, oy)
+        let was = r.snap_at[nid.to_u64()]
+        r.snap_at[nid.to_u64()] = 0u32
+        let changed = true
+        if was != 0u32 {
+            let prev = r.prev_snaps[was.to_u64() - 1u64]
+            changed = cur != prev || was < reached
+            if changed { r.stain(prev) }
+            reached = std.num.max(reached, was)
+        }
+        if changed { r.stain(cur) }
+        now.push(cur)
+    }
+    // Still marked: gone
+    for i in 0..r.prev_snaps.len() {
+        let prev = r.prev_snaps[i]
+        if r.snap_at[prev.node_id.to_u64()] == 0u32 { continue }
+        r.snap_at[prev.node_id.to_u64()] = 0u32
+        r.stain(prev)
+    }
+    r.prev_snaps = move now
+    r.whole_blurs(nodes, paint_list, ox, oy)
+    r.damage.around()
 }
 
 priv fn Renderer.compute_damage(
@@ -1077,28 +1182,18 @@ pub fn Renderer.render_frame_rich_offset(
         return dmg
     }
 
-    let skip_clear = r.fb_zeroed && bg_argb == 0u32
-    if !skip_clear && paint_list.len() > 0u64 {
-        let bni = paint_list[0u64].to_u64()
-        if bni < nodes.len() {
-            let bn = nodes[bni]
-            let bx = bn.abs_x - origin_x
-            let by = bn.abs_y - origin_y
-            let is_rect = bn.kind == .PanelWindow || bn.kind == .PopupWindow || bn.kind == .FloatingWindow || bn.kind == .Rectangle
-            let opaque = ((bn.color >> 24u32) & 0xFFu32) == 255u32 && bn.eff_opacity >= 1.0 && bn.radius.to_i32() <= 0i32 && !bn.has_grad
-            let covers = bx <= dmg.x && by <= dmg.y && (bx + bn.comp_w) >= (dmg.x + dmg.w) && (by + bn.comp_h) >= (dmg.y + dmg.h)
-            if is_rect && opaque && covers { skip_clear = true }
-        }
-    }
-    if !skip_clear {
-        clear_rect_simd(mut r.fb, r.width, r.height, dmg, bg_argb)
-    }
+    let blank = r.fb_zeroed && bg_argb == 0u32
     r.fb_zeroed = false
-
-    let px_count = paint_items(
-        mut r.fb, r.width, r.height, nodes, paint_list, 0u64, paint_list.len(), false,
-        origin_x, origin_y, dmg, mut font_eng, canvases, r.skip_text,
-    )
+    let px_count: u64 = 0u64
+    for bi in 0..r.damage.boxes.len() {
+        let box = r.damage.boxes[bi]
+        let under = hidden_before(nodes, paint_list, origin_x, origin_y, osmund_shell.layout.WHOLE, box)
+        if !blank && under is .None { clear_rect_simd(mut r.fb, r.width, r.height, box, bg_argb) }
+        px_count += paint_items(
+            mut r.fb, r.width, r.height, nodes, paint_list, under ?? 0u64, paint_list.len(), false,
+            origin_x, origin_y, box, mut font_eng, canvases, r.skip_text,
+        )
+    }
 
     let dt = std.perf.now_ns() - t0
     r.frames_rendered += 1u64
@@ -1128,15 +1223,18 @@ pub fn Renderer.render_frame_rich_scaled(
     }
     let t0 = std.perf.now_ns()
     let s = std.num.clamp(scale, 120i32, 480i32)
-    let log_dmg = r.compute_damage_offset(nodes, paint_list, origin_x, origin_y, force_full)
-    let dx = osmund_shell.layout.at_scale(log_dmg.x, s)
-    let dy = osmund_shell.layout.at_scale(log_dmg.y, s)
-    let dmg = osmund_shell.layout.Rect {
-        x: dx
-        y: dy
-        w: std.num.min(osmund_shell.layout.at_scale(log_dmg.x + log_dmg.w, s), r.width) - dx
-        h: std.num.min(osmund_shell.layout.at_scale(log_dmg.y + log_dmg.h, s), r.height) - dy
+    let _ = r.compute_damage_offset(nodes, paint_list, origin_x, origin_y, force_full)
+    let boxes = std.mem.replace(mut r.damage.boxes, Vec.new())
+    for b in boxes {
+        let x = osmund_shell.layout.at_scale(b.x, s)
+        let y = osmund_shell.layout.at_scale(b.y, s)
+        r.damage.add(osmund_shell.layout.Rect {
+            x: x, y: y
+            w: std.num.min(osmund_shell.layout.at_scale(b.x + b.w, s), r.width) - x
+            h: std.num.min(osmund_shell.layout.at_scale(b.y + b.h, s), r.height) - y
+        })
     }
+    let dmg = r.damage.around()
     r.last_damage = dmg
     if dmg.is_empty() {
         let dt = std.perf.now_ns() - t0
@@ -1144,161 +1242,165 @@ pub fn Renderer.render_frame_rich_scaled(
         r.total_ns += dt
         return dmg
     }
-    clear_rect_simd(mut r.fb, r.width, r.height, dmg, bg_argb)
     r.fb_zeroed = false
 
     let sf = s.to_f64() / 120.0
     font_eng.zoom = sf
     defer { font_eng.zoom = 1.0 }
     let px_count: u64 = 0u64
-    for i in 0..paint_list.len() {
-        let nid = paint_list[i]
-        let ni = nid.to_u64()
-        if ni >= nodes.len() { continue }
-        let n = nodes[ni]
-        let lx = osmund_shell.layout.at_scale(n.abs_x - origin_x, s)
-        let ly = osmund_shell.layout.at_scale(n.abs_y - origin_y, s)
-        let cw = osmund_shell.layout.at_scale(n.abs_x - origin_x + n.comp_w, s) - lx
-        let ch = osmund_shell.layout.at_scale(n.abs_y - origin_y + n.comp_h, s) - ly
-        let nr = osmund_shell.layout.Rect { x: lx, y: ly, w: cw, h: ch }
-        let eff_clip = if n.has_clip {
-            let cx = osmund_shell.layout.at_scale(n.clip_x - origin_x, s)
-            let cy = osmund_shell.layout.at_scale(n.clip_y - origin_y, s)
-            let cr = osmund_shell.layout.Rect {
-                x: cx, y: cy
-                w: osmund_shell.layout.at_scale(n.clip_x - origin_x + n.clip_w, s) - cx
-                h: osmund_shell.layout.at_scale(n.clip_y - origin_y + n.clip_h, s) - cy
-            }
-            osmund_shell.layout.Rect.intersect(dmg, cr)
-        } else { dmg }
-        if eff_clip.is_empty() || !osmund_shell.layout.Rect.intersects(nr, eff_clip) { continue }
-        let op_f = std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u32()
-        if op_f == 0u32 { continue }
-        let col = if op_f < 255u32 {
-            let ca = (((n.color >> 24u32) & 0xFFu32) * op_f + 127u32) / 255u32
-            (ca << 24u32) | (n.color & 0x00FFFFFFu32)
-        } else { n.color }
+    for di in 0..r.damage.boxes.len() {
+        let box = r.damage.boxes[di]
+        let under = hidden_before(nodes, paint_list, origin_x, origin_y, s, box)
+        if under is .None { clear_rect_simd(mut r.fb, r.width, r.height, box, bg_argb) }
+        for i in (under ?? 0u64)..paint_list.len() {
+            let nid = paint_list[i]
+            let ni = nid.to_u64()
+            if ni >= nodes.len() { continue }
+            let n = nodes[ni]
+            let lx = osmund_shell.layout.at_scale(n.abs_x - origin_x, s)
+            let ly = osmund_shell.layout.at_scale(n.abs_y - origin_y, s)
+            let cw = osmund_shell.layout.at_scale(n.abs_x - origin_x + n.comp_w, s) - lx
+            let ch = osmund_shell.layout.at_scale(n.abs_y - origin_y + n.comp_h, s) - ly
+            let nr = osmund_shell.layout.Rect { x: lx, y: ly, w: cw, h: ch }
+            let eff_clip = if n.has_clip {
+                let cx = osmund_shell.layout.at_scale(n.clip_x - origin_x, s)
+                let cy = osmund_shell.layout.at_scale(n.clip_y - origin_y, s)
+                let cr = osmund_shell.layout.Rect {
+                    x: cx, y: cy
+                    w: osmund_shell.layout.at_scale(n.clip_x - origin_x + n.clip_w, s) - cx
+                    h: osmund_shell.layout.at_scale(n.clip_y - origin_y + n.clip_h, s) - cy
+                }
+                osmund_shell.layout.Rect.intersect(box, cr)
+            } else { box }
+            if eff_clip.is_empty() || !osmund_shell.layout.Rect.intersects(nr, eff_clip) { continue }
+            let op_f = std.num.clamp((n.eff_opacity * 255.0).to_i64(), 0i64, 255i64).to_u32()
+            if op_f == 0u32 { continue }
+            let col = if op_f < 255u32 {
+                let ca = (((n.color >> 24u32) & 0xFFu32) * op_f + 127u32) / 255u32
+                (ca << 24u32) | (n.color & 0x00FFFFFFu32)
+            } else { n.color }
 
-        // A line that is there at all stays at least a pixel wide
-        let border = if n.border_w > 0.0 { std.num.max(std.f64.round(n.border_w * sf).to_i32(), 1i32) } else { 0i32 }
-        match n.kind {
-            .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle => {
-                if n.blur_radius > 0i32 {
-                    kawase_blur_region(mut r.fb, r.width, r.height, lx, ly, cw, ch, osmund_shell.layout.at_scale(n.blur_radius, s), eff_clip)
-                }
-                if n.has_grad {
-                    px_count += draw_gradient_rect(mut r.fb, r.width, r.height, lx, ly, cw, ch, n.grad_top, n.grad_bottom, op_f, eff_clip)
-                    if n.border_w > 0.0 && n.border_color != 0u32 {
-                        px_count += draw_rounded_rect(mut r.fb, r.width, r.height, lx, ly, cw, ch, n.radius * sf, 0u32, border, n.border_color, eff_clip)
+            // A line that is there at all stays at least a pixel wide
+            let border = if n.border_w > 0.0 { std.num.max(std.f64.round(n.border_w * sf).to_i32(), 1i32) } else { 0i32 }
+            match n.kind {
+                .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle => {
+                    if n.blur_radius > 0i32 {
+                        kawase_blur_region(mut r.fb, r.width, r.height, lx, ly, cw, ch, osmund_shell.layout.at_scale(n.blur_radius, s), eff_clip)
                     }
-                } else {
-                    px_count += draw_rounded_rect(mut r.fb, r.width, r.height, lx, ly, cw, ch, n.radius * sf, col, border, n.border_color, eff_clip)
-                }
-            }
-            .Text | .TextInput => {
-                let tc = if col == 0u32 { 0xFFF8FAFCu32 } else { col }
-                if r.skip_text { continue }
-                let line_h = font_eng.measure_text(n.font_family, n.font_px, n.font_weight, "").1
-                let end_x = n.abs_x
-                let end_y = n.abs_y + if (n.v_align & 128i32) != 0i32 { (n.comp_h - line_h) / 2i32 } else { 0i32 }
-                for ln in osmund_shell.text.lines(n, mut font_eng) {
-                    let tx = osmund_shell.layout.at_scale(ln.x - origin_x, s)
-                    let line_y = osmund_shell.layout.at_scale(ln.y - origin_y, s)
-                    end_x = ln.x + ln.w
-                    end_y = ln.y
-                    let aa_px = font_eng.draw_text_aa(mut r.fb, r.width, r.height, tx, line_y, n.font_family, n.font_px, n.font_weight, ln.text, tc, eff_clip)
-                    px_count += if aa_px > 0u64 { aa_px } else {
-                        draw_text(mut r.fb, r.width, r.height, tx, line_y, ln.text, osmund_shell.layout.at_scale(n.font_px, s), tc, eff_clip)
+                    if n.has_grad {
+                        px_count += draw_gradient_rect(mut r.fb, r.width, r.height, lx, ly, cw, ch, n.grad_top, n.grad_bottom, op_f, eff_clip)
+                        if n.border_w > 0.0 && n.border_color != 0u32 {
+                            px_count += draw_rounded_rect(mut r.fb, r.width, r.height, lx, ly, cw, ch, n.radius * sf, 0u32, border, n.border_color, eff_clip)
+                        }
+                    } else {
+                        px_count += draw_rounded_rect(mut r.fb, r.width, r.height, lx, ly, cw, ch, n.radius * sf, col, border, n.border_color, eff_clip)
                     }
                 }
-                // The caret of the field being typed in
-                if n.kind == .TextInput && n.active_focus {
-                    let top = osmund_shell.layout.at_scale(end_y - origin_y, s)
-                    px_count += draw_rounded_rect(mut r.fb, r.width, r.height, osmund_shell.layout.at_scale(end_x - origin_x, s), top,
-                        std.num.max(s / 120i32, 1i32), osmund_shell.layout.at_scale(end_y - origin_y + line_h, s) - top, 0.0, tc, 0i32, 0u32, eff_clip)
-                }
-            }
-            .Image => {
-                if n.props.get_view(osmund_shell.intern.SYM_SOURCE) is .Some(sv) {
-                    let src_s = osmund_shell.value.to_string(sv)
-                    if !src_s.is_empty() && src_s != "undefined" {
-                        if font_eng.load_image(src_s, cw, ch) {
-                            px_count += font_eng.blit_image(mut r.fb, r.width, r.height, src_s, lx, ly, cw, ch, op_f, eff_clip)
+                .Text | .TextInput => {
+                    let tc = if col == 0u32 { 0xFFF8FAFCu32 } else { col }
+                    if r.skip_text { continue }
+                    let line_h = font_eng.measure_text(n.font_family, n.font_px, n.font_weight, "").1
+                    let end_x = n.abs_x
+                    let end_y = n.abs_y + if (n.v_align & 128i32) != 0i32 { (n.comp_h - line_h) / 2i32 } else { 0i32 }
+                    for ln in osmund_shell.text.lines(n, mut font_eng) {
+                        let tx = osmund_shell.layout.at_scale(ln.x - origin_x, s)
+                        let line_y = osmund_shell.layout.at_scale(ln.y - origin_y, s)
+                        end_x = ln.x + ln.w
+                        end_y = ln.y
+                        let aa_px = font_eng.draw_text_aa(mut r.fb, r.width, r.height, tx, line_y, n.font_family, n.font_px, n.font_weight, ln.text, tc, eff_clip)
+                        px_count += if aa_px > 0u64 { aa_px } else {
+                            draw_text(mut r.fb, r.width, r.height, tx, line_y, ln.text, osmund_shell.layout.at_scale(n.font_px, s), tc, eff_clip)
                         }
                     }
+                    // The caret of the field being typed in
+                    if n.kind == .TextInput && n.active_focus {
+                        let top = osmund_shell.layout.at_scale(end_y - origin_y, s)
+                        px_count += draw_rounded_rect(mut r.fb, r.width, r.height, osmund_shell.layout.at_scale(end_x - origin_x, s), top,
+                            std.num.max(s / 120i32, 1i32), osmund_shell.layout.at_scale(end_y - origin_y + line_h, s) - top, 0.0, tc, 0i32, 0u32, eff_clip)
+                    }
                 }
-            }
-            .Canvas => {
-                if canvases.get_view(n.id) is .Some(c2d) {
-                    if c2d.width > 0i32 && c2d.height > 0i32 && cw > 0i32 && ch > 0i32 {
-                        let w_u = r.width.to_u64()
-                        let csw = c2d.width.to_u64()
-                        let csh = c2d.height.to_u64()
-                        let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
-                        let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
-                        let x1 = std.num.min(std.num.min(lx + cw, r.width), eff_clip.x + eff_clip.w)
-                        let y1 = std.num.min(std.num.min(ly + ch, r.height), eff_clip.y + eff_clip.h)
-                        for py in y0..y1 {
-                            let sy = (((py - ly).to_u64() * csh) / ch.to_u64())
-                            if sy >= csh { continue }
-                            let srow = sy * csw
-                            let drow = py.to_u64() * w_u
-                            for px in x0..x1 {
-                                let sx = (((px - lx).to_u64() * csw) / cw.to_u64())
-                                if sx >= csw { continue }
-                                let sp = c2d.pixels[srow + sx]
-                                let sp_a = (sp >> 24u32) & 0xFFu32
-                                let sa = if op_f >= 255u32 { sp_a } else { (sp_a * op_f + 127u32) / 255u32 }
-                                if sa == 0u32 { continue }
-                                r.fb[drow + px.to_u64()] = blend_pixel(r.fb[drow + px.to_u64()], sp, sa)
-                                px_count += 1u64
+                .Image => {
+                    if n.props.get_view(osmund_shell.intern.SYM_SOURCE) is .Some(sv) {
+                        let src_s = osmund_shell.value.to_string(sv)
+                        if !src_s.is_empty() && src_s != "undefined" {
+                            if font_eng.load_image(src_s, cw, ch) {
+                                px_count += font_eng.blit_image(mut r.fb, r.width, r.height, src_s, lx, ly, cw, ch, op_f, eff_clip)
                             }
                         }
                     }
                 }
-            }
-            .Shape => {
-                let up = n.parent.to_u64()
-                if cw <= 0i32 || ch <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { continue }
-                let sw = std.num.min(cw, 4096i32)
-                let sh = std.num.min(ch, 4096i32)
-                let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
-                c2d.sx = sf
-                c2d.sy = sf
-                for ci in 0..n.children.len() {
-                    let ti = n.children[ci].to_u64()
-                    if ti < nodes.len() && nodes[ti].kind == .Transform { c2d.sx *= nodes[ti].scale_x; c2d.sy *= nodes[ti].scale_y }
-                }
-                if !n.svg_path.is_empty() { draw_shape_path(mut c2d, n, n.svg_path, op_f) }
-                for ci in 0..n.children.len() {
-                    let pi = n.children[ci].to_u64()
-                    if pi >= nodes.len() || nodes[pi].kind != .Shape || !nodes[pi].alive { continue }
-                    if !nodes[pi].svg_path.is_empty() { draw_shape_path(mut c2d, nodes[pi], nodes[pi].svg_path, op_f) }
-                    for gi in 0..nodes[pi].children.len() {
-                        let g = nodes[pi].children[gi].to_u64()
-                        if g < nodes.len() && nodes[g].alive && !nodes[g].svg_path.is_empty() {
-                            draw_shape_path(mut c2d, nodes[pi], nodes[g].svg_path, op_f)
+                .Canvas => {
+                    if canvases.get_view(n.id) is .Some(c2d) {
+                        if c2d.width > 0i32 && c2d.height > 0i32 && cw > 0i32 && ch > 0i32 {
+                            let w_u = r.width.to_u64()
+                            let csw = c2d.width.to_u64()
+                            let csh = c2d.height.to_u64()
+                            let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
+                            let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
+                            let x1 = std.num.min(std.num.min(lx + cw, r.width), eff_clip.x + eff_clip.w)
+                            let y1 = std.num.min(std.num.min(ly + ch, r.height), eff_clip.y + eff_clip.h)
+                            for py in y0..y1 {
+                                let sy = (((py - ly).to_u64() * csh) / ch.to_u64())
+                                if sy >= csh { continue }
+                                let srow = sy * csw
+                                let drow = py.to_u64() * w_u
+                                for px in x0..x1 {
+                                    let sx = (((px - lx).to_u64() * csw) / cw.to_u64())
+                                    if sx >= csw { continue }
+                                    let sp = c2d.pixels[srow + sx]
+                                    let sp_a = (sp >> 24u32) & 0xFFu32
+                                    let sa = if op_f >= 255u32 { sp_a } else { (sp_a * op_f + 127u32) / 255u32 }
+                                    if sa == 0u32 { continue }
+                                    r.fb[drow + px.to_u64()] = blend_pixel(r.fb[drow + px.to_u64()], sp, sa)
+                                    px_count += 1u64
+                                }
+                            }
                         }
                     }
                 }
-                let w_u = r.width.to_u64()
-                let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
-                let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
-                let x1 = std.num.min(std.num.min(lx + sw, r.width), eff_clip.x + eff_clip.w)
-                let y1 = std.num.min(std.num.min(ly + sh, r.height), eff_clip.y + eff_clip.h)
-                for py in y0..y1 {
-                    let sy = (py - ly).to_u64() * sw.to_u64()
-                    let dy = py.to_u64() * w_u
-                    for px in x0..x1 {
-                        let sp = c2d.pixels[sy + (px - lx).to_u64()]
-                        let sa = (sp >> 24u32) & 0xFFu32
-                        if sa == 0u32 { continue }
-                        r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
-                        px_count += 1u64
+                .Shape => {
+                    let up = n.parent.to_u64()
+                    if cw <= 0i32 || ch <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { continue }
+                    let sw = std.num.min(cw, 4096i32)
+                    let sh = std.num.min(ch, 4096i32)
+                    let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
+                    c2d.sx = sf
+                    c2d.sy = sf
+                    for ci in 0..n.children.len() {
+                        let ti = n.children[ci].to_u64()
+                        if ti < nodes.len() && nodes[ti].kind == .Transform { c2d.sx *= nodes[ti].scale_x; c2d.sy *= nodes[ti].scale_y }
+                    }
+                    if !n.svg_path.is_empty() { draw_shape_path(mut c2d, n, n.svg_path, op_f) }
+                    for ci in 0..n.children.len() {
+                        let pi = n.children[ci].to_u64()
+                        if pi >= nodes.len() || nodes[pi].kind != .Shape || !nodes[pi].alive { continue }
+                        if !nodes[pi].svg_path.is_empty() { draw_shape_path(mut c2d, nodes[pi], nodes[pi].svg_path, op_f) }
+                        for gi in 0..nodes[pi].children.len() {
+                            let g = nodes[pi].children[gi].to_u64()
+                            if g < nodes.len() && nodes[g].alive && !nodes[g].svg_path.is_empty() {
+                                draw_shape_path(mut c2d, nodes[pi], nodes[g].svg_path, op_f)
+                            }
+                        }
+                    }
+                    let w_u = r.width.to_u64()
+                    let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
+                    let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
+                    let x1 = std.num.min(std.num.min(lx + sw, r.width), eff_clip.x + eff_clip.w)
+                    let y1 = std.num.min(std.num.min(ly + sh, r.height), eff_clip.y + eff_clip.h)
+                    for py in y0..y1 {
+                        let sy = (py - ly).to_u64() * sw.to_u64()
+                        let dy = py.to_u64() * w_u
+                        for px in x0..x1 {
+                            let sp = c2d.pixels[sy + (px - lx).to_u64()]
+                            let sa = (sp >> 24u32) & 0xFFu32
+                            if sa == 0u32 { continue }
+                            r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
+                            px_count += 1u64
+                        }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
     }
     let dt = std.perf.now_ns() - t0
@@ -1464,4 +1566,101 @@ test "transparent floating menu overlay preserves pure alpha-0 backdrop around f
     let card_px = ren.fb[80u64 * 320u64 + 160u64]
     let card_a = (card_px >> 24u32) & 0xFFu32
     assert card_a == 0xE0u32
+}
+
+test "drawing only what changed gives the same picture as drawing all of it" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { id: root; property int n: 0; PanelWindow { implicitWidth: 240; implicitHeight: 160; color: '#101820'; Rectangle { id: page; anchors.fill: parent; radius: 18; color: '#f8fafc'; border.width: 2; border.color: '#80c8102e' } Rectangle { id: glass; x: 30; y: 20; width: 120; height: 60; radius: 14; color: '#80336699'; border.width: 1; border.color: '#ffffff' } Rectangle { id: key; x: 170; y: 110; width: 42; height: 34; radius: 8; color: '#ffffff'; property string text: 'f'; Text { x: 14; y: 6; text: key.text; font.pixelSize: 16; color: '#040b1c' } } Rectangle { x: 20; y: 100; width: 60; height: 40; clip: true; color: '#dddddd'; Rectangle { id: slides; x: 5; y: 5; width: 80; height: 20; radius: 10; color: '#22c55e' } } Rectangle { id: caret; x: 100; y: 90; width: 1; height: 20; color: '#c8102e' } } }"
+        let eng = osmund_shell.reactive.Engine.new()
+        let rid = eng.load_qml_source("part.qml", src)
+        let le = osmund_shell.layout.LayoutEngine.new()
+        let fonts = osmund_shell.font.FontEngine.new()
+        le.compute(mut eng.nodes, rid, 240i32, 160i32)
+        for scale in [120i32, 150i32, 360i32] {
+            let w = osmund_shell.layout.at_scale(240i32, scale)
+            let h = osmund_shell.layout.at_scale(160i32, scale)
+            let part = Renderer.new(w, h)
+            let _ = part.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, true, 0i32, 0i32, scale, mut fonts, eng.canvases)
+            let seed: u64 = 7u64
+            for step in 0..60u64 {
+                seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let v = (seed >> 33u64) % 90u64
+                let name = ["key", "glass", "slides", "caret", "page"][step % 5u64]
+                let id = eng.nodes[rid.to_u64()].id_map.get_view(name) ?? 0u32
+                match (seed >> 50u64) % 5u64 {
+                    0 => eng.set_prop(id, "x", .Num { v: v.to_f64() })
+                    1 => eng.set_prop(id, "color", .Str { v: if v % 2u64 == 0u64 { "#c8102e" } else { "#60ffffff" } })
+                    2 => eng.set_prop(id, "visible", .Bool { v: v % 3u64 != 0u64 })
+                    3 => eng.set_prop(id, "radius", .Num { v: (v % 25u64).to_f64() })
+                    _ => eng.set_prop(id, "text", .Str { v: "k$v" })
+                }
+                eng.flush_bindings()
+                le.compute(mut eng.nodes, rid, 240i32, 160i32)
+                let _ = part.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, false, 0i32, 0i32, scale, mut fonts, eng.canvases)
+                let all = Renderer.new(w, h)
+                let _ = all.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, true, 0i32, 0i32, scale, mut fonts, eng.canvases)
+                let wrong: u64 = 0u64
+                for p in 0..all.fb.len() { if all.fb[p] != part.fb[p] { wrong += 1u64 } }
+                std.test.assert_eq("pixels that differ at $scale after change $step to $name", wrong, 0u64)
+            }
+        }
+    }
+}
+
+test "a key press repaints the key and the letters, a caret only itself" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { id: root; property string typed: 'a'; property string face: '#ffffff'; PanelWindow { implicitWidth: 400; implicitHeight: 600; color: '#101820'; Rectangle { x: 10; y: 20; width: 380; height: 48; radius: 14; property string text: root.typed; color: '#ffffff'; Text { x: 8; y: 8; text: parent.text; font.pixelSize: 16 } Rectangle { id: caret; x: 200; y: 10; width: 1; height: 20; color: '#c8102e' } } Rectangle { x: 170; y: 500; width: 42; height: 60; radius: 8; color: root.face } } }"
+        let eng = osmund_shell.reactive.Engine.new()
+        let rid = eng.load_qml_source("press.qml", src)
+        let le = osmund_shell.layout.LayoutEngine.new()
+        let fonts = osmund_shell.font.FontEngine.new()
+        le.compute(mut eng.nodes, rid, 400i32, 600i32)
+        let ren = Renderer.new(400i32, 600i32)
+        let _ = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, true, mut fonts, eng.canvases)
+        eng.layout_dirty = false
+        eng.set_prop(rid, "face", .Str { v: "#c8102e" })
+        eng.flush_bindings()
+        assert !eng.layout_dirty && eng.damage_dirty
+        eng.set_prop(rid, "typed", .Str { v: "ab" })
+        eng.flush_bindings()
+        assert eng.layout_dirty
+        le.compute(mut eng.nodes, rid, 400i32, 600i32)
+        let _ = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, false, mut fonts, eng.canvases)
+        assert ren.damage.boxes.len() == 2u64
+        for b in ren.damage.boxes { assert b.w <= 42i32 && b.h <= 60i32 }
+        // One item fewer in the window
+        let caret = eng.nodes[rid.to_u64()].id_map.get_view("caret") ?? 0u32
+        eng.set_prop(caret, "visible", .Bool { v: false })
+        le.compute(mut eng.nodes, rid, 400i32, 600i32)
+        let d = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, false, mut fonts, eng.canvases)
+        assert d.w == 1i32 && d.h == 20i32
+    }
+}
+
+test "round corners filled in runs are the circle to the pixel" {
+    let clip = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: 90i32, h: 70i32 }
+    for radius in [1.0f64, 4.0, 8.5, 24.0, 42.0, 300.0] {
+        for border in [0i32, 1i32, 3i32, 9i32] {
+            let fb: Vec<u32> = Vec.filled(6300u64, 0xFF101820u32)
+            let _ = draw_rounded_rect(mut fb, 90i32, 70i32, 3i32, 2i32, 81i32, 61i32, radius, 0x90C8102Eu32, border, 0xC0FFFFFFu32, clip)
+            let rad = std.num.min(radius, 30.5)
+            let inner = std.num.max(rad - border.to_f64(), 0.0)
+            for y in 0..61i32 {
+                for x in 0..81i32 {
+                    let mx = x.to_f64() + 0.5
+                    let my = y.to_f64() + 0.5
+                    let dx = if mx < rad { mx - rad } else { std.num.max(mx - (81.0 - rad), 0.0) }
+                    let dy = if my < rad { my - rad } else { std.num.max(my - (61.0 - rad), 0.0) }
+                    let r = std.f64.ceil(rad).to_i64().to_i32()
+                    let round = (x < r || x >= 81i32 - r) && (y < r || y >= 61i32 - r)
+                    let outer = if round { circle_cover(dx, dy, rad) } else { 255u32 }
+                    let rim = x < border || x >= 81i32 - border || y < border || y >= 61i32 - border
+                    let core = if rim { 0u32 } else if border == 0i32 || !round { outer } else { std.num.min(circle_cover(dx, dy, inner), outer) }
+                    let want = blend_pixel(0xFF101820u32, 0xFFC8102Eu32, (0x90u32 * core + 127u32) / 255u32)
+                    want = blend_pixel(want, 0xFFFFFFFFu32, (0xC0u32 * (outer - core) + 127u32) / 255u32)
+                    std.test.assert_eq("radius $radius border $border at $x,$y", fb[((y + 2i32) * 90i32 + x + 3i32).to_u64()] & 0xFFFFFFu32, want & 0xFFFFFFu32)
+                }
+            }
+        }
+    }
 }

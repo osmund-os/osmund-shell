@@ -97,7 +97,7 @@ jobs:
       # No graphics card here: the shell shows its own pixels, in a compositor nobody sees
       - name: Real mouse and keyboard through osmund-wm
         env:
-          OSMUND_WM_REF: 0b77af81051ce82b57f6e4632082d5745d5ba590
+          OSMUND_WM_REF: 39d0d95f5f30a1a7c49eb50f17cc8cf836073a7a
           OSMUND_SHELL_DISPLAY: direct
           OSMUND_REQUIRE_INPUT: "1"
         run: |

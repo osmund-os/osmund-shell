@@ -153,6 +153,90 @@ pub fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
     }
 }
 
+/// What has changed, as a few boxes rather than one around them all: a key pressed at the bottom of a
+/// phone and the letter it types further up are two small places, not half the screen.
+pub struct Region {
+    pub boxes: Vec<Rect>
+}
+
+const REGION_MOST: u64 = 8u64
+
+pub fn Region.new() -> Region { Region { boxes: Vec.new() } }
+pub fn Region.of(r: Rect) -> Region { let g = Region.new(); g.add(r); g }
+pub fn Region.is_empty(g: Region) -> bool { g.boxes.len() == 0u64 }
+
+@inline
+priv fn area(r: Rect) -> i64 { r.w.to_i64() * r.h.to_i64() }
+
+pub fn Region.add(mut g: Region, r: Rect) {
+    if r.is_empty() { return }
+    let now = r
+    // Joined with a box it touches, or where one around both is hardly bigger; that one may then touch others
+    let i = 0u64
+    while i < g.boxes.len() {
+        let both = Rect.union_rect(g.boxes[i], now)
+        if Rect.intersects(g.boxes[i], now) || area(both) * 4i64 <= (area(g.boxes[i]) + area(now)) * 5i64 {
+            now = both
+            let _ = try g.boxes.remove(i)
+            i = 0u64
+            continue
+        }
+        i += 1u64
+    }
+    g.boxes.push(now)
+    if g.boxes.len() <= REGION_MOST { return }
+    // Too many: join the two that waste the least
+    let (ba, bb, least) = (0u64, 1u64, 9_223_372_036_854_775_807i64)
+    for a in 0..g.boxes.len() {
+        for b in a + 1u64..g.boxes.len() {
+            let waste = area(Rect.union_rect(g.boxes[a], g.boxes[b])) - area(g.boxes[a]) - area(g.boxes[b])
+            if waste < least { ba = a; bb = b; least = waste }
+        }
+    }
+    let joined = Rect.union_rect(g.boxes[ba], g.boxes[bb])
+    let _ = try g.boxes.remove(bb)
+    let _ = try g.boxes.remove(ba)
+    g.add(joined)
+}
+
+pub fn Region.join(mut g: Region, other: Region) { for r in other.boxes { g.add(r) } }
+
+/// The part of it inside `r`.
+pub fn Region.within(g: Region, r: Rect) -> Region {
+    let out = Region.new()
+    for b in g.boxes { out.add(Rect.intersect(b, r)) }
+    out
+}
+
+/// One box around it all.
+pub fn Region.around(g: Region) -> Rect {
+    let all = Rect.empty()
+    for b in g.boxes { all = Rect.union_rect(all, b) }
+    all
+}
+
+test "a region keeps far places apart and joins near ones" {
+    let g = Region.new()
+    g.add(Rect { x: 10i32, y: 900i32, w: 40i32, h: 60i32 })
+    g.add(Rect { x: 20i32, y: 600i32, w: 400i32, h: 40i32 })
+    assert g.boxes.len() == 2u64
+    g.add(Rect { x: 30i32, y: 930i32, w: 40i32, h: 60i32 })
+    assert g.boxes.len() == 2u64
+    g.add(Rect.empty())
+    let all = g.around()
+    assert all.x == 10i32 && all.y == 600i32 && all.w == 410i32 && all.h == 390i32
+    assert g.within(Rect { x: 0i32, y: 0i32, w: 1000i32, h: 700i32 }).boxes.len() == 1u64
+    // Never more than a few, and nothing lost
+    for i in 0..40i32 { g.add(Rect { x: i * 100i32, y: (i % 7i32) * 300i32, w: 5i32, h: 5i32 }) }
+    assert g.boxes.len() <= 8u64
+    for i in 0..40i32 {
+        let p = Rect { x: i * 100i32, y: (i % 7i32) * 300i32, w: 5i32, h: 5i32 }
+        let held = false
+        for b in g.boxes { if b.x <= p.x && b.y <= p.y && b.x + b.w >= p.x + 5i32 && b.y + b.h >= p.y + 5i32 { held = true } }
+        assert held
+    }
+}
+
 /// One whole: scales are counted in 120ths, as Wayland's fractional scale is.
 pub const WHOLE: i32 = 120i32
 

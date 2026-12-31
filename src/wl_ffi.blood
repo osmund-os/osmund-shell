@@ -470,15 +470,11 @@ pub fn commit_frame(
     surface_id: u32,
     width: i32,
     height: i32,
-    dmg_x: i32,
-    dmg_y: i32,
-    dmg_w: i32,
-    dmg_h: i32,
+    changed: osmund_shell.layout.Region,
 ) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.os.Libc, std.sys.Clock } {
     if ctx.direct.len() > 0u64 {
         for i in 0..ctx.surfaces.len() {
             if ctx.surfaces[i].id != surface_id { continue }
-            let changed = osmund_shell.layout.Rect { x: dmg_x, y: dmg_y, w: dmg_w, h: dmg_h }
             // Drawn before the screen changed its scale: the next picture fits again
             let fine = ctx.direct[0u64].fraction()
             if width != osmund_shell.layout.at_scale(ctx.surfaces[i].width, fine) { return -1i32 }
@@ -488,7 +484,7 @@ pub fn commit_frame(
     }
     let no_runs: [ui.engine.TextRun] = []
     let no_bytes: [u8] = []
-    commit_frame_with_text(pixels, no_runs, no_bytes, mut ctx, surface_id, width, height, dmg_x, dmg_y, dmg_w, dmg_h)
+    commit_frame_with_text(pixels, no_runs, no_bytes, mut ctx, surface_id, width, height, 0i32, 0i32, width, height)
 }
 
 /// The slot of a family in a weight. A family nobody has installed gets the host's own substitute.

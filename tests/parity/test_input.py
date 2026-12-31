@@ -211,15 +211,11 @@ def run(prog=OSMUND_BIN):
                         wm.connect(os.path.join(tmp, "hypr", sig, ".socket.sock"))
                         wm.sendall(f"keyword monitor ,1920x1080@60,0x0,{scale}".encode())
                         assert wm.recv(64) == b"ok"
-                    # osmund-wm tells open windows only when they next draw, and new ones at once
-                    ipc("tip", "false")
-                    ipc("tip", "true")
                     end = time.time() + 15
                     while not is_sharp(env):
                         assert time.time() < end, f"still drawn for the old scale after a change to {scale}"
                         time.sleep(0.2)
                 show_overlay(prog, qml, env, "false")
-                ipc("tip", "false")
                 while box(env):
                     assert time.time() < end + 15, "the overlay stayed up"
             # The last frame of an animation is the one the compositor turns down most easily

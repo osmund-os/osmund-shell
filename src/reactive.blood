@@ -676,6 +676,8 @@ pub struct Engine {
     /// Made since the runtime last looked; some still need their component's file
     pub new_nodes: Vec<u32>
     pub dead_nodes: Vec<u32>
+    /// Those that make other items (`makes_items`), looked at after everything that happens
+    pub makers: Vec<u32>
     priv free_nodes: Vec<u32>
     priv free_bindings: Vec<u32>
     pub wall_off_ms: i64 // wall clock minus monotonic clock
@@ -794,6 +796,7 @@ pub fn Engine.new() -> Engine {
         root_node: INVALID_NODE
         new_nodes: Vec.new()
         dead_nodes: Vec.new()
+        makers: Vec.new()
         free_nodes: Vec.new()
         free_bindings: Vec.new()
         wall_off_ms: 0i64
@@ -1106,6 +1109,33 @@ pub fn SceneNode.hit(n: SceneNode, px: i32, py: i32) -> bool {
     x >= n.abs_x && x < n.abs_x + n.comp_w && y >= n.abs_y && y < n.abs_y + n.comp_h
 }
 
+/// Whether a property is part of the picture of an item of this kind. A box may well have a `text` that it only
+/// passes on, as every key and field does.
+priv fn shows_in(kind: NodeKind, sym: u32) -> bool {
+    match sym {
+        osmund_shell.intern.SYM_TEXT => kind == .Text || kind == .TextInput || kind == .Custom
+        osmund_shell.intern.SYM_PRESSED => false, osmund_shell.intern.SYM_CONTAINS_MOUSE => false
+        osmund_shell.intern.SYM_HOVER_ENABLED => false, osmund_shell.intern.SYM_ENABLED => false
+        _ => true
+    }
+}
+
+/// Whether a new value can change where or how big something is, or whether it shows. What isn't one of the
+/// fields of an item only does through a binding, and that sets a property of its own.
+@inline
+pub fn moves_things(sym: u32) -> bool {
+    if sym > osmund_shell.intern.SYM_MAX_HOT { return false }
+    match sym {
+        osmund_shell.intern.SYM_COLOR => false, osmund_shell.intern.SYM_RADIUS => false
+        osmund_shell.intern.SYM_BORDER_COLOR => false, osmund_shell.intern.SYM_STROKE_COLOR => false
+        osmund_shell.intern.SYM_FILL_COLOR => false, osmund_shell.intern.SYM_ENABLED => false
+        osmund_shell.intern.SYM_PRESSED => false, osmund_shell.intern.SYM_CONTAINS_MOUSE => false
+        osmund_shell.intern.SYM_HOVER_ENABLED => false, osmund_shell.intern.SYM_RUNNING => false
+        osmund_shell.intern.SYM_INTERVAL => false, osmund_shell.intern.SYM_REPEAT => false
+        _ => true
+    }
+}
+
 pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: osmund_shell.value.QmlVal) {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return }
@@ -1121,7 +1151,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
         sync_hot_field(mut e.nodes[ni], sym, val)
         // Lines in a Shape are part of its picture, so a change to one repaints the Shape
         let at = ni
-        loop {
+        while shows_in(e.nodes[ni].kind, sym) {
             e.nodes[at].paint_no = e.nodes[at].paint_no.wrapping_add(1u32)
             let up = e.nodes[at].parent.to_u64()
             if up >= e.nodes.len() || e.nodes[up].kind != .Shape { break }
@@ -1171,7 +1201,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     e.nodes[ni].props.insert(sym, move val)
     if turn { e.control_animation(node_id, if on { "start" } else { "stop" }) }
     e.mark_dependents_dirty(node_id, sym)
-    e.layout_dirty = true
+    if nk == .PopupWindow || sym == e.sym_scale || sym == e.sym_origin || moves_things(sym) { e.layout_dirty = true }
     e.damage_dirty = true
 
     // Fire `on<Prop>Changed` handler ONLY if this node actually has any Changed handlers or active Connections
@@ -1489,6 +1519,7 @@ priv fn Engine.instantiate_object(
     }
     if again is .Some(_) { e.nodes[nid.to_u64()] = move node } else { e.nodes.push(move node) }
     e.new_nodes.push(nid)
+    if makes_items(kind) { e.makers.push(nid) }
 
     if parent != INVALID_NODE && parent.to_u64() < e.nodes.len() {
         e.nodes[parent.to_u64()].children.push(nid)
@@ -1827,6 +1858,18 @@ priv fn Engine.forget_dead_nodes(mut e: Engine) {
         blank.completed_fired = true
         e.nodes[id.to_u64()] = move blank
     }
+    let kept: Vec<u32> = Vec.with_capacity(e.makers.len())
+    for id in e.makers { if e.nodes[id.to_u64()].alive { kept.push(id) } }
+    e.makers = move kept
+}
+
+/// Whether items of this kind make others from a component: one for each entry of a model, or when told to.
+@inline
+pub fn makes_items(kind: NodeKind) -> bool {
+    match kind {
+        .Variants => true, .Repeater => true, .ListView => true, .GridView => true, .Loader => true, .LazyLoader => true
+        _ => false
+    }
 }
 
 /// Upgrades a `.Custom` node in-place using a loaded component's root AST object
@@ -1852,6 +1895,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     let base_qid = e.docs[di].arena.objects[obj_id.to_u64()].id_name.clone()
     let base_kind = classify_type(base_tname)
     if base_kind != .Custom {
+        if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
         if (base_kind == .RowLayout || base_kind == .ColumnLayout || base_kind == .GridLayout)
             && !e.nodes[ni].props.contains(osmund_shell.intern.SYM_SPACING) {
@@ -2179,7 +2223,6 @@ pub fn Engine.paint_canvases(mut e: Engine) {
 }
 
 pub fn Engine.expand_repeaters(mut e: Engine) {
-    let total = e.nodes.len()
     let del_sym = e.intern.intern("__delegate_obj")
     let sig_sym = e.intern.intern("__model_sig")
     let gen_sym = e.intern.intern("__gen_children")
@@ -2187,7 +2230,8 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
     let cnt_sym = e.intern.intern("count")
     let any_changed = false
 
-    for i in 0..total {
+    for at in 0..e.makers.len() {
+        let i = e.makers[at].to_u64()
         if !e.nodes[i].alive { continue }
         let kind = e.nodes[i].kind
         if kind != .Variants && kind != .Repeater && kind != .ListView && kind != .GridView { continue }
@@ -2415,14 +2459,14 @@ priv fn Engine.row_changed(mut e: Engine, row: u32) {
 
 /// Dynamically loads or unloads `Loader` `sourceComponent` items whenever `active` flips at runtime.
 pub fn Engine.sync_loaders(mut e: Engine) {
-    let total = e.nodes.len()
     let sc_sym = e.intern.intern("__source_comp_obj")
     let doc_sym = e.intern.intern("__source_comp_doc")
     let act_sym = e.intern.intern("active")
     let item_sym = osmund_shell.intern.SYM_ITEM
     let any_changed = false
 
-    for i in 0..total {
+    for at in 0..e.makers.len() {
+        let i = e.makers[at].to_u64()
         if !e.nodes[i].alive || e.nodes[i].kind != .Loader { continue }
         let .Some(sc_v) = e.nodes[i].props.get_view(sc_sym) else { continue }
         let tmpl_obj = osmund_shell.value.to_i64(sc_v).to_u32()

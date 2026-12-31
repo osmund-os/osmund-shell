@@ -835,7 +835,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 rt.unheard = wake.unheard
             }
 
-            if rt.eng.layout_dirty || rt.eng.damage_dirty || (opts.headless && opts.max_frames > 0u64) {
+            if rt.eng.layout_dirty || rt.eng.damage_dirty || rt.unsent || (opts.headless && opts.max_frames > 0u64) {
                 rt.present_wayland(mut ctx)
                 if direct_mode {
                     try {

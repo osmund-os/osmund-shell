@@ -62,6 +62,7 @@ pub struct ShellRuntime {
     pub vp_height: i32
     pub watched_qml: Vec<WatchedFile>
     priv loaded_qmldirs: Set<str>
+    priv opened: Set<u32>
     priv qml_path_cache: Map<str, str>
     pub surfaces: Vec<SurfaceBinding>
     priv win_paint: Vec<u32>
@@ -123,6 +124,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         vp_height: vp_h
         watched_qml: Vec.new()
         loaded_qmldirs: Set.new()
+        opened: Set.new()
         qml_path_cache: Map.new()
         surfaces: Vec.new()
         win_paint: Vec.with_capacity(256u64)
@@ -201,6 +203,31 @@ priv fn ShellRuntime.record_watched_docs(mut rt: ShellRuntime) needs { std.sys.F
     }
 }
 
+/// Reads a file and, the first time, everything it names that has to be there before it is made.
+priv fn ShellRuntime.open_doc(mut rt: ShellRuntime, path: str) -> u32 needs { std.sys.Fs } {
+    let doc = rt.eng.load_document(path)
+    if doc == osmund_shell.reactive.INVALID_NODE || !rt.opened.insert(doc) { return doc }
+    rt.eng.load_imports_for_doc(doc)
+    rt.load_qmldir_imports(doc)
+    for name in rt.eng.unknown_names(doc) {
+        // One that is loaded on the way can load this one too
+        if rt.eng.singletons.contains(name) { continue }
+        let .Some(file) = rt.resolve_local_qml(doc, name) else { continue }
+        let _ = rt.make_singleton(name, file)
+    }
+    doc
+}
+
+/// Makes the one item of a `pragma Singleton` file. Any other file is left alone.
+priv fn ShellRuntime.make_singleton(mut rt: ShellRuntime, name: str, path: str) -> u32 needs { std.sys.Fs } {
+    let doc = rt.eng.load_document(path)
+    if doc == osmund_shell.reactive.INVALID_NODE || !rt.eng.docs[doc.to_u64()].is_singleton { return osmund_shell.reactive.INVALID_NODE }
+    let made = rt.eng.instantiate_document(doc, osmund_shell.reactive.INVALID_NODE, 0u32)
+    if made != osmund_shell.reactive.INVALID_NODE { rt.eng.singletons.insert(name.clone(), made) }
+    let _ = rt.open_doc(path)
+    made
+}
+
 /// Loads `qmldir` module singletons (e.g., `import qs.Commons as Commons` -> `Commons.Color`, `Commons.Style`).
 priv fn ShellRuntime.load_qmldir_imports(mut rt: ShellRuntime, doc_id: u32) needs { std.sys.Fs } {
     let di = doc_id.to_u64()
@@ -220,7 +247,8 @@ priv fn ShellRuntime.load_qmldir_imports(mut rt: ShellRuntime, doc_id: u32) need
         } else {
             mpath.replace(".", "/")
         }
-        let dir1 = std.path.join(doc_dir, sub)
+        let named = rt.eng.import_folder(doc_id, i)
+        let dir1 = if named.is_empty() { std.path.join(doc_dir, sub) } else { named }
         let dir2 = std.path.join(rt.eng.base_dir, sub)
         let mod_dir = if std.sys.Fs.exists(std.path.join(dir1, "qmldir")) ?? false { dir1 }
             else if std.sys.Fs.exists(std.path.join(dir2, "qmldir")) ?? false { dir2 }
@@ -240,16 +268,7 @@ priv fn ShellRuntime.load_qmldir_imports(mut rt: ShellRuntime, doc_id: u32) need
                     existing
                 } else {
                     let qml_path = std.path.join(mod_dir, ent.file_name)
-                    let sdoc = rt.eng.load_document(qml_path)
-                    if sdoc != osmund_shell.reactive.INVALID_NODE {
-                        let created = rt.eng.instantiate_document(sdoc, osmund_shell.reactive.INVALID_NODE, 0u32)
-                        if created != osmund_shell.reactive.INVALID_NODE {
-                            rt.eng.singletons.insert(ent.type_name.clone(), created)
-                        }
-                        created
-                    } else {
-                        osmund_shell.reactive.INVALID_NODE
-                    }
+                    rt.make_singleton(ent.type_name, qml_path)
                 }
                 if snid != osmund_shell.reactive.INVALID_NODE && !alias.is_empty() {
                     ns_map.insert(ent.type_name.clone(), snid)
@@ -323,10 +342,6 @@ pub const MAX_NODES: u64 = 16384u64
 /// components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`, `SetupWizard`, `UiDescribe`,
 /// `ComputerOverlay`, `ObButton`, etc.) from sibling directories.
 pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) needs { std.sys.Fs } {
-    if rt.eng.root_node != osmund_shell.reactive.INVALID_NODE {
-        let rdoc = rt.eng.nodes[rt.eng.root_node.to_u64()].doc_id
-        rt.load_qmldir_imports(rdoc)
-    }
     rt.eng.expand_repeaters()
 
     // Hydrate LazyLoader / Loader nodes when active/loading is true (or `load_lazy` forces eager load)
@@ -348,7 +363,7 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
         if !(std.sys.Fs.exists(clean) ?? false) { continue }
         let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
         if existing_item is .NodeRef { .. } { continue }
-        let doc_id = rt.eng.load_document(clean)
+        let doc_id = rt.open_doc(clean)
         if doc_id != osmund_shell.reactive.INVALID_NODE {
             let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
             if child != osmund_shell.reactive.INVALID_NODE {
@@ -370,10 +385,8 @@ priv fn ShellRuntime.load_bases(mut rt: ShellRuntime, nid: u32, from: u32) needs
         steps += 1u32
         let base = rt.eng.root_type(doc)
         let .Some(path) = rt.resolve_local_qml(doc, base) else { return }
-        let next = rt.eng.load_document(path)
+        let next = rt.open_doc(path)
         if next == osmund_shell.reactive.INVALID_NODE || next == doc { return }
-        rt.eng.load_imports_for_doc(next)
-        rt.load_qmldir_imports(next)
         rt.eng.add_base(nid, next)
         doc = next
     }
@@ -394,10 +407,8 @@ pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs
             let tname = rt.eng.nodes[i].type_name.clone()
             let fdoc = rt.eng.nodes[i].doc_id
             if rt.resolve_local_qml(fdoc, tname) is .Some(comp_path) {
-                let cdoc = rt.eng.load_document(comp_path)
+                let cdoc = rt.open_doc(comp_path)
                 if cdoc != osmund_shell.reactive.INVALID_NODE {
-                    rt.eng.load_imports_for_doc(cdoc)
-                    rt.load_qmldir_imports(cdoc)
                     rt.eng.hydrate_node_from_doc(nid, cdoc)
                     rt.load_bases(nid, cdoc)
                 }
@@ -408,6 +419,7 @@ pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs
         if rt.eng.nodes.len() > MAX_NODES { break }
     }
     // Now their items are all there
+    if rt.eng.completed_waits { rt.eng.flush_bindings(); rt.eng.fire_completed_handlers() }
     let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
     for id in std.mem.replace(mut rt.eng.loading, Vec.new()) { if rt.eng.nodes[id.to_u64()].alive { rt.eng.invoke_handler(id, "onLoaded", none) } }
 }
@@ -433,7 +445,7 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
         if src_raw.is_empty() || src_raw == "undefined" { continue }
         let clean = rt.eng.file_from(rt.eng.nodes[i].doc_id, src_raw)
         if !(std.sys.Fs.exists(clean) ?? false) { continue }
-        let doc_id = rt.eng.load_document(clean)
+        let doc_id = rt.open_doc(clean)
         if doc_id != osmund_shell.reactive.INVALID_NODE {
             let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
             if child != osmund_shell.reactive.INVALID_NODE {
@@ -463,7 +475,10 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
 /// and computes first layout + frame.
 pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let t0 = std.perf.now_ns()
-    let rid = rt.eng.load_entry_file(entry_path)
+    rt.eng.loads_files = true
+    let entry = rt.eng.load_entry_file(entry_path)
+    if entry != osmund_shell.reactive.INVALID_NODE { let _ = rt.open_doc(entry_path) }
+    let rid = rt.eng.start_entry(entry)
     let t1 = std.perf.now_ns()
     rt.parse_us = (t1 - t0) / 1000u64
     if rid == osmund_shell.reactive.INVALID_NODE {
@@ -479,6 +494,7 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     rt.eng.flush_bindings()
     rt.eng.expand_repeaters()
     rt.eng.sync_loaders()
+    if rt.eng.new_nodes.len() > 0u64 { rt.load_new_components() }
     rt.find_apps_and_icons()
     rt.eng.fire_completed_handlers()
     rt.eng.sync_quickshell_extras()
@@ -799,6 +815,7 @@ priv fn resolve_layout_package_dir(pkg_name: str, explicit_dir: str) -> str need
 pub fn ShellRuntime.purge_layout_package_caches(mut rt: ShellRuntime) {
     rt.qml_path_cache.clear()
     rt.loaded_qmldirs.clear()
+    rt.opened.clear()
     rt.font_eng.clear_asset_caches()
 }
 
@@ -3404,5 +3421,29 @@ test "what a script saves is on the disk at once, and a write that fails is said
         std.test.assert_eq("saved", std.sys.Fs.read_text(path)?, "é2")
         assert rt.eng.console.len() == 1u64 && rt.eng.console[0u64].contains("could not write /proc/no/such")
         let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+test "singletons load by name, both sides hear a signal, and completed waits for the component's file" {
+    provide { std.sys.Host } {
+        let d = "build/singleton-test"
+        std.sys.Fs.make_dir_all(std.path.join(d, "theme"))?
+        std.sys.write_text(std.path.join(d, "theme/A.js"), "function say() { return 'a'; }\n")?
+        std.sys.write_text(std.path.join(d, "theme/B.js"), "function say() { return 'b'; }\n")?
+        // They name each other, and use one name for two libraries
+        for (me, other, lib) in [("One", "Two", "A"), ("Two", "One", "B")] {
+            std.sys.write_text(std.path.join(d, "theme/$me.qml"), "pragma Singleton\nimport QtQuick\nimport '$lib.js' as Lib\nItem { id: s; property var words: ['x', 'y']; property string name: '$me'; property string other: $other.name; property string said: Lib.say(); property string got: ''; Repeater { model: s.words; Item { property string t: modelData; Component.onCompleted: s.got += t } } }")?
+        }
+        std.sys.write_text(std.path.join(d, "Row1.qml"), "import QtQuick\nText { signal said(string s); property string word: ''; Component.onCompleted: said(text + word) }")?
+        let main = std.path.join(d, "shell.qml")
+        std.sys.write_text(main, "import QtQuick\nimport 'theme'\nItem { id: root; property string log: ''; property var list: ['a']; Repeater { model: root.list; Row1 { required property string modelData; text: 't' + modelData; word: modelData; onSaid: s => { root.log += s + ' '; } Component.onCompleted: root.log += 'then ' } } function more() { root.list = ['a', 'b']; } function all() { return [log, One.other, One.said, One.got, Two.other, Two.said, Two.got].join('|'); } }")?
+        let rt = ShellRuntime.new(400i32, 400i32)
+        assert rt.boot(main, false)
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        std.test.assert_eq("at start", osmund_shell.value.to_string(rt.eng.invoke_method(rt.eng.root_node, "all", none)), "taa then |Two|a|xy|One|b|xy")
+        let _ = rt.eng.invoke_method(rt.eng.root_node, "more", none)
+        rt.eng.flush_bindings(); rt.eng.expand_repeaters(); rt.load_new_components()
+        std.test.assert_eq("grown", osmund_shell.value.to_string(rt.eng.get_prop(rt.eng.root_node, "log")), "taa then tbb then ")
+        std.sys.Fs.remove_tree(d)?
     }
 }

@@ -1435,8 +1435,10 @@ pub fn parse_qml(path: str, src: str) -> osmund_shell.ast.QmlDocument {
             let is_js = false
             let mpath = ""
             if p.at(.Str) {
-                is_js = true
                 mpath = unquote_string(p.text().to_owned())
+                is_js = mpath.ends_with(".js") || mpath.ends_with(".mjs")
+                // In quotes it is a folder, counted from this file
+                if !is_js && !mpath.starts_with(".") && !mpath.starts_with("/") { mpath = "./$mpath" }
                 let _ = p.advance()
             } else if p.at(.Ident) {
                 mpath = p.parse_dotted_name()

@@ -24,6 +24,8 @@ pub struct FontEngine {
     pub wants: Vec<WantedWidth>
     /// Whether this shell draws its own text (`use_faces`)
     real: bool
+    /// Real pixels to a point while drawing. Measuring is always in points
+    pub zoom: f64
     /// Real font files, each read when a text first needs it: Light, Regular, Medium, SemiBold, Bold,
     /// mono Regular, mono Bold, then what to fall back on
     priv faces: Vec<Option<osmund_shell.opentype.Face>>
@@ -56,6 +58,7 @@ pub fn FontEngine.new() -> FontEngine {
         widths: Map.new()
         wants: Vec.new()
         real: false
+        zoom: 1.0
         faces: Vec.new()
         named: Vec.new()
         found: 0u64
@@ -456,8 +459,8 @@ pub fn FontEngine.draw_text_aa(
     let (_w, line_h, _a, _d) = fe.measure_text(family, px, weight, "")
     let base = y
     if fe.faces[want] is .Some(face) {
-        let k = px.to_f64() / face.units
-        base = y + ((line_h.to_f64() - (face.ascent + face.descent) * k) / 2.0 + face.ascent * k + 0.5).to_i32()
+        let k = px.to_f64() * fe.zoom / face.units
+        base = y + ((line_h.to_f64() * fe.zoom - (face.ascent + face.descent) * k) / 2.0 + face.ascent * k + 0.5).to_i32()
     }
     let x_lo = std.num.max(clip.x, 0i32)
     let y_lo = std.num.max(clip.y, 0i32)
@@ -473,14 +476,16 @@ pub fn FontEngine.draw_text_aa(
         pos = next
         if cp < 32u32 { continue }
         let (f, g) = fe.find_letter(want, cp)
-        let key = (f << 56u64) | (px.to_u64() << 32u64) | g.to_u64()
+        let size = px.to_f64() * fe.zoom
+        // Sizes are told apart to a 16th of a pixel
+        let key = (f << 56u64) | ((size * 16.0 + 0.5).to_u64() << 32u64) | g.to_u64()
         let step = 0.0
         if fe.faces[f] is .Some(face) {
-            step = face.advance(g) * px.to_f64() / face.units
+            step = face.advance(g) * size / face.units
             if !fe.letters.contains(key) {
                 // Many sizes over a long day: start again rather than grow for ever
                 if fe.letters.len() > 1500u64 { fe.letters.clear() }
-                fe.letters.insert(key, face.draw(g, px))
+                fe.letters.insert(key, face.draw(g, size))
             }
         }
         if fe.letters.get_view(key) is .Some(l) {

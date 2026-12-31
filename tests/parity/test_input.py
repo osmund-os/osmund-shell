@@ -3,10 +3,13 @@
 
 Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver unless OSMUND_SHELL_DISPLAY=direct; skips without them. `--headless`
 has no input at all, so nothing else here notices a click that lands in the wrong place.
+
+OSMUND_TEST_SCALE=1.25 runs it on a screen with that scale.
 """
 
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,6 +17,8 @@ import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OSMUND_BIN = os.path.join(REPO_ROOT, "build", "osmund-shell")
+SCALE = float(os.environ.get("OSMUND_TEST_SCALE", "1"))
+WIDTH, HEIGHT = round(1920 / SCALE), round(1080 / SCALE)  # in points
 
 QML = """import Quickshell
 import Quickshell.Io
@@ -26,7 +31,7 @@ ShellRoot { id: root
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     Item { focus: true; anchors.fill: parent
       Keys.onPressed: e => { root.note("k" + e.key.toString(16) + "/" + (e.modifiers & 0x1e000000).toString(16)); e.accepted = true; } }
-    Rectangle { x: 600; y: 5; width: 60; height: 30; color: "#406080"
+    Rectangle { x: 400; y: 5; width: 60; height: 30; color: "#406080"
       MouseArea { anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
         onEntered: root.note("in"); onExited: root.note("out")
         onClicked: m => root.note(({ [Qt.LeftButton]: "L", [Qt.RightButton]: "R", [Qt.MiddleButton]: "M" })[m.button] + Math.round(m.x) + "," + Math.round(m.y))
@@ -55,7 +60,7 @@ ShellRoot { id: root
 """
 
 STEPS = [
-    (["wlrctl", "pointer", "move", "620", "15"], "in;"),
+    (["wlrctl", "pointer", "move", "420", "15"], "in;"),
     (["wlrctl", "pointer", "click", "left"], "L20,10;"),
     (["wlrctl", "pointer", "click", "right"], "R20,10;"),
     (["wlrctl", "pointer", "click", "middle"], "M20,10;"),
@@ -85,6 +90,22 @@ def box(env, colour=(200, 16, 46)):
     return (min(r[1] for r in rows), rows[0][0], max(r[2] for r in rows), rows[-1][0] + 1) if rows else None
 
 
+def is_sharp(env):
+    """Whether the card's left edge goes from see-through to red in one pixel."""
+    at = box(env)
+    if not at:
+        return False
+    ppm = subprocess.run(["grim", "-t", "ppm", "-"], env=env, check=True, capture_output=True).stdout
+    size, px = ppm.split(b"\n", 3)[1], ppm.split(b"\n", 3)[3]
+    i = ((at[1] + at[3]) // 2 * int(size.split()[0]) + at[0]) * 3
+    return px[i:i + 3] == bytes((200, 16, 46)) and px[i - 3] < 60
+
+
+def is_at(got, want):
+    """Whether a box of pixels is where these points are, give or take the pixel that rounding may move an edge."""
+    return bool(got) and all(abs(g - w * SCALE) <= (0 if SCALE == 1 else 1.5) for g, w in zip(got, want))
+
+
 def run(prog=OSMUND_BIN):
     missing = [t for t in ("osmund-wm", "wlrctl", "wtype", "grim") if not shutil.which(t)]
     if missing:
@@ -101,7 +122,10 @@ def run(prog=OSMUND_BIN):
         with open(qml, "w") as f:
             f.write(QML)
         quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        up = [subprocess.Popen(["osmund-wm", "--backend", "headless"], env=env, **quiet)]
+        conf = os.path.join(tmp, "wm.conf")
+        with open(conf, "w") as f:
+            f.write(f"monitor = , 1920x1080@60, 0x0, {SCALE}\n")
+        up = [subprocess.Popen(["osmund-wm", "--backend", "headless", "--config", conf], env=env, **quiet)]
 
         def take():
             return subprocess.run([prog, "-p", qml, "ipc", "call", "t", "take"], env=env, capture_output=True, text=True, timeout=20)
@@ -140,11 +164,13 @@ def run(prog=OSMUND_BIN):
 
             assert ipc("reads") == "dock,Files,1,true,true,26,1,41,6,10", ipc("reads")
             direct = env.get("OSMUND_SHELL_DISPLAY") == "direct"
-            for x, want in ((26, (886, 1014, 946, 1034)), (100, (960, 1014, 1020, 1034))):
+            left = WIDTH // 2 - 100  # the dock's
+            for x in (26, 100):
+                want = (left + x, HEIGHT - 66, left + x + 60, HEIGHT - 46)
                 ipc("tipTo", str(x))
                 ipc("tip", "true")
                 end = time.time() + 15
-                while box(env, (34, 197, 94)) != want:
+                while not is_at(box(env, (34, 197, 94)), want):
                     assert time.time() < end, f"the popup is at {box(env, (34, 197, 94))}, not {want}"
                     time.sleep(0.1)
                 if direct:  # an open popup follows its anchor
@@ -160,7 +186,7 @@ def run(prog=OSMUND_BIN):
                 subprocess.run(["wlrctl", "pointer", "move", "-5000", "-5000"], env=env, check=True)
                 time.sleep(0.5)
                 take()
-                subprocess.run(["wlrctl", "pointer", "move", "619", "15"], env=env, check=True)
+                subprocess.run(["wlrctl", "pointer", "move", "419", "15"], env=env, check=True)
                 subprocess.run(["wlrctl", "pointer", "move", "1", "0"], env=env, check=True)  # Qt hovers from the second move on
                 wait_for("in;", "the pointer over what's behind an empty mask")
                 subprocess.run(["wlrctl", "pointer", "click", "left"], env=env, check=True)
@@ -176,11 +202,34 @@ def run(prog=OSMUND_BIN):
             time.sleep(5)
             used = cpu_ms() - before
             assert used < 150, f"{used} ms of CPU in 5 idle seconds"
+            # The screen changes its scale while the shell runs: it is drawn anew, not stretched
+            if direct:
+                show_overlay(prog, qml, env, "true")
+                sig = next(d for d in os.listdir(os.path.join(tmp, "hypr")) if d.startswith("osmund_wm"))
+                for scale in (2, SCALE):
+                    with socket.socket(socket.AF_UNIX) as wm:
+                        wm.connect(os.path.join(tmp, "hypr", sig, ".socket.sock"))
+                        wm.sendall(f"keyword monitor ,1920x1080@60,0x0,{scale}".encode())
+                        assert wm.recv(64) == b"ok"
+                    # osmund-wm tells open windows only when they next draw, and new ones at once
+                    ipc("tip", "false")
+                    ipc("tip", "true")
+                    end = time.time() + 15
+                    while not is_sharp(env):
+                        assert time.time() < end, f"still drawn for the old scale after a change to {scale}"
+                        time.sleep(0.2)
+                show_overlay(prog, qml, env, "false")
+                ipc("tip", "false")
+                while box(env):
+                    assert time.time() < end + 15, "the overlay stayed up"
             # The last frame of an animation is the one the compositor turns down most easily
+            card_w, card_y = min(640, WIDTH - 40), round(HEIGHT * 0.4)
+            card_x = round((WIDTH - card_w) / 2)
+            card = (card_x, card_y, card_x + card_w, card_y + 100)
             for _ in range(5):
                 show_overlay(prog, qml, env, "true")
                 end = time.time() + 15
-                while box(env) != (640, 432, 1280, 532):
+                while not is_at(box(env), card):
                     assert time.time() < end, f"the card stayed at {box(env)}"
                     time.sleep(0.1)
                 show_overlay(prog, qml, env, "false")
@@ -190,7 +239,7 @@ def run(prog=OSMUND_BIN):
             for p in reversed(up):
                 p.kill()
                 p.wait()
-    print(f"PASS: real pointer and keyboard input reaches QML, and animations end where they should ({len(STEPS)} steps, {os.path.basename(prog)})")
+    print(f"PASS: real pointer and keyboard input reaches QML, and animations end where they should ({len(STEPS)} steps, {os.path.basename(prog)}, scale {SCALE:g})")
 
 
 if __name__ == "__main__":

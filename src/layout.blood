@@ -153,6 +153,23 @@ pub fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
     }
 }
 
+/// One whole: scales are counted in 120ths, as Wayland's fractional scale is.
+pub const WHOLE: i32 = 120i32
+
+/// A point's place on a screen scaled by `scale` 120ths, on a whole pixel. Boxes are scaled by their edges,
+/// so what touches still touches.
+@inline
+pub fn at_scale(v: i32, scale: i32) -> i32 {
+    let n = v * scale + WHOLE / 2i32
+    if n >= 0i32 { n / WHOLE } else { -((WHOLE - 1i32 - n) / WHOLE) }
+}
+
+test "scaled boxes that touch still touch" {
+    assert at_scale(1536i32, 150i32) == 1920i32 && at_scale(960i32, 150i32) == 1200i32
+    assert at_scale(7i32, 120i32) == 7i32 && at_scale(-7i32, 120i32) == -7i32 && at_scale(5i32, 360i32) == 15i32
+    assert at_scale(1i32, 150i32) == 1i32 && at_scale(2i32, 150i32) == 3i32 && at_scale(-1i32, 150i32) == -1i32
+}
+
 /// Where an anchor line is on screen. `line` is `edge << 32 | node`; -1 means `fallback`.
 /// A line of an item that comes later in the file is one pass old, which
 /// `ShellRuntime.settle_layout` evens out by laying out again until nothing moves.

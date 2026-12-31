@@ -49,11 +49,13 @@ pub struct Canvas2D {
     priv subpaths: Vec<Vec<Pt>>
     priv cur_x: f64
     priv cur_y: f64
+    /// Pixels to a point
+    pub zoom: f64
 }
 
 pub fn Canvas2D.new(w: i32, h: i32) -> Canvas2D {
-    let cw = std.num.clamp(w, 1i32, 2048i32)
-    let ch = std.num.clamp(h, 1i32, 2048i32)
+    let cw = std.num.clamp(w, 1i32, 4096i32)
+    let ch = std.num.clamp(h, 1i32, 4096i32)
     Canvas2D {
         width: cw
         height: ch
@@ -74,12 +76,22 @@ pub fn Canvas2D.new(w: i32, h: i32) -> Canvas2D {
         subpaths: Vec.new()
         cur_x: 0.0
         cur_y: 0.0
+        zoom: 1.0
     }
 }
 
+/// A canvas of `w` by `h` points on a screen scaled by `scale` 120ths: drawn in points, kept in real pixels.
+pub fn Canvas2D.for_screen(w: i32, h: i32, scale: i32) -> Canvas2D {
+    let c = Canvas2D.new(osmund_shell.layout.at_scale(w, scale), osmund_shell.layout.at_scale(h, scale))
+    c.zoom = scale.to_f64() / 120.0
+    c.sx = c.zoom
+    c.sy = c.zoom
+    c
+}
+
 pub fn Canvas2D.resize(mut c: Canvas2D, w: i32, h: i32) {
-    let cw = std.num.clamp(w, 1i32, 2048i32)
-    let ch = std.num.clamp(h, 1i32, 2048i32)
+    let cw = std.num.clamp(w, 1i32, 4096i32)
+    let ch = std.num.clamp(h, 1i32, 4096i32)
     if cw == c.width && ch == c.height { return }
     c.width = cw
     c.height = ch
@@ -143,7 +155,7 @@ pub fn Canvas2D.reset(mut c: Canvas2D) {
     c.line_width = 1.0
     c.alpha = 1.0
     c.tx = 0.0; c.ty = 0.0
-    c.sx = 1.0; c.sy = 1.0
+    c.sx = c.zoom; c.sy = c.zoom
     c.erase = false
     c.cap = 0i32; c.join = 0i32
     c.stack.clear()

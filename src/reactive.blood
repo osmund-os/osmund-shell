@@ -758,6 +758,8 @@ pub struct Engine {
     pub ipc_targets: Vec<IpcTargetRec>
     /// Qt's flags for the modifiers held during the key event being handled
     pub key_modifiers: i64
+    /// Real pixels to a point, in 120ths, for what is drawn once and kept (a `Canvas`)
+    pub screen_scale: i32
     pub connections: Vec<u32> // NodeIds of Connections objects
     pub hypr_focused_monitor: str
     pub hypr_focused_ws: i64
@@ -873,6 +875,7 @@ pub fn Engine.new() -> Engine {
         processes: Vec.new()
         ipc_targets: Vec.new()
         key_modifiers: 0i64
+        screen_scale: 120i32
         connections: Vec.new()
         hypr_focused_monitor: "HEADLESS-1"
         hypr_focused_ws: 1i64
@@ -2163,13 +2166,13 @@ pub fn Engine.paint_canvases(mut e: Engine) {
         if w <= 0i32 || h <= 0i32 { continue }
         let id = e.nodes[i].id
         let same = match e.canvases.get_view(id) {
-            .Some(c) => c.width == std.num.min(w, 2048i32) && c.height == std.num.min(h, 2048i32)
+            .Some(c) => c.width == std.num.min(osmund_shell.layout.at_scale(w, e.screen_scale), 4096i32) && c.height == std.num.min(osmund_shell.layout.at_scale(h, e.screen_scale), 4096i32)
             .None => false
         }
         if same && !e.nodes[i].want_paint { continue }
         e.nodes[i].want_paint = false
         e.nodes[i].paint_no = e.nodes[i].paint_no.wrapping_add(1u32)
-        if !same { e.canvases.insert(id, osmund_shell.canvas.Canvas2D.new(w, h)) }
+        if !same { e.canvases.insert(id, osmund_shell.canvas.Canvas2D.for_screen(w, h, e.screen_scale)) }
         let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
         e.invoke_handler(id, "onPaint", none)
     }
@@ -3308,6 +3311,26 @@ priv fn int_in_base(n: i64, base: i64) -> str {
     b.to_str() ?? "$n"
 }
 
+test "a canvas moves in the units of its scale, on any screen" {
+    for scale in [120i32, 150i32] {
+        let e = Engine.new()
+        e.screen_scale = scale
+        let root = e.load_qml_source("c.qml", "Canvas { width: 40; height: 40; onPaint: { const c = getContext('2d'); c.reset(); c.scale(2, 2); c.translate(5, 5); c.fillStyle = '#ff0000'; c.fillRect(0, 0, 10, 10); } }")
+        e.flush_bindings()
+        e.nodes[root.to_u64()].comp_w = 40i32
+        e.nodes[root.to_u64()].comp_h = 40i32
+        e.nodes[root.to_u64()].computed_visible = true
+        e.nodes[root.to_u64()].want_paint = true
+        e.paint_canvases()
+        let .Some(c) = e.canvases.get_view(root) else { assert false; return }
+        let side = 40i32 * scale / 120i32
+        assert c.width == side && c.height == side
+        // Ten points in and twenty across: the middle is red, the edges are not
+        assert c.pixels[(side / 2i32 * side + side / 2i32).to_u64()] == 0xFFFF0000u32
+        assert c.pixels[(side / 8i32 * side + side / 8i32).to_u64()] == 0u32 && c.pixels[(side * side - 1i32).to_u64()] == 0u32
+    }
+}
+
 test "a script may call itself deeply" {
     let e = Engine.new()
     let root = e.load_qml_source("deep.qml", "Item { function d(n) { return n === 0 ? 0 : 1 + d(n - 1) } }")
@@ -3796,7 +3819,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         let cw = if e.nodes[ni].comp_w > 0i32 { e.nodes[ni].comp_w } else if e.nodes[ni].w > 0.0 { e.nodes[ni].w.to_i32() } else { 64i32 }
         let ch = if e.nodes[ni].comp_h > 0i32 { e.nodes[ni].comp_h } else if e.nodes[ni].h > 0.0 { e.nodes[ni].h.to_i32() } else { 64i32 }
         if !e.canvases.contains(node_id) {
-            e.canvases.insert(node_id, osmund_shell.canvas.Canvas2D.new(cw, ch))
+            e.canvases.insert(node_id, osmund_shell.canvas.Canvas2D.for_screen(cw, ch, e.screen_scale))
         }
         let ctx_id = e.heap.alloc_object()
         e.heap.obj_set(ctx_id, "__canvas_nid", .Int { v: node_id.to_i64() })
@@ -5677,14 +5700,15 @@ priv fn Engine.eval_method_on_val(
                         c.reset()
                         let cn = cnid.to_u64()
                         if cn < e.nodes.len() && e.nodes[cn].comp_w > 0i32 && e.nodes[cn].comp_h > 0i32 {
-                            c.resize(e.nodes[cn].comp_w, e.nodes[cn].comp_h)
+                            c.resize(osmund_shell.layout.at_scale(e.nodes[cn].comp_w, e.screen_scale), osmund_shell.layout.at_scale(e.nodes[cn].comp_h, e.screen_scale))
                         }
                         e.heap.obj_set(id, "globalCompositeOperation", .Str { v: "source-over" })
                     } else if method == "save" { c.save() }
                     else if method == "restore" { c.restore() }
                     else if method == "translate" && args.len() >= 2u64 {
-                        c.tx += osmund_shell.value.to_f64(args[0u64])
-                        c.ty += osmund_shell.value.to_f64(args[1u64])
+                        // In the units of whatever scale is on
+                        c.tx += osmund_shell.value.to_f64(args[0u64]) * c.sx
+                        c.ty += osmund_shell.value.to_f64(args[1u64]) * c.sy
                     } else if method == "scale" && args.len() >= 2u64 {
                         c.sx *= osmund_shell.value.to_f64(args[0u64])
                         c.sy *= osmund_shell.value.to_f64(args[1u64])

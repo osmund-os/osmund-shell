@@ -479,7 +479,10 @@ pub fn measure(mut ctx: OssCtx, family: str, css_weight: i32, px: i32, text: str
         tell_faces(mut ctx, i)
         if text.is_empty() {
             let m: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
-            if ui.WindowHost.font_metrics(ctx.surfaces[i].host, px.to_f32(), base.to_u64(), mut m) < 2u64 { return .None }
+            if ui.WindowHost.font_metrics(ctx.surfaces[i].host, px.to_f32(), base.to_u64(), mut m) < 2u64 {
+                // A face without metrics: an answer all the same, or the shell would ask for ever
+                return .Some((px * 135i32 + 50i32) / 100i32)
+            }
             return .Some(std.f64.ceil(std.f64.abs(m[0u64].to_f64()) + std.f64.abs(m[1u64].to_f64()) - 0.01).to_i32())
         }
         let w: f32 = 0.0f32

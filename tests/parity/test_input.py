@@ -32,7 +32,8 @@ ShellRoot { id: root
         onClicked: m => root.note(({ [Qt.LeftButton]: "L", [Qt.RightButton]: "R", [Qt.MiddleButton]: "M" })[m.button] + Math.round(m.x) + "," + Math.round(m.y))
         onWheel: w => root.note(w.angleDelta.y > 0 ? "up" : "down") } } }
   PanelWindow { id: dock; anchors.bottom: true; implicitWidth: 200; implicitHeight: 40; color: "#203040"; WlrLayershell.namespace: "dock"
-    Rectangle { id: tile; x: 40; y: 4; width: 32; height: 32; color: "#406080"; Accessible.role: Accessible.Button; Accessible.name: "Files" }
+    Rectangle { id: tile; x: 40; y: 4; width: 32; height: 32; color: "#406080"; Accessible.role: Accessible.Button; Accessible.name: "Files"
+      Text { text: "\\uf011 98%"; font.family: "JetBrains Mono"; font.pixelSize: 11 } }
     PopupWindow { id: tip; visible: false; implicitWidth: 60; implicitHeight: 20; color: "#22c55e"; anchor.window: dock; anchor.rect.x: 26; anchor.rect.y: -26 } }
   PanelWindow { id: o; property bool open: false; visible: open; color: "transparent"
     anchors { top: true; bottom: true; left: true; right: true }
@@ -141,6 +142,16 @@ def run(prog=OSMUND_BIN):
                 ipc("tip", "false")
                 while box(env, (34, 197, 94)):
                     assert time.time() < end, "the popup stayed up"
+            # With nothing to do it does nothing. (An icon in the text: icon fonts have once kept it redrawing for ever)
+            def cpu_ms():
+                f = open(f"/proc/{up[-1].pid}/stat").read().rsplit(")", 1)[1].split()
+                return (int(f[11]) + int(f[12])) * 1000 // os.sysconf("SC_CLK_TCK")
+
+            time.sleep(3)
+            before = cpu_ms()
+            time.sleep(5)
+            used = cpu_ms() - before
+            assert used < 150, f"{used} ms of CPU in 5 idle seconds"
             # The last frame of an animation is the one the compositor turns down most easily
             # (Not with Quickshell: osmund-wm's stray wl_callback event ends its connection when an overlay closes)
             for _ in range(5 if prog == OSMUND_BIN else 0):

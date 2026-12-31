@@ -139,6 +139,10 @@ def keeps_its_socket(s):
     assert s.ask(["ipc", "--any-display", "call", "s", "who"], "d2").stdout == "d1\n"
     # Same display: a restart that overlaps, then the old one goes
     third = s.start("d1")
+    for _ in range(100):  # the first one answers for the display until this one is up
+        if f"Process ID: {third.pid}\n" in s.ask(["list"], "d1").stdout:
+            break
+        time.sleep(0.1)
     first.send_signal(signal.SIGKILL)
     first.wait(5)
     assert s.ask(who, "d1").stdout == "d1\n"

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A real pointer and keyboard, through a compositor nobody sees: what QML gets, as Quickshell gives it.
 
-Needs osmund-wm (headless backend), wlrctl and wtype, and a GPU driver; skips without them. `--headless`
+Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver; skips without them. `--headless`
 has no input at all, so nothing else here notices a click that lands in the wrong place.
 """
 
@@ -31,7 +31,15 @@ ShellRoot { id: root
         onEntered: root.note("in"); onExited: root.note("out")
         onClicked: m => root.note(({ [Qt.LeftButton]: "L", [Qt.RightButton]: "R", [Qt.MiddleButton]: "M" })[m.button] + Math.round(m.x) + "," + Math.round(m.y))
         onWheel: w => root.note(w.angleDelta.y > 0 ? "up" : "down") } } }
-  IpcHandler { target: "t"; function take(): string { const l = root.log; root.log = ""; return l; } } }
+  PanelWindow { id: o; property bool open: false; visible: open; color: "transparent"
+    anchors { top: true; bottom: true; left: true; right: true }
+    WlrLayershell.layer: WlrLayer.Overlay; exclusionMode: ExclusionMode.Ignore
+    Rectangle { width: Math.min(640, o.width - 40); height: 100; x: Math.round((o.width - width) / 2); y: Math.round(o.height * 0.4); color: "#c8102e"
+      Behavior on x { NumberAnimation { duration: 120 } }
+      Behavior on y { NumberAnimation { duration: 120 } }
+      Behavior on width { NumberAnimation { duration: 120 } } } }
+  IpcHandler { target: "t"; function overlay(on: bool): void { o.open = on; }
+    function take(): string { const l = root.log; root.log = ""; return l; } } }
 """
 
 KEYS = [0x1000000, *map(ord, "1234567890-="), 0x1000003, 0x1000001, *map(ord, "QWERTYUIOP[]"), 0x1000004]
@@ -47,8 +55,26 @@ STEPS = [
 ]
 
 
+def show_overlay(prog, qml, env, on):
+    subprocess.run([prog, "-p", qml, "ipc", "call", "t", "overlay", on], env=env, check=True, capture_output=True, timeout=20)
+
+
+def red_box(env):
+    """Where the card is on the screen: left, top, right, bottom."""
+    ppm = subprocess.run(["grim", "-t", "ppm", "-"], env=env, check=True, capture_output=True).stdout
+    size, px = ppm.split(b"\n", 3)[1], ppm.split(b"\n", 3)[3]
+    w, h = map(int, size.split())
+    red, rows = bytes((200, 16, 46)), []
+    for y in range(0, h):
+        row = px[y * w * 3:(y + 1) * w * 3]
+        first = row.find(red)
+        if first >= 0:
+            rows.append((y, first // 3, (row.rfind(red) + 3) // 3))
+    return (min(r[1] for r in rows), rows[0][0], max(r[2] for r in rows), rows[-1][0] + 1) if rows else None
+
+
 def run(prog=OSMUND_BIN):
-    missing = [t for t in ("osmund-wm", "wlrctl", "wtype") if not shutil.which(t)]
+    missing = [t for t in ("osmund-wm", "wlrctl", "wtype", "grim") if not shutil.which(t)]
     if missing:
         print("SKIP: real input needs", ", ".join(missing))
         return
@@ -94,11 +120,22 @@ def run(prog=OSMUND_BIN):
             for cmd, want in STEPS:
                 subprocess.run(cmd, env=env, check=True)
                 wait_for(want, " ".join(cmd))
+            # The last frame of an animation is the one the compositor turns down most easily
+            # (Not with Quickshell: osmund-wm's stray wl_callback event ends its connection when an overlay closes)
+            for _ in range(5 if prog == OSMUND_BIN else 0):
+                show_overlay(prog, qml, env, "true")
+                end = time.time() + 15
+                while red_box(env) != (640, 432, 1280, 532):
+                    assert time.time() < end, f"the card stayed at {red_box(env)}"
+                    time.sleep(0.1)
+                show_overlay(prog, qml, env, "false")
+                while red_box(env):
+                    assert time.time() < end + 15, "the overlay stayed up"
         finally:
             for p in reversed(up):
                 p.kill()
                 p.wait()
-    print(f"PASS: real pointer and keyboard input reaches QML ({len(STEPS)} steps, {os.path.basename(prog)})")
+    print(f"PASS: real pointer and keyboard input reaches QML, and animations end where they should ({len(STEPS)} steps, {os.path.basename(prog)})")
 
 
 if __name__ == "__main__":

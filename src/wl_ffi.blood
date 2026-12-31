@@ -65,6 +65,10 @@ priv struct HostSurface {
     scale: i32
     img_id: u64
     rgba_buf: Vec<u8>
+    /// The host turned the last frame down; this is its text (the picture is uploaded already)
+    owed: bool
+    owed_runs: Vec<ui.engine.TextRun>
+    owed_bytes: Vec<u8>
 }
 
 pub struct OssCtx {
@@ -84,6 +88,10 @@ pub struct OssCtx {
     priv safe_left: i32
     /// What to upload for a colour already multiplied by its alpha, at `alpha * 256 + colour`
     priv upload_lut: Vec<u8>
+    /// How long to wait before offering turned-down frames again
+    priv owed_wait_ms: i32
+    /// When somebody last used the pointer or the keyboard here
+    priv last_input_ns: u64
 }
 
 priv fn srgb_decode(c: f64) -> f64 {
@@ -174,6 +182,8 @@ pub fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> {
         safe_bottom: 0i32
         safe_left: 0i32
         upload_lut: if headless != 0u32 { Vec.new() } else { build_upload_lut() }
+        owed_wait_ms: 8i32
+        last_input_ns: 0u64
     })
 }
 
@@ -293,6 +303,9 @@ pub fn create_layer_surface(
         scale: scale
         img_id: id.to_u64()
         rgba_buf: Vec.new()
+        owed: false
+        owed_runs: Vec.new()
+        owed_bytes: Vec.new()
     })
     id
 }
@@ -322,6 +335,9 @@ pub fn create_toplevel_surface(
         scale: 1i32
         img_id: id.to_u64()
         rgba_buf: Vec.new()
+        owed: false
+        owed_runs: Vec.new()
+        owed_bytes: Vec.new()
     })
     id
 }
@@ -417,6 +433,42 @@ pub fn commit_frame(
     commit_frame_with_text(pixels, no_runs, no_bytes, mut ctx, surface_id, width, height, dmg_x, dmg_y, dmg_w, dmg_h)
 }
 
+/// Shows a surface's uploaded picture and its text. The host turns a frame down while the compositor
+/// hasn't answered the one before, or has the surface hidden; it is not kept anywhere then.
+priv fn present_surface(text_runs: [ui.engine.TextRun], text_bytes: [u8], mut ctx: OssCtx, i: u64) -> bool needs { ui.WindowHost } {
+    let host_h = ctx.surfaces[i].host
+    // Always map the uploaded framebuffer 1:1 to the layer surface's exact logical bounds
+    // so fractional HiDPI (1.25x, 1.5x, 2x) spans 100% edge-to-edge without cutoff!
+    let log_w = std.num.max(ctx.surfaces[i].width, 1i32).to_f32()
+    let log_h = std.num.max(ctx.surfaces[i].height, 1i32).to_f32()
+    let r = ui.Rect.new(0.0f32, 0.0f32, log_w, log_h)
+    let imgs: [ui.engine.ImageInst; 1] = [ui.engine.image_inst(r, r, ui.ImageId { raw: ctx.surfaces[i].img_id.to_u32() }, 0u32, 1.0f32)]
+    let no_q: [ui.engine.QuadInst] = []
+    let no_t: [ui.engine.TriInst] = []
+    let no_ic: [ui.engine.IconRun] = []
+    let no_s: [ui.engine.StrokeInst] = []
+    let no_c: [ui.engine.ClipRect] = []
+    ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, text_runs, text_bytes, no_s, imgs, no_c, 0u64, 0u64) != 0u64
+}
+
+/// Offers turned-down frames again, less and less often while they keep being refused.
+priv fn present_owed(mut ctx: OssCtx) needs { ui.WindowHost } {
+    let any = false
+    for i in 0..ctx.surfaces.len() {
+        if !ctx.surfaces[i].owed || ctx.surfaces[i].host == 0u64 { continue }
+        let runs = std.mem.replace(mut ctx.surfaces[i].owed_runs, Vec.new())
+        let bytes = std.mem.replace(mut ctx.surfaces[i].owed_bytes, Vec.new())
+        if present_surface(runs, bytes, mut ctx, i) {
+            ctx.surfaces[i].owed = false
+        } else {
+            ctx.surfaces[i].owed_runs = move runs
+            ctx.surfaces[i].owed_bytes = move bytes
+            any = true
+        }
+    }
+    ctx.owed_wait_ms = if any { std.num.min(ctx.owed_wait_ms * 2i32, 250i32) } else { 8i32 }
+}
+
 pub fn commit_frame_with_text(
     pixels: [u32],
     text_runs: [ui.engine.TextRun],
@@ -465,18 +517,14 @@ pub fn commit_frame_with_text(
                 }
             }
             let _ = ui.WindowHost.image(host_h, ctx.surfaces[i].img_id, ctx.surfaces[i].rgba_buf, width.to_u64(), height.to_u64())
-            // Always map the uploaded framebuffer 1:1 to the layer surface's exact logical bounds
-            // so fractional HiDPI (1.25x, 1.5x, 2x) spans 100% edge-to-edge without cutoff!
-            let log_w = std.num.max(ctx.surfaces[i].width, 1i32).to_f32()
-            let log_h = std.num.max(ctx.surfaces[i].height, 1i32).to_f32()
-            let r = ui.Rect.new(0.0f32, 0.0f32, log_w, log_h)
-            let imgs: [ui.engine.ImageInst; 1] = [ui.engine.image_inst(r, r, ui.ImageId { raw: ctx.surfaces[i].img_id.to_u32() }, 0u32, 1.0f32)]
-            let no_q: [ui.engine.QuadInst] = []
-            let no_t: [ui.engine.TriInst] = []
-            let no_ic: [ui.engine.IconRun] = []
-            let no_s: [ui.engine.StrokeInst] = []
-            let no_c: [ui.engine.ClipRect] = []
-            let _ = ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, text_runs, text_bytes, no_s, imgs, no_c, 0u64, 0u64)
+            if present_surface(text_runs, text_bytes, mut ctx, i) {
+                ctx.surfaces[i].owed = false
+            } else {
+                ctx.surfaces[i].owed = true
+                ctx.surfaces[i].owed_runs = text_runs.to_vec()
+                ctx.surfaces[i].owed_bytes = text_bytes.to_vec()
+                ctx.owed_wait_ms = 8i32
+            }
             return 0i32
         }
     }
@@ -489,7 +537,12 @@ pub fn fd(_ctx: OssCtx) -> i32 {
 
 pub fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 {
     if !ctx.headless && ctx.surfaces.len() > 0u64 {
-        return std.num.min(timeout_ms, 250i32)
+        for i in 0..ctx.surfaces.len() {
+            if ctx.surfaces[i].owed { return std.num.min(timeout_ms, ctx.owed_wait_ms) }
+        }
+        // The host has no descriptor to sleep on. Look often while someone is using the shell, seldom otherwise
+        let quiet = std.perf.now_ns() - ctx.last_input_ns > 2_000_000_000u64
+        return std.num.min(timeout_ms, if quiet { 250i32 } else { 16i32 })
     }
     timeout_ms
 }
@@ -571,6 +624,7 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
             let e = ctx.host_ev_buf[k]
             let t_ms = e.t_ns / 1_000_000u64
             // The host gives points as sixteenths; this side works in whole ones
+            if e.kind >= ui.engine.EV_MOVE && e.kind <= ui.engine.EV_TEXT { ctx.last_input_ns = std.perf.now_ns() }
             let px = e.a >> 4i32
             let py = e.b >> 4i32
             if e.kind == ui.engine.EV_MOVE {
@@ -615,6 +669,7 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
             }
         }
     }
+    present_owed(mut ctx)
     0i32
 }
 

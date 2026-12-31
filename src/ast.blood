@@ -102,7 +102,7 @@ pub enum Stmt {
     Empty
     Expr { expr: u32 }
     Block { stmts: Vec<u32> }
-    VarDecl { is_const: bool, decls: Vec<VarBinding> }
+    VarDecl { is_const: bool, is_var: bool, decls: Vec<VarBinding> }
     If { cond: u32, then_s: u32, else_s: u32 }
     While { cond: u32, body: u32 }
     DoWhile { body: u32, cond: u32 }

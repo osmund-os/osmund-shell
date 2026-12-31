@@ -23,25 +23,42 @@ pub enum QmlVal {
         params: Vec<str>
         owner_node: u32
         module_oid: u32
+        /// The variables around it where it was written
+        env: u32
     }
+}
+
+/// The variables of one block or call, and those around it.
+pub struct Frame {
+    pub vars: Map<str, QmlVal>
+    pub up: u32
+    /// A function made in it may still run later, so it stays when its block ends
+    pub held: bool
+    /// A call's own: where `var` puts its names
+    pub of_call: bool
 }
 
 pub struct ValueHeap {
     pub arrays: Vec<Vec<QmlVal>>
     pub objects: Vec<Map<str, QmlVal>>
+    pub frames: Vec<Frame>
     // Places given back by `sweep`, used again before the lists grow
     priv free_arr: Vec<u32>
     priv free_obj: Vec<u32>
+    priv free_frames: Vec<u32>
     /// How many were made since the last `sweep`
     pub made: u64
 }
+
+priv enum Held { Arr, Obj, Frame }
 
 /// What is still in use, gathered from everything that can hold a value.
 pub struct Marks {
     pub arr: Vec<bool>
     pub obj: Vec<bool>
     pub node: Vec<bool>
-    priv work: Vec<(bool, u32)>
+    pub frame: Vec<bool>
+    priv work: Vec<(Held, u32)>
 }
 
 pub fn Marks.new(h: ValueHeap, nodes: u64) -> Marks {
@@ -49,6 +66,7 @@ pub fn Marks.new(h: ValueHeap, nodes: u64) -> Marks {
         arr: Vec.filled(h.arrays.len(), false)
         obj: Vec.filled(h.objects.len(), false)
         node: Vec.filled(nodes, false)
+        frame: Vec.filled(h.frames.len(), false)
         work: Vec.with_capacity(256u64)
     }
 }
@@ -61,7 +79,7 @@ pub fn Marks.object(mut m: Marks, id: u32) {
     let i = id.to_u64()
     if i < m.obj.len() && !m.obj[i] {
         m.obj[i] = true
-        m.work.push((false, id))
+        m.work.push((.Obj, id))
     }
 }
 
@@ -69,7 +87,15 @@ pub fn Marks.array(mut m: Marks, id: u32) {
     let i = id.to_u64()
     if i < m.arr.len() && !m.arr[i] {
         m.arr[i] = true
-        m.work.push((true, id))
+        m.work.push((.Arr, id))
+    }
+}
+
+pub fn Marks.frame_at(mut m: Marks, id: u32) {
+    let i = id.to_u64()
+    if i < m.frame.len() && !m.frame[i] {
+        m.frame[i] = true
+        m.work.push((.Frame, id))
     }
 }
 
@@ -78,7 +104,8 @@ pub fn Marks.value(mut m: Marks, v: QmlVal) {
         .Array { id } => m.array(id)
         .Object { id } => m.object(id)
         .NodeRef { id } => m.node_ref(id)
-        .Func { owner_node, module_oid, .. } => {
+        .Func { owner_node, module_oid, env, .. } => {
+            m.frame_at(env)
             m.node_ref(owner_node)
             m.object(module_oid)
         }
@@ -89,15 +116,21 @@ pub fn Marks.value(mut m: Marks, v: QmlVal) {
 /// Follows what has been marked so far to everything it holds.
 pub fn Marks.follow(mut m: Marks, h: ValueHeap) {
     while m.work.len() > 0u64 {
-        let next: Option<(bool, u32)> = try m.work.pop()
+        let next: Option<(Held, u32)> = try m.work.pop()
         let .Some(w) = next else { break }
-        let (is_arr, id) = w
+        let (what, id) = w
         let i = id.to_u64()
-        if is_arr {
-            for k in 0..h.arrays[i].len() { m.value(h.arrays[i][k]) }
-        } else {
-            let vals = h.objects[i].values_view()
-            for k in 0..vals.len() { m.value(vals[k]) }
+        match what {
+            .Arr => { for k in 0..h.arrays[i].len() { m.value(h.arrays[i][k]) } }
+            .Obj => {
+                let vals = h.objects[i].values_view()
+                for k in 0..vals.len() { m.value(vals[k]) }
+            }
+            .Frame => {
+                let vals = h.frames[i].vars.values_view()
+                for k in 0..vals.len() { m.value(vals[k]) }
+                m.frame_at(h.frames[i].up)
+            }
         }
     }
 }
@@ -115,6 +148,12 @@ pub fn ValueHeap.sweep(mut h: ValueHeap, m: Marks) -> u64 {
         if i < m.obj.len() && m.obj[i] { continue }
         h.objects[i] = Map.new()
         h.free_obj.push(i.to_u32())
+    }
+    h.free_frames.clear()
+    for i in 0..h.frames.len() {
+        if i < m.frame.len() && m.frame[i] { continue }
+        h.frames[i].vars.clear()
+        h.free_frames.push(i.to_u32())
     }
     h.made = 0u64
     h.free_arr.len() + h.free_obj.len()
@@ -145,8 +184,6 @@ pub fn same_value(h: ValueHeap, a: QmlVal, b: QmlVal, depth: u32) -> bool {
             }
             true
         }
-        (.Func { body_expr, body_stmt, owner_node, .. }, .Func { body_expr: b2, body_stmt: s2, owner_node: o2, .. }) =>
-            body_expr == b2 && body_stmt == s2 && owner_node == o2
         _ => strict_eq(a, b)
     }
 }
@@ -157,6 +194,8 @@ pub fn ValueHeap.new() -> ValueHeap {
         objects: Vec.with_capacity(128u64)
         free_arr: Vec.new()
         free_obj: Vec.new()
+        frames: Vec.with_capacity(32u64)
+        free_frames: Vec.new()
         made: 0u64
     }
 }
@@ -179,6 +218,42 @@ pub fn ValueHeap.alloc_object(mut h: ValueHeap) -> u32 {
     if again is .Some(id) { return id }
     let id = h.objects.len().to_u32()
     h.objects.push(Map.new())
+    id
+}
+
+/// New, empty variables inside those of `up`.
+pub fn ValueHeap.open_frame(mut h: ValueHeap, up: u32, of_call: bool) -> u32 {
+    let again: Option<u32> = try h.free_frames.pop()
+    if again is .Some(id) {
+        let i = id.to_u64()
+        h.frames[i].up = up
+        h.frames[i].held = false
+        h.frames[i].of_call = of_call
+        return id
+    }
+    h.frames.push(Frame { vars: Map.new(), up: up, held: false, of_call: of_call })
+    (h.frames.len() - 1u64).to_u32()
+}
+
+/// Its block has ended. Returns the one around it.
+pub fn ValueHeap.close_frame(mut h: ValueHeap, id: u32) -> u32 {
+    let i = id.to_u64()
+    if i >= h.frames.len() { return INVALID_REF }
+    if !h.frames[i].held {
+        h.frames[i].vars.clear()
+        h.free_frames.push(id)
+    }
+    h.frames[i].up
+}
+
+/// A function was made here: these variables, and those around them, stay for as long as it does.
+pub fn ValueHeap.hold_frame(mut h: ValueHeap, id: u32) -> u32 {
+    let at = id
+    while at.to_u64() < h.frames.len() && !h.frames[at.to_u64()].held {
+        h.frames[at.to_u64()].held = true
+        h.made += 1u64
+        at = h.frames[at.to_u64()].up
+    }
     id
 }
 
@@ -348,6 +423,8 @@ pub fn strict_eq(a: QmlVal, b: QmlVal) -> bool {
         (.Object { id: x }, .Object { id: y }) => x == y
         (.NodeRef { id: x }, .NodeRef { id: y }) => x == y
         (.Date { ms: x }, .Date { ms: y }) => x == y
+        (.Func { doc_id, body_expr, body_stmt, owner_node, env, .. }, .Func { doc_id: d2, body_expr: b2, body_stmt: s2, owner_node: o2, env: e2, .. }) =>
+            doc_id == d2 && body_expr == b2 && body_stmt == s2 && owner_node == o2 && env == e2
         _ => false
     }
 }

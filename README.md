@@ -11,7 +11,7 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 
 It runs OSmund's own desktop QML. It is **not** yet a general replacement for Quickshell. Measured on 31 December 2026 against Quickshell 0.3.2:
 
-- **JavaScript:** 14 of 61 dense test cases give the same result. Exceptions thrown inside a function are not caught by the caller, closures can share a loop's variable, and classes, generators, `Map`, object spread, `reduce` and `splice` are missing or wrong.
+- **JavaScript:** Functions keep the variables they were written among, `var` belongs to its function, and lists behave as in JavaScript. Exceptions thrown inside a function are not caught by the caller yet, and classes, generators, `Map` and object spread are missing. No recognised JavaScript test suite has been run.
 - **Two ways to draw on Linux.** The default goes through the GPU. `OSMUND_SHELL_DISPLAY=direct` shares finished pixels with the compositor instead. OSmund's shell, idle, in the same hidden 1920x1080 session:
 
   | | PSS | RSS | Graphics memory | Idle CPU |
@@ -42,7 +42,7 @@ The figures below that come from `--headless` runs do not include a window syste
 | **Binary Size (`--opt z` / `--opt 3` / Linux GPU)** | **1.44 MB** (headless) · **1.70 MiB** (`--opt z` GPU) / **2.33 MiB** (`--opt 3` GPU) | **10.82 MB** (`11,077 KB`) | **4.6× – 7.5× smaller** |
 | **Dynamic Shared Libraries (`ldd`, headless / GPU)** | **10** (headless) · **~26** (live GPU via `ui` + `wgpu-native`) | **97** | **3.7× – 9.7× fewer libs** |
 | **QML Hot-Reload (`p50`)** | **0.087 ms** (`reactive.qml` CI) · **~28 ms** (full 97-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **54× faster micro reload** |
-| **Quickshell 0.3.2 Functional & Differential Parity** | **113 Bloodlang tests + functional runtime & live differential suite** | Reference | See [Status](#status-alpha) |
+| **Quickshell 0.3.2 Functional & Differential Parity** | **116 Bloodlang tests + functional runtime & live differential suite** | Reference | See [Status](#status-alpha) |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
@@ -100,7 +100,7 @@ Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 113 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 116 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

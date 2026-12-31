@@ -1442,6 +1442,13 @@ test "WlSessionLock refuses instead of pretending" {
     }
 }
 
+/// Loads the fonts the layout asked for by name, for a shell that draws its own text.
+priv fn ShellRuntime.find_faces(mut rt: ShellRuntime) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if rt.font_eng.live || !rt.font_eng.find_faces() { return false }
+    for i in 0..rt.eng.nodes.len() { rt.eng.nodes[i].text_key = 0u64 }
+    true
+}
+
 /// Asks the host for the text widths the layout guessed at. True when it answered any.
 priv fn ShellRuntime.learn_widths(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx) -> bool needs { ui.WindowHost } {
     let wants = std.mem.replace(mut rt.font_eng.wants, Vec.new())
@@ -1461,12 +1468,12 @@ priv fn ShellRuntime.learn_widths(mut rt: ShellRuntime, mut ctx: osmund_shell.wl
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     mut ctx: osmund_shell.wl_ffi.OssCtx,
-) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, osmund_shell.wl_shm.Kernel, std.os.Libc, std.sys.Clock } {
+) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Process, osmund_shell.wl_shm.Kernel, std.os.Libc, std.sys.Clock } {
     rt.font_eng.live = !osmund_shell.wl_ffi.draws_text(ctx)
     if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     // Eliding and wrapping try one width after another, so it takes a few rounds
     let round: u32 = 0u32
-    while round < 6u32 && rt.font_eng.wants.len() > 0u64 && rt.learn_widths(mut ctx) {
+    while round < 6u32 && ((rt.font_eng.wants.len() > 0u64 && rt.learn_widths(mut ctx)) || rt.find_faces()) {
         rt.settle_layout()
         round += 1u32
     }

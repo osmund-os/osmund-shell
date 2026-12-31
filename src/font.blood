@@ -25,7 +25,17 @@ pub struct FontEngine {
     /// Real font files, once `load_faces` found them: Light, Regular, Medium, SemiBold, Bold,
     /// mono Regular, mono Bold, then what to fall back on
     priv faces: Vec<Option<osmund_shell.opentype.Face>>
+    /// Other families, by name and weight, and where they are in `faces`
+    priv named: Vec<NamedFace>
+    /// The first one in `named` that still has to be found
+    priv found: u64
     priv letters: Map<u64, osmund_shell.opentype.Drawn>
+}
+
+struct NamedFace {
+    family: str
+    step: u64
+    at: u64
 }
 
 pub struct WantedWidth {
@@ -44,6 +54,8 @@ pub fn FontEngine.new() -> FontEngine {
         widths: Map.new()
         wants: Vec.new()
         faces: Vec.new()
+        named: Vec.new()
+        found: 0u64
         letters: Map.new()
     }
 }
@@ -134,36 +146,100 @@ const FACE_FILES: [str; 8] = [
     "truetype/dejavu/DejaVuSans.ttf"
 ]
 
+/// After those come an icon font and a symbol font, then families asked for by name
+const ICONS: u64 = 8u64
+const SYMBOLS: u64 = 9u64
+const ICON_FAMILY: str = "Symbols Nerd Font Mono"
+const SYMBOL_FAMILY: str = "Noto Sans Symbols2"
+
 /// Reads the shell's typefaces, for a display where it draws its own text. Without them text keeps
 /// the built-in letters.
-pub fn FontEngine.load_faces(mut fe: FontEngine) needs { std.sys.Fs } {
+pub fn FontEngine.load_faces(mut fe: FontEngine) needs { std.sys.Fs, std.sys.Process } {
     fe.faces.clear()
-    for name in FACE_FILES {
-        let data: Option<Vec<u8>> = try std.sys.Fs.read("/usr/share/fonts/$name")
-        fe.faces.push(if move data is .Some(d) { osmund_shell.opentype.Face.open(move d) } else { .None })
-    }
-    if fe.faces[1u64] is .None { fe.faces.clear() }
+    fe.named.clear()
+    fe.found = 0u64
+    for name in FACE_FILES { fe.faces.push(read_face("/usr/share/fonts/$name")) }
+    // Where Inter isn't installed there, the system says what stands in for it
+    let weights: [str; 5] = ["light", "regular", "medium", "semibold", "bold"]
+    for i in 0..5u64 { if fe.faces[i] is .None { fe.faces[i] = match_face("Inter:${weights[i]}") } }
+    if fe.faces[1u64] is .None { fe.faces.clear(); return }
+    if fe.faces[5u64] is .None { fe.faces[5u64] = match_face("monospace") }
+    // These two are looked for when a letter needs them
+    fe.faces.push(.None)
+    fe.faces.push(.None)
 }
 
-fn face_for(family: str, weight: i32) -> u64 {
+priv fn read_face(path: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if move data is .Some(d) { osmund_shell.opentype.Face.open(move d) } else { .None }
+}
+
+/// The font the system uses for a name.
+priv fn match_face(pattern: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("fc-match")
+    cmd.args.push("-f")
+    cmd.args.push("%{file}")
+    cmd.args.push(pattern.clone())
+    cmd.timeout_ns = 3_000_000_000u64
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if out is .Some(o) && o.stdout.starts_with("/") { return read_face(o.stdout.trim()) }
+    .None
+}
+
+/// Finds the families text was asked to be drawn in since the last time. True when there were any.
+pub fn FontEngine.find_faces(mut fe: FontEngine) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if fe.found >= fe.named.len() { return false }
+    let weights: [str; 4] = ["regular", "medium", "semibold", "bold"]
+    while fe.found < fe.named.len() {
+        let i = fe.found
+        let face = match_face("${fe.named[i].family}:${weights[fe.named[i].step]}")
+        if face is .Some(_) {
+            let spare = if fe.named[i].family == ICON_FAMILY { ICONS } else if fe.named[i].family == SYMBOL_FAMILY { SYMBOLS } else { 0u64 }
+            fe.named[i].at = if spare != 0u64 { spare } else { fe.faces.len() }
+            if spare != 0u64 { fe.faces[spare] = move face } else { fe.faces.push(move face) }
+        }
+        fe.found += 1u64
+    }
+    true
+}
+
+fn own_face(family: str, weight: i32) -> u64 {
     if is_mono_family(family) { return if weight >= 600i32 { 6u64 } else { 5u64 } }
     if weight >= 650i32 { 4u64 } else if weight >= 550i32 { 3u64 } else if weight >= 480i32 { 2u64 }
     else if weight > 0i32 && weight <= 350i32 { 0u64 } else { 1u64 }
 }
 
+priv fn FontEngine.face_for(mut fe: FontEngine, family: str, weight: i32) -> u64 {
+    let own = own_face(family, weight)
+    if family.is_empty() || family == "Inter" || family.starts_with("JetBrains") || family.starts_with("Symbols") { return own }
+    let step = osmund_shell.text.weight_step(weight)
+    for n in fe.named { if n.step == step && n.family == family { return if n.at != 0u64 { n.at } else { own } } }
+    fe.ask_face(family, step)
+    own
+}
+
 /// Which face draws `cp`, and as which glyph.
-priv fn FontEngine.find_letter(fe: FontEngine, want: u64, cp: u32) -> (u64, u32) {
-    for f in [want, 1u64, 7u64] {
+priv fn FontEngine.find_letter(mut fe: FontEngine, want: u64, cp: u32) -> (u64, u32) {
+    // A text font may have its own idea of the private codes the icons use
+    let icon = (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32
+    if icon { fe.ask_face(ICON_FAMILY, 0u64) }
+    for f in [if icon { ICONS } else { want }, want, 1u64, 7u64, SYMBOLS, ICONS] {
         if fe.faces[f] is .Some(face) {
             let g = face.glyph(cp)
             if g != 0u32 { return (f, g) }
         }
     }
+    if !icon { fe.ask_face(SYMBOL_FAMILY, 0u64) }
     (1u64, 0u32)
 }
 
-priv fn FontEngine.real_width(fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> f64 {
-    let want = face_for(family, weight)
+priv fn FontEngine.ask_face(mut fe: FontEngine, family: str, step: u64) {
+    for n in fe.named { if n.step == step && n.family == family { return } }
+    if fe.named.len() < 64u64 { fe.named.push(NamedFace { family: family.clone(), step: step, at: 0u64 }) }
+}
+
+priv fn FontEngine.real_width(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> f64 {
+    let want = fe.face_for(family, weight)
     let bytes: [u8] = text
     let pos: u64 = 0u64
     let sum = 0.0
@@ -206,12 +282,20 @@ pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px: i32, weight:
         if fe.widths.get_view(key) is .Some(w) { return (w.clone(), line_h, asc, desc) }
         fe.want(key, family, p, weight, text)
     }
-    if text.is_empty() { return (0i32, line_h, asc, desc) }
-
     if fe.faces.len() > 0u64 {
+        let own = fe.face_for(family, weight)
+        if fe.faces[own] is .Some(face) {
+            // Qt's line: the font's own height, rounded up
+            line_h = std.f64.ceil((face.ascent + face.descent) * p.to_f64() / face.units - 0.01).to_i32()
+            asc = std.f64.round(face.ascent * p.to_f64() / face.units).to_i32()
+            desc = line_h - asc
+        }
+        if text.is_empty() { return (0i32, line_h, asc, desc) }
         let w = fe.real_width(family, p, weight, text)
         return (std.num.max((w + 0.999).to_i32(), 1i32), line_h, asc, desc)
     }
+
+    if text.is_empty() { return (0i32, line_h, asc, desc) }
 
     let mono = is_mono_family(family)
     let w_mul = if weight >= 650i32 { 106i32 } else if weight >= 550i32 { 103i32 } else { 100i32 }
@@ -347,7 +431,7 @@ pub fn FontEngine.draw_text_aa(
     clip: osmund_shell.layout.Rect,
 ) -> u64 {
     if fe.faces.len() == 0u64 || px <= 0i32 { return 0u64 }
-    let want = face_for(family, weight)
+    let want = fe.face_for(family, weight)
     let (_w, line_h, _a, _d) = fe.measure_text(family, px, weight, "")
     let base = y
     if fe.faces[want] is .Some(face) {

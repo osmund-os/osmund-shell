@@ -67,6 +67,8 @@ pub enum NodeKind {
     PolkitAgent
     PamContext
     SystemClock
+    /// A plan for something, made by whoever is given it
+    Component
     HyprlandFocusGrab
     BackgroundEffect
     IdleInhibitor
@@ -149,6 +151,7 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "PolkitAgent" { return .PolkitAgent }
     if t == "PamContext" { return .PamContext }
     if t == "SystemClock" { return .SystemClock }
+    if t == "Component" { return .Component }
     if t == "HyprlandFocusGrab" { return .HyprlandFocusGrab }
     if t == "BackgroundEffect" { return .BackgroundEffect }
     if t == "IdleInhibitor" { return .IdleInhibitor }
@@ -220,6 +223,8 @@ pub struct BindingRec {
     pub expr_id: u32
     pub scope_root: u32
     pub dirty: bool
+    /// What `Qt.binding` was given, for a binding made by a script
+    pub func: Option<osmund_shell.value.QmlVal>
 }
 
 pub struct FileViewState {
@@ -422,6 +427,10 @@ pub struct SceneNode {
     pub no_cache: bool
     /// The compositor shows this picture below the window
     pub hole: bool
+    /// What a Component is a plan for: a file and an object in it
+    pub plan: Option<(u32, u32)>
+    /// The Component a Loader's item was made from
+    pub made_from: u32
     pub focus_scope: bool
     /// What is in it is cut off at its round corners (`ClippingRectangle`)
     pub round_clip: bool
@@ -594,6 +603,8 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         mirror: false
         no_cache: false
         hole: false
+        plan: .None
+        made_from: INVALID_NODE
         focus_scope: false
         round_clip: false
         content_inside: true
@@ -718,6 +729,11 @@ pub struct Engine {
     missing: Set<str>
     priv free_nodes: Vec<u32>
     priv free_bindings: Vec<u32>
+    /// Which binding works a property out, and those that no longer do
+    priv bound: Map<u64, u32>
+    priv ended: Vec<u32>
+    /// Loaders whose item still needs its file, to be told when it has it
+    pub loading: Vec<u32>
     pub wall_off_ms: i64 // wall clock minus monotonic clock
     pub tz_off_ms: i64   // local time minus UTC
     pub tz_steps: Vec<(i64, i64)>   // when that changes: (from, offset), oldest first
@@ -849,6 +865,9 @@ pub fn Engine.new() -> Engine {
         missing: Set.new()
         free_nodes: Vec.new()
         free_bindings: Vec.new()
+        bound: Map.new()
+        ended: Vec.new()
+        loading: Vec.new()
         wall_off_ms: 0i64
         tz_off_ms: 0i64
         tz_steps: Vec.new()
@@ -1644,6 +1663,14 @@ priv fn Engine.instantiate_object(
         e.nodes[sroot.to_u64()].id_map.insert(qid.clone(), nid)
     }
 
+    if kind == .Component {
+        // Nothing of it exists until somebody makes it
+        if e.docs[di].arena.objects[obj_id.to_u64()].children.len() > 0u64 {
+            e.nodes[nid.to_u64()].plan = .Some((doc_id, e.docs[di].arena.objects[obj_id.to_u64()].children[0u64]))
+        }
+        return nid
+    }
+
     // 0. Register inline components (`component AllowButton: Rectangle {}`) & signals
     let n_ic = e.docs[di].arena.objects[obj_id.to_u64()].inline_comps.len()
     for ici in 0..n_ic {
@@ -1737,7 +1764,10 @@ priv fn Engine.instantiate_object(
                 let sub_nid = e.instantiate_object(doc_id, bobj, nid, sroot, depth + 1u32)
                 if bname == "stdout" { stdout_node_id = sub_nid }
                 let sym = e.intern.intern(bname)
+                // What is given here counts for more than what the component starts with
+                let _ = e.nodes[nid.to_u64()].bound_syms.insert(sym)
                 e.nodes[nid.to_u64()].props.insert(sym, .NodeRef { id: sub_nid })
+                e.mark_dependents_dirty(nid, sym)
             }
         } else if bexpr != osmund_shell.ast.NO_NODE {
             let sym = e.intern.intern(bname)
@@ -1948,10 +1978,17 @@ priv fn Engine.forget_dead_nodes(mut e: Engine) {
         if n == INVALID_NODE || e.nodes[n.to_u64()].alive { continue }
         gone[i] = true
         any = true
+        let _ = e.bound.remove(dep_key(n, e.bindings[i].sym_id))
         e.bindings[i].node_id = INVALID_NODE
         e.bindings[i].dirty = false
         e.bindings[i].prop_name = ""
         e.free_bindings.push(i.to_u32())
+    }
+    for b in std.mem.replace(mut e.ended, Vec.new()) {
+        gone[b.to_u64()] = true
+        any = true
+        e.bindings[b.to_u64()].func = .None
+        e.free_bindings.push(b)
     }
     let old_e = std.mem.replace(mut e.dep_edges, Map.new())
     let keys = old_e.keys_view()
@@ -2016,9 +2053,19 @@ priv fn Engine.make_value(mut e: Engine, nid: u32, sym: u32, doc_id: u32, obj_id
     let di = doc_id.to_u64()
     let one = e.docs[di].arena.objects[obj_id.to_u64()].props[at].init_obj
     let many = e.docs[di].arena.objects[obj_id.to_u64()].props[at].init_objs.clone()
-    // A Component is a plan, not a thing
-    if e.docs[di].arena.objects[obj_id.to_u64()].props[at].type_name == "Component" { return false }
     if one == osmund_shell.ast.NO_NODE && many.len() == 0u64 { return false }
+    // `property Component row: Rectangle {}`: a plan, though it isn't said twice
+    if e.docs[di].arena.objects[obj_id.to_u64()].props[at].type_name == "Component" && one != osmund_shell.ast.NO_NODE
+        && e.docs[di].arena.objects[one.to_u64()].type_name != "Component" {
+        let id = e.nodes.len().to_u32()
+        let c = SceneNode.new(id, .Component, "Component", doc_id, scope, nid)
+        c.plan = .Some((doc_id, one))
+        e.nodes.push(move c)
+        e.nodes[nid.to_u64()].children.push(id)
+        e.shape_no += 1u64
+        e.set_prop_by_sym(nid, sym, .NodeRef { id: id })
+        return true
+    }
     let made: Vec<osmund_shell.value.QmlVal> = Vec.new()
     let list = many.clone()
     if one != osmund_shell.ast.NO_NODE { list.clear(); list.push(one) }
@@ -2123,7 +2170,8 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     for pi in 0..n_props {
         let pname = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].name.clone()
         let sym = e.intern.intern(pname)
-        if caller_syms.contains(sym) { continue }
+        // What was given from outside, there or by a script since, counts for more
+        if caller_syms.contains(sym) || e.nodes[ni].props.contains(sym) { continue }
         let pexpr = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
         if e.make_value(nid, sym, comp_doc_id, obj_id, pi, nid, depth) {
         } else if pexpr != osmund_shell.ast.NO_NODE {
@@ -2269,12 +2317,44 @@ priv fn Engine.register_binding(
         expr_id: expr_id
         scope_root: scope_root
         dirty: true
+        func: .None
     }
+    e.end_binding(node_id, sym_id)
     let old_place: Option<u32> = try e.free_bindings.pop()
     let bid = old_place ?? e.bindings.len().to_u32()
     if old_place is .Some(_) { e.bindings[bid.to_u64()] = move rec } else { e.bindings.push(move rec) }
+    e.bound.insert(dep_key(node_id, sym_id), bid)
     e.dirty_queue.push(bid)
     e.subsystems_dirty = true
+}
+
+/// A property that is given a value is no longer worked out.
+priv fn Engine.end_binding(mut e: Engine, node_id: u32, sym: u32) {
+    let key = dep_key(node_id, sym)
+    let .Some(found) = e.bound.get_view(key) else { return }
+    let bid = found
+    let _ = e.bound.remove(key)
+    let bi = bid.to_u64()
+    if bi >= e.bindings.len() || e.bindings[bi].node_id != node_id || e.bindings[bi].sym_id != sym { return }
+    e.bindings[bi].node_id = INVALID_NODE
+    e.bindings[bi].dirty = false
+    e.ended.push(bid)
+}
+
+/// `item.property = value` in a script. `Qt.binding(...)` as the value is a new binding.
+priv fn Engine.assign(mut e: Engine, node_id: u32, name: str, move val: osmund_shell.value.QmlVal) {
+    let sym = e.intern.intern(name)
+    e.end_binding(node_id, sym)
+    if val is .Object { id } && e.heap.obj_has(id, "__binding") {
+        let func = e.heap.obj_get(id, "__binding")
+        let rec = BindingRec { node_id: node_id, sym_id: sym, prop_name: name.clone(), doc_id: 0u32, expr_id: 0u32, scope_root: INVALID_NODE, dirty: true, func: .Some(move func) }
+        let bid = e.bindings.len().to_u32()
+        e.bindings.push(move rec)
+        e.bound.insert(dep_key(node_id, sym), bid)
+        e.dirty_queue.push(bid)
+        return
+    }
+    e.set_prop_by_sym(node_id, sym, move val)
 }
 
 /// Evaluates all dirty reactive bindings until fixed point (with cycle guard).
@@ -2316,8 +2396,14 @@ priv fn Engine.settle_bindings(mut e: Engine) {
 
             let prev_active = e.active_binding
             e.active_binding = bid
-            let val = e.eval_expr(doc_id, nid, sroot, expr_id)
+            let val = if e.bindings[bi].func is .Some(f) {
+                let func = f.clone()
+                let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                e.call_func_val(func, none)
+            } else { e.eval_expr(doc_id, nid, sroot, expr_id) }
             e.active_binding = prev_active
+            // It may have ended itself
+            if e.bindings[bi].node_id != nid { continue }
             e.bindings_evaluated += 1u64
 
             e.set_prop_by_sym(nid, sym, move val)
@@ -2422,11 +2508,20 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
         let kind = e.nodes[i].kind
         if kind != .Variants && kind != .Repeater && kind != .ListView && kind != .GridView { continue }
         let tmpl_v = e.nodes[i].props.get_view(del_sym)
-        let .Some(tv) = tmpl_v else { continue }
-        let tmpl_obj = osmund_shell.value.to_i64(tv).to_u32()
         let nid = e.nodes[i].id
         let doc_id = e.nodes[i].doc_id
         let sroot = e.nodes[i].scope_root
+        let tmpl_obj = 0u32
+        if tmpl_v is .Some(tv) { tmpl_obj = osmund_shell.value.to_i64(tv).to_u32() }
+        else {
+            // `delegate: named`
+            if !e.nodes[i].props.contains(osmund_shell.intern.SYM_DELEGATE) { continue }
+            let given = e.get_prop_by_sym(nid, osmund_shell.intern.SYM_DELEGATE)
+            let .Some((_id, doc, obj, scope)) = e.plan_in(given) else { continue }
+            doc_id = doc
+            tmpl_obj = obj
+            sroot = scope
+        }
         let parent_for_del = if kind == .Repeater && e.nodes[i].parent != INVALID_NODE { e.nodes[i].parent } else { nid }
         let model_v = e.get_prop_by_sym(nid, osmund_shell.intern.SYM_MODEL)
 
@@ -2667,22 +2762,57 @@ priv fn Engine.row_changed(mut e: Engine, row: u32) {
     }
 }
 
+/// The Component in a value: itself, the file, the object and the scope it was written in.
+priv fn Engine.plan_in(e: Engine, v: osmund_shell.value.QmlVal) -> Option<(u32, u32, u32, u32)> {
+    let .NodeRef { id } = v else { return .None }
+    if id.to_u64() >= e.nodes.len() || !e.nodes[id.to_u64()].alive { return .None }
+    let .Some((doc, obj)) = e.nodes[id.to_u64()].plan else { return .None }
+    .Some((id, doc, obj, e.nodes[id.to_u64()].scope_root))
+}
+
+/// Takes away what a Loader made. False when there was nothing.
+priv fn Engine.unload(mut e: Engine, nid: u32) -> bool {
+    let i = nid.to_u64()
+    e.nodes[i].made_from = INVALID_NODE
+    let item = e.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
+    let .NodeRef { id: old } = item else { return false }
+    e.remove_node(old)
+    let kept: Vec<u32> = Vec.with_capacity(e.nodes[i].children.len())
+    for c in e.nodes[i].children { if c != old { kept.push(c) } }
+    e.nodes[i].children = move kept
+    e.set_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM, .Null)
+    true
+}
+
 /// Dynamically loads or unloads `Loader` `sourceComponent` items whenever `active` flips at runtime.
 pub fn Engine.sync_loaders(mut e: Engine) {
     let sc_sym = e.intern.intern("__source_comp_obj")
     let doc_sym = e.intern.intern("__source_comp_doc")
     let act_sym = e.intern.intern("active")
+    let plan_sym = e.intern.intern("sourceComponent")
     let item_sym = osmund_shell.intern.SYM_ITEM
     let any_changed = false
 
     for at in 0..e.makers.len() {
         let i = e.makers[at].to_u64()
         if !e.nodes[i].alive || e.nodes[i].kind != .Loader { continue }
-        let .Some(sc_v) = e.nodes[i].props.get_view(sc_sym) else { continue }
-        let tmpl_obj = osmund_shell.value.to_i64(sc_v).to_u32()
-        let comp_doc = if e.nodes[i].props.get_view(doc_sym) is .Some(dv) { osmund_shell.value.to_i64(dv).to_u32() } else { e.nodes[i].doc_id }
         let nid = e.nodes[i].id
         let sroot = e.nodes[i].scope_root
+        let comp_doc = e.nodes[i].doc_id
+        let tmpl_obj = 0u32
+        let from = INVALID_NODE
+        if e.nodes[i].props.get_view(sc_sym) is .Some(sc_v) {
+            tmpl_obj = osmund_shell.value.to_i64(sc_v).to_u32()
+            if e.nodes[i].props.get_view(doc_sym) is .Some(dv) { comp_doc = osmund_shell.value.to_i64(dv).to_u32() }
+        } else {
+            // `sourceComponent: named`, or whatever a binding gives; it can become another one
+            if !e.nodes[i].props.contains(plan_sym) { continue }
+            let given = e.get_prop_by_sym(nid, plan_sym)
+            let had = e.nodes[i].made_from
+            if e.plan_in(given) is .Some((id, doc, obj, scope)) { from = id; comp_doc = doc; tmpl_obj = obj; sroot = scope }
+            if had != INVALID_NODE && had != from { if e.unload(nid) { any_changed = true } }
+            if from == INVALID_NODE { continue }
+        }
         let want_active = if e.nodes[i].props.contains(act_sym) {
             osmund_shell.value.to_bool(e.get_prop_by_sym(nid, act_sym))
         } else { true }
@@ -2693,24 +2823,18 @@ pub fn Engine.sync_loaders(mut e: Engine) {
                 e.fresh_scope = true
                 let child_nid = e.instantiate_object(comp_doc, tmpl_obj, nid, sroot, 1u32)
                 if child_nid != INVALID_NODE {
+                    e.nodes[i].made_from = from
                     e.set_prop_by_sym(nid, item_sym, .NodeRef { id: child_nid })
-                    let empty_l: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                    e.invoke_handler(nid, "onLoaded", empty_l)
+                    if e.nodes[child_nid.to_u64()].kind == .Custom && !e.nodes[child_nid.to_u64()].hydrated { e.loading.push(nid) }
+                    else {
+                        let empty_l: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                        e.invoke_handler(nid, "onLoaded", empty_l)
+                    }
                     any_changed = true
                 }
             }
         } else {
-            if cur_item is .NodeRef { id: old_id } {
-                e.remove_node(old_id)
-                let kept_c: Vec<u32> = Vec.with_capacity(e.nodes[i].children.len())
-                for ci in 0..e.nodes[i].children.len() {
-                    let cid = e.nodes[i].children[ci]
-                    if cid != old_id { kept_c.push(cid) }
-                }
-                e.nodes[i].children = move kept_c
-                e.set_prop_by_sym(nid, item_sym, .Null)
-                any_changed = true
-            }
+            if e.unload(nid) { any_changed = true }
         }
     }
     if any_changed {
@@ -3854,6 +3978,31 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
     if ni >= e.nodes.len() { return .Undefined }
 
     // Builtin QML object methods
+    if e.nodes[ni].plan is .Some((doc, obj)) && method_name == "createObject" {
+        let parent = if args.len() > 0u64 && (args[0u64] is .NodeRef { id }) { id } else { INVALID_NODE }
+        if parent == INVALID_NODE { return .Null }
+        e.fresh_scope = true
+        let made = e.instantiate_object(doc, obj, parent, e.nodes[ni].scope_root, 1u32)
+        if made == INVALID_NODE { return .Null }
+        if args.len() > 1u64 && (args[1u64] is .Object { id: given }) {
+            for k in e.heap.obj_keys(given) { let v = e.heap.obj_get(given, k); e.assign(made, k, move v) }
+        }
+        e.layout_dirty = true
+        e.damage_dirty = true
+        return .NodeRef { id: made }
+    }
+    if method_name == "destroy" && !e.nodes[ni].methods.contains("destroy") {
+        let up = e.nodes[ni].parent
+        e.remove_node(node_id)
+        if up.to_u64() < e.nodes.len() {
+            let kept: Vec<u32> = Vec.new()
+            for c in e.nodes[up.to_u64()].children { if c != node_id { kept.push(c) } }
+            e.nodes[up.to_u64()].children = move kept
+        }
+        e.layout_dirty = true
+        e.damage_dirty = true
+        return .Undefined
+    }
     if e.nodes[ni].kind == .FileView {
         if method_name == "text" {
             e.record_dep(node_id, osmund_shell.intern.SYM_TEXT)
@@ -5392,8 +5541,9 @@ priv fn Engine.eval_builtin_call(
             return .Str { v: osmund_shell.value.qt_btoa(osmund_shell.value.to_string(args[0u64])) }
         }
         if method == "binding" && args.len() >= 1u64 {
-            let empty_b: Vec<osmund_shell.value.QmlVal> = Vec.new()
-            return e.call_func_val(args[0u64].clone(), empty_b)
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "__binding", args[0u64].clone())
+            return .Object { id: oid }
         }
         if method == "point" && args.len() >= 2u64 {
             let oid = e.heap.alloc_object()
@@ -7088,20 +7238,20 @@ priv fn Engine.eval_assign_target(
             if !e.assign_local(name, val.clone()) {
                 if node_id != INVALID_NODE {
                     let owner = e.owner_of(node_id, scope_root, name)
-                    e.set_prop(owner, name, move val)
+                    e.assign(owner, name, move val)
                 }
             }
         }
         .Member { obj, prop, .. } => {
             let base = e.eval_expr(doc_id, node_id, scope_root, obj)
             match base {
-                .NodeRef { id } => e.set_prop(id, prop, move val)
+                .NodeRef { id } => e.assign(id, prop, move val)
                 .Object { id } => {
                     if !e.set_audio(id, prop, val) { e.heap.obj_set(id, prop, move val) }
                 }
                 .Str { v } => {
                     if group_of(v) is .Some((nid, name)) {
-                        e.set_prop(nid, "$name.$prop", move val)
+                        e.assign(nid, "$name.$prop", move val)
                         return
                     }
                     if v == "__GLOBAL__Pipewire" && prop.starts_with("preferredDefaultAudio") {
@@ -7135,7 +7285,7 @@ priv fn Engine.eval_assign_target(
                         e.heap.arrays[ai][k.to_u64()] = move val
                     }
                 }
-                .NodeRef { id } => e.set_prop(id, osmund_shell.value.to_string(iv), move val)
+                .NodeRef { id } => e.assign(id, osmund_shell.value.to_string(iv), move val)
                 _ => {}
             }
         }
@@ -7747,4 +7897,33 @@ test "a FocusScope hands the keyboard to the item in it that asked" {
     let _ = eng.invoke_method(rid, "go", none)
     eng.dispatch_key_event(0xFF51u32, 0u32, true)
     std.test.assert_eq("who got the keys", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "ab")
+}
+
+test "a Component is a plan: handed over, changed, given to a list, and made by hand" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("plan.qml", "Item { id: root; component Box: Item { id: b; property Component face: null; property string got: l.item ? l.item.said : 'none'; Loader { id: l; active: !!b.face; sourceComponent: b.face } } property string word: 'w'; Component { id: named; Item { property string said: 'named ' + root.word } } Box { id: x; face: Component { Item { property string said: 'inline' } } } Box { id: y; face: named } Box { id: z } property Component short: Item { property string said: 'short' } Repeater { id: rep; model: 2; delegate: named } property var hand: null; function all() { return [x.got, y.got, z.got, rep.count].join(); } function go() { z.face = named; y.face = root.short; root.hand = named.createObject(root, { said: 'made' }); return root.hand.said; } function end() { root.hand.destroy(); z.face = null; } }")
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    eng.flush_bindings(); eng.expand_repeaters(); eng.sync_loaders()
+    let shown = eng.nodes[rid.to_u64()].children.len()
+    std.test.assert_eq("at first", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "inline,named w,none,2")
+    std.test.assert_eq("by hand", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "made")
+    eng.flush_bindings(); eng.sync_loaders()
+    std.test.assert_eq("changed", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "inline,short,named w,2")
+    let _ = eng.invoke_method(rid, "end", none)
+    eng.flush_bindings(); eng.sync_loaders()
+    std.test.assert_eq("ended", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "inline,short,none,2")
+    assert eng.nodes[rid.to_u64()].children.len() == shown
+}
+
+test "a value ends a binding, and Qt.binding starts one" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("ends.qml", "Item { id: root; property int b: 1; property int a: b * 10; property int c: b * 10; property int d: b; Item { id: k; x: root.b; width: 5 + root.b } function one() { root.a = 5; d++; k.x = 9; root.b = 2; } function two() { root.a = Qt.binding(() => root.b + 100); k.width = Qt.binding(function() { return root.b * 2; }); root.b = 3; } function all() { return [a, c, d, k.x, k.width].join(); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    let _ = eng.invoke_method(rid, "one", none)
+    eng.flush_bindings()
+    std.test.assert_eq("ended", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "5,20,2,9,7")
+    let _ = eng.invoke_method(rid, "two", none)
+    eng.flush_bindings()
+    std.test.assert_eq("begun", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "103,30,2,9,6")
 }

@@ -207,6 +207,8 @@ pub struct HandlerRec {
 pub struct MethodRec {
     pub doc_id: u32
     pub params: Vec<str>
+    pub param_types: Vec<str>
+    pub ret_type: str
     pub body_stmt: u32
 }
 
@@ -745,6 +747,8 @@ pub struct Engine {
     pub timers: Vec<TimerState>
     pub processes: Vec<ProcessState>
     pub ipc_targets: Vec<IpcTargetRec>
+    /// Qt's flags for the modifiers held during the key event being handled
+    pub key_modifiers: i64
     pub connections: Vec<u32> // NodeIds of Connections objects
     pub hypr_focused_monitor: str
     pub hypr_focused_ws: i64
@@ -855,6 +859,7 @@ pub fn Engine.new() -> Engine {
         timers: Vec.new()
         processes: Vec.new()
         ipc_targets: Vec.new()
+        key_modifiers: 0i64
         connections: Vec.new()
         hypr_focused_monitor: "HEADLESS-1"
         hypr_focused_ws: 1i64
@@ -1494,10 +1499,14 @@ priv fn Engine.instantiate_object(
     for fi in 0..n_funcs {
         let fname = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].name.clone()
         let fparams = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].params.clone()
+        let ftypes = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].param_types.clone()
+        let fret = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].ret_type.clone()
         let fbody = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].body
         e.nodes[nid.to_u64()].methods.insert(move fname, MethodRec {
             doc_id: doc_id
             params: move fparams
+            param_types: move ftypes
+            ret_type: move fret
             body_stmt: fbody
         })
     }
@@ -1865,8 +1874,10 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         let fname = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].name.clone()
         if !e.nodes[ni].methods.contains(fname) {
             let fparams = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].params.clone()
+            let ftypes = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].param_types.clone()
+            let fret = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].ret_type.clone()
             let fbody = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].body
-            e.nodes[ni].methods.insert(move fname, MethodRec { doc_id: comp_doc_id, params: move fparams, body_stmt: fbody })
+            e.nodes[ni].methods.insert(move fname, MethodRec { doc_id: comp_doc_id, params: move fparams, param_types: move ftypes, ret_type: move fret, body_stmt: fbody })
         }
     }
 
@@ -2462,11 +2473,18 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         else if keysym == 0xFF52u32 { 0x01000013i64 }               // Up
         else if keysym == 0xFF53u32 { 0x01000014i64 }               // Right
         else if keysym == 0xFF54u32 { 0x01000015i64 }               // Down
+        else if keysym == 0xFF50u32 { 0x01000010i64 }               // Home
+        else if keysym == 0xFF57u32 { 0x01000011i64 }               // End
+        else if keysym == 0xFF55u32 { 0x01000016i64 }               // PageUp
+        else if keysym == 0xFF56u32 { 0x01000017i64 }               // PageDown
+        else if keysym == 0xFF63u32 { 0x01000006i64 }               // Insert
+        else if keysym >= 0xFFBEu32 && keysym <= 0xFFC9u32 { 0x01000030i64 + (keysym - 0xFFBEu32).to_i64() } // F1..F12
+        else if keysym >= 97u32 && keysym <= 122u32 { (keysym - 32u32).to_i64() } // Qt names letters by the capital
         else { keysym.to_i64() }
 
     let ev_oid = e.heap.alloc_object()
     e.heap.obj_set(ev_oid, "key", .Int { v: qt_key })
-    e.heap.obj_set(ev_oid, "modifiers", .Int { v: mods.to_i64() })
+    e.heap.obj_set(ev_oid, "modifiers", .Int { v: e.key_modifiers })
     e.heap.obj_set(ev_oid, "accepted", .Bool { v: false })
     e.heap.obj_set(ev_oid, "isAutoRepeat", .Bool { v: false })
     let kargs: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
@@ -2545,7 +2563,7 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         let matched = (seq == "Escape" && qt_key == 0x01000000i64)
             || ((seq == "Return" || seq == "Enter") && (qt_key == 0x01000004i64 || qt_key == 0x01000005i64))
             || (seq == "Tab" && qt_key == 0x01000001i64)
-            || (seq.len() == 1u64 && qt_key == seq.byte(0u64).to_i64())
+            || (seq.len() == 1u64 && qt_key == seq.upper().byte(0u64).to_i64())
         if matched {
             let empty_s: Vec<osmund_shell.value.QmlVal> = Vec.new()
             e.invoke_handler(snid, "onActivated", empty_s)
@@ -3186,6 +3204,147 @@ pub fn Engine.call_ipc(mut e: Engine, target: str, method: str, args: [str]) -> 
         }
     }
     .None
+}
+
+/// `n.toString(base)` for whole numbers.
+priv fn int_in_base(n: i64, base: i64) -> str {
+    if base == 10i64 || base < 2i64 || base > 36i64 { return "$n" }
+    let digits: [u8] = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev: Vec<u8> = Vec.with_capacity(64u64)
+    let left = n
+    while left != 0i64 {
+        rev.push(digits[(left % base).abs().to_u64()])
+        left = left / base
+    }
+    if rev.len() == 0u64 { return "0" }
+    let b = std.bytes.Bytes.with_capacity(rev.len() + 1u64)
+    if n < 0i64 { b.push_str("-") }
+    for i in 0..rev.len() { b.push_byte(rev[rev.len() - 1u64 - i]) }
+    b.to_str() ?? "$n"
+}
+
+test "whole numbers print in other bases" {
+    assert int_in_base(255i64, 16i64) == "ff"
+    assert int_in_base(-10i64, 2i64) == "-1010"
+    assert int_in_base(0i64, 16i64) == "0"
+    assert int_in_base(35i64, 36i64) == "z"
+    assert int_in_base(42i64, 10i64) == "42"
+}
+
+priv fn ipc_color(argb: u32) -> str {
+    // Qt writes the alpha even when it's opaque
+    let hex = "0123456789abcdef"
+    let hb: [u8] = hex
+    let b = std.bytes.Bytes.with_capacity(9u64)
+    b.push_str("#")
+    for sh in [28u32, 24u32, 20u32, 16u32, 12u32, 8u32, 4u32, 0u32] { b.push_byte(hb[((argb >> sh) & 15u32).to_u64()]) }
+    b.to_str() ?? ""
+}
+
+/// `function add(a: int, b: int): int`, as `ipc show` and the error messages write it.
+priv fn Engine.ipc_signature(e: Engine, nid: u32, method: str) -> str {
+    let .Some(m) = e.nodes[nid.to_u64()].methods.get_view(method) else { return "" }
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_str("function $method(")
+    for i in 0..m.params.len() {
+        if i > 0u64 { b.push_str(", ") }
+        b.push_str(m.params[i])
+        if !m.param_types[i].is_empty() { b.push_str(": ${m.param_types[i]}") }
+    }
+    b.push_str(")")
+    if !m.ret_type.is_empty() { b.push_str(": ${m.ret_type}") }
+    b.to_str() ?? ""
+}
+
+/// A typed argument, or nothing when the text isn't one.
+priv fn ipc_arg(text: str, ty: str) -> Option<osmund_shell.value.QmlVal> {
+    if ty == "int" {
+        let v: Option<i64> = try std.num.parse_i64(text)
+        if v is .Some(n) { return .Some(.Int { v: n }) }
+        return .None
+    }
+    if ty == "bool" {
+        if text == "true" { return .Some(.Bool { v: true }) }
+        if text == "false" { return .Some(.Bool { v: false }) }
+        let v: Option<i64> = try std.num.parse_i64(text)
+        if v is .Some(n) { return .Some(.Bool { v: n != 0i64 }) }
+        return .None
+    }
+    if ty == "real" || ty == "double" {
+        let v: Option<f64> = try std.num.parse_f64(text)
+        if v is .Some(n) { return .Some(.Num { v: n }) }
+        return .None
+    }
+    if ty == "color" {
+        if osmund_shell.value.parse_color(text) is .Some(c) { return .Some(.Color { argb: c }) }
+        return .None
+    }
+    .Some(.Str { v: text.clone() })
+}
+
+priv fn ipc_result(v: osmund_shell.value.QmlVal, ty: str) -> str {
+    if ty == "color" {
+        if v is .Color { argb } { return ipc_color(argb) }
+        if osmund_shell.value.parse_color(osmund_shell.value.to_string(v)) is .Some(c) { return ipc_color(c) }
+    }
+    if v is .Undefined || v is .Null {
+        return if ty == "int" || ty == "real" { "0" } else if ty == "bool" { "false" } else { "" }
+    }
+    if ty == "bool" { return if osmund_shell.value.to_bool(v) { "true" } else { "false" } }
+    osmund_shell.value.to_string(v)
+}
+
+/// `qs ipc call`: what it prints, and nothing for a function that returns nothing.
+/// Arguments are read by the types the function declares, so `007` stays text for a `string`.
+pub fn Engine.qs_call(mut e: Engine, target: str, method: str, args: [str]) -> Option<str> {
+    let nid = INVALID_NODE
+    for t in e.ipc_targets { if t.target == target { nid = t.node_id; break } }
+    if nid == INVALID_NODE { return .Some("Target not found.") }
+    let known = e.nodes[nid.to_u64()].methods.contains(method)
+    if !known { return .Some("Function not found.") }
+    let types: Vec<str> = Vec.new()
+    let ret = ""
+    if e.nodes[nid.to_u64()].methods.get_view(method) is .Some(m) {
+        types = m.param_types.clone()
+        ret = m.ret_type.clone()
+    }
+    let sig = e.ipc_signature(nid, method)
+    if args.len() != types.len() {
+        let few = if args.len() < types.len() { "few" } else { "many" }
+        return .Some("Too $few arguments provided (${types.len()} required but ${args.len()} were provided.)\nFunction definition: $sig")
+    }
+    let vals: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        let .Some(v) = ipc_arg(args[i], types[i]) else {
+            return .Some("Unable to parse argument ${i + 1u64} as \"${types[i]}\". Provided argument: \"${args[i]}\"\nFunction definition: $sig")
+        }
+        vals.push(move v)
+    }
+    let res = e.invoke_method(nid, method, vals)
+    e.flush_bindings()
+    if ret == "void" || (ret.is_empty() && res is .Undefined) { return .None }
+    .Some(ipc_result(res, ret))
+}
+
+pub fn Engine.qs_prop(mut e: Engine, target: str, prop: str) -> str {
+    for i in 0..e.ipc_targets.len() {
+        if e.ipc_targets[i].target != target { continue }
+        let v = e.get_prop(e.ipc_targets[i].node_id, prop)
+        if v is .Undefined { return "Property not found." }
+        if v is .Color { argb } { return ipc_color(argb) }
+        return osmund_shell.value.to_string(v)
+    }
+    "Target not found."
+}
+
+pub fn Engine.qs_show(e: Engine) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for t in e.ipc_targets {
+        out.push_str("target ${t.target}\n")
+        for m in t.methods { out.push_str("  ${e.ipc_signature(t.node_id, m)}\n") }
+    }
+    let s = out.to_str() ?? ""
+    if s.is_empty() { s } else { s[0u64..s.len() - 1u64].clone() }
 }
 
 // =========================================================================
@@ -4813,7 +4972,10 @@ priv fn Engine.eval_method_on_val(
             .Undefined
         }
         .Int { v } => {
-            if method == "toString" { return .Str { v: "$v" } }
+            if method == "toString" {
+                let base = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]) } else { 10i64 }
+                return .Str { v: int_in_base(v, base) }
+            }
             if method == "toFixed" {
                 let d = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]) } else { 0i64 }
                 return .Str { v: format_fixed(v.to_f64(), d) }
@@ -4821,7 +4983,13 @@ priv fn Engine.eval_method_on_val(
             .Undefined
         }
         .Num { v } => {
-            if method == "toString" { return .Str { v: osmund_shell.value.to_string(.Num { v: v }) } }
+            if method == "toString" {
+                let base = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]) } else { 10i64 }
+                if base != 10i64 && v.abs() < 9007199254740992.0 && v.to_i64().to_f64() == v {
+                    return .Str { v: int_in_base(v.to_i64(), base) }
+                }
+                return .Str { v: osmund_shell.value.to_string(.Num { v: v }) }
+            }
             if method == "toFixed" {
                 let d = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]) } else { 0i64 }
                 return .Str { v: format_fixed(v, d) }
@@ -4997,7 +5165,9 @@ priv fn Engine.eval_method_on_val(
                 return .Str { v: move out }
             }
             if method == "repeat" && args.len() >= 1u64 {
-                let cnt = std.num.clamp(osmund_shell.value.to_i64(args[0u64]), 0i64, 256i64)
+                // Bounded by the size of the result, so a slip in a config can't eat the memory
+                let most = (16_777_216u64 / std.num.max(v.len(), 1u64)).to_i64()
+                let cnt = std.num.clamp(osmund_shell.value.to_i64(args[0u64]), 0i64, most)
                 let out = ""
                 for _k in 0..cnt.to_u64() { out.push(v) }
                 return .Str { v: move out }

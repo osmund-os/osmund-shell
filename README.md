@@ -9,7 +9,7 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 
 ## Performance & Footprint Benchmarks (vs Upstream C++/Qt6 Quickshell `0.3.2`)
 
-> **100% Pure Bloodlang (`25 .blood` files — `0` Rust, `0` C, `0` `unsafe`):** enforced on every commit by `tools/check_safe.py`.
+> **100% Pure Bloodlang (`26 .blood` files — `0` Rust, `0` C, `0` `unsafe`):** enforced on every commit by `tools/check_safe.py`.
 > Every pull request automatically runs `bench/ci_bench.py` against `main` and posts a live **PR Performance & Footprint Benchmark comment**.
 
 | Metric | `osmund-shell` (Pure Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Advantage |
@@ -22,7 +22,7 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 | **Binary Size (`--opt z` / `--opt 3` / Linux GPU)** | **1.44 MB** (headless) · **1.70 MiB** (`--opt z` GPU) / **2.33 MiB** (`--opt 3` GPU) | **10.82 MB** (`11,077 KB`) | **4.6× – 7.5× smaller** |
 | **Dynamic Shared Libraries (`ldd`, headless / GPU)** | **10** (headless) · **~26** (live GPU via `ui` + `wgpu-native`) | **97** | **3.7× – 9.7× fewer libs** |
 | **QML Hot-Reload (`p50`)** | **0.087 ms** (`reactive.qml` CI) · **~28 ms** (full 97-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **54× faster micro reload** |
-| **Quickshell 0.3.2 Functional & Differential Parity** | **65 Bloodlang tests + functional runtime & live differential suite** | Reference | **Drop-In QML & CLI** |
+| **Quickshell 0.3.2 Functional & Differential Parity** | **70 Bloodlang tests + functional runtime & live differential suite** | Reference | **Drop-In QML & CLI** |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
@@ -45,13 +45,13 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 - **QML, ECMAScript & Animations:** Full QML + Pratt JS parser (parses all 94 OSmund `.qml`/`.js` files with 0 errors in `32 ms`), reactive DAG bindings (`@budget(max_heap_allocs: 0)`), `PersistentProperties` (hot-reload state persistence), `ScriptModel`, `ObjectModel`, `ElapsedTimer`, `ColorQuantizer` (pure-Bloodlang PNG palette extractor), `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, `Loader`, `LazyLoader`, `State`/`PropertyChanges`/`Transition`, `NumberAnimation`, `ColorAnimation`, `SpringAnimation`, `SmoothedAnimation`, `RotationAnimation`, `SequentialAnimation`, `ParallelAnimation`, `Behavior`, all 41 Qt `Easing` curves, `Item.scale`, and `Item.rotation` around `transformOrigin`.
 - **Pure-Bloodlang Graphics:** AVX2 `u32x8` SIMD ARGB8888 renderer, Dual-Kawase `BackdropBlur`, `Gradient`/`LinearGradient`, `clip: true` scissor clipping, `Canvas` (`CanvasRenderingContext2D`), `QtQuick.Shapes` (`PathSvg`), pure-Bloodlang SVG rasterizer, and pure-Bloodlang RFC 1951 DEFLATE/zlib PNG decoder (`src/png.blood`).
 - **Compositors & Live Desktop Services:** `Quickshell.Hyprland` (`osmund-wm` + Hyprland `.socket.sock`/`.socket2.sock`, `HyprlandFocusGrab`, `GlobalShortcut`, `HyprlandWindow`), `Quickshell.I3` (i3/Sway binary `i3-ipc`), `DesktopEntries`, `UPower` / `UPowerDeviceState`, `PowerProfiles` / `PowerProfile`, `Pipewire` / `PwObjectTracker` / `PwNodePeakMonitor`, `Bluetooth` / `BluetoothAdapterState` / `BluetoothDeviceState`, `Networking` / `NetworkConnectivity`, `Mpris` / `MprisPlaybackState`, `NotificationServer` / `NotificationUrgency`, `SystemTray` / `SystemTrayItem` / `QsMenuAnchor` / `QsMenuButtonType`, `PolkitAgent`, `PamContext` / `PamResult`, `Greetd` / `GreetdState`, `Process` (`StdioCollector`/`SplitParser`), `FileView` + `JsonAdapter`/`JsonObject`, `Socket`/`SocketServer`, and instant-wakeup Unix-socket `IpcHandler`.
-- **1:1 Drop-In CLI (`quickshell` / `qs`):** Supports `-p/--path`, `-c/--config`, `QS_CONFIG_PATH`, `QS_CONFIG_NAME`, `-n/--no-duplicate`, `-d/--daemonize`, `ipc [-p|-c|-i|--pid] show|call|prop`, `msg`, `log [-t N] [-f]`, `list`, and `kill`.
+- **1:1 Drop-In CLI (`quickshell` / `qs`):** Supports `-p/--path`, `-c/--config`, `QS_CONFIG_PATH`, `QS_CONFIG_NAME`, `-n/--no-duplicate`, `-d/--daemonize`, `ipc [-p|-c|-i|--pid] show|call|prop`, `msg`, `log [-t N] [-f]`, `list`, and `kill`. Each shell has its own socket (config + display + PID), so nested or overlapping shells never cut each other off. `ipc call` reads arguments by the function's declared types and answers with `qs`'s own texts (`tests/parity/test_ipc.py`); run as `qs`, it hands over to Qt Quickshell when no OSmund Shell runs.
 - **Modular 1:1 Layout Packages & Display Safe Areas:** Hot-loads `~/.config/osmund/current/layout.json` and modular install-on-switch / uninstall-on-change layout packages (`osmund-layout-windows`, `osmund-layout-macos`), purging previous QML/image caches on switch, and honors per-monitor broken-screen dead-zone `EdgeInsets` from `~/.config/osmund/display-safe-areas.json`.
 - **Strictly Opt-In Zero-Vision `osmund-ui` MCP Server (`osmund-shell mcp`):** Disabled by default (`0` overhead until turned on via `--enable-ai-mcp`, `OSMUND_AI_MCP=1`, or `osmund-shell ai enable`, and instantly re-disabled by `ui_stop`). Exposes all 13 canonical `ui_*` tools + `display_safe_area` + model-aware `ui_diagnose` with `0` vision tokens and `<REDACTED_SECRET>` password masking.
 
 ---
 
-## Architecture (100% Pure Bloodlang — 25 `.blood` Files)
+## Architecture (100% Pure Bloodlang — 26 `.blood` Files)
 
 | Module | Responsibility |
 |---|---|
@@ -64,6 +64,7 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 | `src/wake.blood` | Kernel `epoll` + `inotify` + `pidfd` + Netlink + D-Bus zero-polling sleep |
 | `src/hyprland.blood`, `i3.blood` | Live `osmund-wm`/Hyprland and i3/Sway IPC clients |
 | `src/runtime.blood`, `services.blood`, `services_live.blood` | Hydration, hot-reload, modular layout packages, desktop services, Unix IPC |
+| `src/instance.blood` | Per-instance IPC sockets, finding running shells, `qs` hand-over |
 | `src/ai_mcp.blood` | Opt-in zero-vision `osmund-ui` JSON-RPC 2.0 MCP server & model-aware diagnostics |
 | `src/main.blood` | Drop-in Quickshell CLI (`-p`, `-c`, `-n`, `ipc`, `ai`, `mcp`, `--headless`, `--scene-snapshot`) |
 
@@ -75,7 +76,7 @@ Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 65 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 70 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

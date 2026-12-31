@@ -158,6 +158,9 @@ pub struct SignalDecl {
 pub struct FuncDecl {
     pub name: str
     pub params: Vec<str>
+    /// Declared types, one per parameter ("" when it has none), and what it returns
+    pub param_types: Vec<str>
+    pub ret_type: str
     pub body: u32 // StmtId (Block)
 }
 

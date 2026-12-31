@@ -14,6 +14,9 @@ priv struct Parser {
     errors: Vec<str>
     /// Names made up so far for values that are taken apart
     made_up: u32
+    /// Types the parameter list read last declared
+    last_types: Vec<str>
+    last_ret: str
 }
 
 priv fn Parser.new(src: str) -> Parser {
@@ -31,6 +34,8 @@ priv fn Parser.new(src: str) -> Parser {
         arena: move arena
         errors: Vec.new()
         made_up: 0u32
+        last_types: Vec.new()
+        last_ret: ""
     }
 }
 
@@ -732,6 +737,8 @@ priv fn Parser.parse_pattern(mut p: Parser, from: str, mut out: Vec<osmund_shell
 /// The parameters' names, and what has to run first: defaults, and taking values apart.
 priv fn Parser.parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) {
     let params: Vec<str> = Vec.new()
+    let types: Vec<str> = Vec.new()
+    let ret = ""
     let first: Vec<u32> = Vec.new()
     let _ = p.eat(.LParen)
     while !p.at(.RParen) && !p.at(.Eof) {
@@ -748,9 +755,11 @@ priv fn Parser.parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) {
             let _ = p.advance()
         }
         params.push(if rest { "...$name" } else { name.clone() })
+        let ptype = ""
         if p.eat(.Colon) {
             // Optional QML parameter type annotation `name: string` / `x: int` / `a: list<string>`
             if p.at(.Ident) {
+                ptype = p.text().to_owned()
                 let _ = p.advance()
                 if p.eat(.Lt) {
                     while !p.at(.Gt) && !p.at(.Eof) { let _ = p.advance() }
@@ -758,6 +767,7 @@ priv fn Parser.parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) {
                 }
             }
         }
+        types.push(move ptype)
         if p.at(.Assign) {
             let var = p.ident(name)
             let filled = p.parse_default(var)
@@ -771,6 +781,7 @@ priv fn Parser.parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) {
     // Optional QML return type annotation `: void` / `: bool` / `: string`
     if p.eat(.Colon) {
         if p.at(.Ident) {
+            ret = p.text().to_owned()
             let _ = p.advance()
             if p.eat(.Lt) {
                 while !p.at(.Gt) && !p.at(.Eof) { let _ = p.advance() }
@@ -778,6 +789,8 @@ priv fn Parser.parse_param_list(mut p: Parser) -> (Vec<str>, Vec<u32>) {
             }
         }
     }
+    p.last_types = move types
+    p.last_ret = move ret
     (move params, move first)
 }
 
@@ -1271,8 +1284,10 @@ priv fn Parser.parse_qml_object_of(mut p: Parser, move type_name: str, on_prop: 
             let fname = p.text().to_owned()
             let _ = p.advance()
             let (fparams, first) = p.parse_param_list()
+            let ftypes = p.last_types.clone()
+            let fret = p.last_ret.clone()
             let body = p.parse_body(move first)
-            funcs.push(osmund_shell.ast.FuncDecl { name: move fname, params: move fparams, body: body })
+            funcs.push(osmund_shell.ast.FuncDecl { name: move fname, params: move fparams, param_types: move ftypes, ret_type: move fret, body: body })
             continue
         }
 

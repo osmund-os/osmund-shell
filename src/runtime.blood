@@ -874,7 +874,14 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
     let saved_pp = rt.eng.snapshot_persistent_props()
 
     // Rebuild engine & purge cached QML/assets cleanly (zero leaked state from uninstalled layout packages)
+    let wall_off = rt.eng.wall_off_ms
+    let tz_off = rt.eng.tz_off_ms
+    let tz_steps = rt.eng.tz_steps.clone()
     rt.eng = osmund_shell.reactive.Engine.new()
+    // Same clock and time zone as before: a new engine starts with neither
+    rt.eng.wall_off_ms = wall_off
+    rt.eng.tz_off_ms = tz_off
+    rt.eng.tz_steps = move tz_steps
     rt.purge_layout_package_caches()
     rt.watched_qml.clear()
     rt.eng.set_default_screen(vp_w, vp_h, screen_name)
@@ -3036,7 +3043,14 @@ test "modular layout package switch loads active package QML and purges uninstal
         rt.active_layout_pkg = ""
         rt.active_layout_pkg_dir = ""
         rt.eng.reload_requested = true
+        rt.eng.wall_off_ms = 1_700_000_000_000i64
+        rt.eng.tz_off_ms = 3_600_000i64
+        rt.eng.tz_steps.push((0i64, 3_600_000i64))
         assert rt.poll_hot_reload()
+        // The clock and time zone are the machine's, so a reload keeps them
+        assert rt.eng.wall_off_ms == 1_700_000_000_000i64
+        assert rt.eng.tz_off_ms == 3_600_000i64
+        assert rt.eng.tz_steps.len() == 1u64
         assert rt.resolve_local_qml(0u32, "Taskbar") is .None
         assert rt.font_eng.cached_image_count() == 0u64
         assert rt.hot_reload_count == 1u64

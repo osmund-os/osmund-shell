@@ -830,6 +830,7 @@ pub fn LayoutEngine.compute_with(
         nodes[ni].computed_visible = vis
         if !vis { continue }
         le.shown.push(entry.node_id)
+        nodes[ni].rank = le.shown.len().to_u32()
         let eff_op = entry.parent_opacity * nodes[ni].opacity
         nodes[ni].eff_opacity = eff_op
         nodes[ni].has_clip = entry.has_clip

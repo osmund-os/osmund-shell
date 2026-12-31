@@ -3245,3 +3245,39 @@ test "layouts with short lists place everything where a full search does" {
         assert a.eng.layout_dirty && a.eng.damage_dirty
     }
 }
+
+test "a press goes to what lies in front in the window touched, however new what is behind it" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { id: root; property int n: 1; property string got: ''; PanelWindow { id: page; implicitWidth: 200; implicitHeight: 200; anchors.top: true; anchors.left: true; exclusiveZone: -1; Column { Repeater { model: root.n; MouseArea { required property int index; width: 200; height: 50; onClicked: root.got += 'icon' + index + ' ' } } } Flickable { id: list; visible: root.n < 9; width: 200; height: 200; contentHeight: 900; MouseArea { width: 200; height: 100; onClicked: root.got += 'panel ' } } Rectangle { width: 10; height: 10; z: 5; MouseArea { anchors.fill: parent; onClicked: root.got += 'z ' } } MouseArea { y: 100; width: 10; height: 10; onClicked: root.got += 'last ' } } PanelWindow { id: over; implicitWidth: 200; implicitHeight: 200; anchors.top: true; anchors.left: true; exclusiveZone: -1; MouseArea { anchors.fill: parent; objectName: 'call'; onClicked: root.got += 'call ' } } }"
+        let rt = ShellRuntime.new(400i32, 300i32)
+        let rid = rt.eng.load_qml_source("front.qml", src)
+        rt.eng.root_node = rid
+        rt.eng.flush_bindings(); rt.eng.expand_repeaters(); rt.eng.sync_loaders()
+        rt.settle_layout()
+        // Made after everything else, and behind the panel all the same
+        rt.eng.set_prop(rid, "n", .Int { v: 4i64 })
+        rt.eng.flush_bindings(); rt.eng.expand_repeaters()
+        rt.settle_layout()
+        let page = rt.eng.nodes[rid.to_u64()].id_map.get_view("page") ?? 0u32
+        let over = rt.eng.nodes[rid.to_u64()].id_map.get_view("over") ?? 0u32
+        let taps: [(u32, i32, i32, str); 5] = [(page, 100i32, 70i32, "panel "), (page, 5i32, 5i32, "z "), (page, 5i32, 105i32, "last "), (over, 100i32, 70i32, "call "), (page, 100i32, 160i32, "icon3 ")]
+        for (win, x, y, want) in taps {
+            rt.eng.set_prop(rid, "got", .Str { v: "" })
+            rt.eng.pointer_window = win
+            rt.eng.dispatch_pointer_button(x, y, 272u32, true)
+            rt.eng.dispatch_pointer_button(x, y, 272u32, false)
+            std.test.assert_eq("a press at $x,$y", osmund_shell.value.to_string(rt.eng.get_prop(rid, "got")), want)
+        }
+        // The list in front scrolls, not something newer behind it
+        rt.eng.pointer_window = page
+        rt.eng.dispatch_wheel(100i32, 150i32, 10i32)
+        let list = rt.eng.nodes[rid.to_u64()].id_map.get_view("list") ?? 0u32
+        assert osmund_shell.value.to_f64(rt.eng.get_prop(list, "contentY")) > 0.0
+        // An assistant's press goes to the item it named, though the mouse was last in another window
+        rt.ai_mcp_enabled = true
+        rt.eng.set_prop(rid, "got", .Str { v: "" })
+        let _ = rt.handle_ipc_line("AI_CLICK\tcall")
+        std.test.assert_eq("an assistant's press", osmund_shell.value.to_string(rt.eng.get_prop(rid, "got")), "call ")
+        assert rt.eng.pointer_window == page
+    }
+}

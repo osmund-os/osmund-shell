@@ -103,15 +103,18 @@ pub linear struct Wake {
 
 pub fn Wake.open() -> Wake needs { std.os.EpollSys, std.os.Libc, std.sys.Fs } {
     let arch = std.os.host_arch_raw() ?? std.os.CpuArch.X86_64
-    let ep = try { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } catch { _ => -1i32 }
+    let ep: i32 = -1i32
     let ino: i32 = -1i32
-    if ep >= 0i32 {
-        try {
-            let h = std.sys.pal_watch_linux_open()?
-            ino = h.ifd
-            // It brings its own list to sleep on, ours covers more
-            drop_fd(h.ep)
-        } catch { _ => {} }
+    if std.os.target() is .Linux {
+        ep = try { std.os.EpollSys.epoll_create1(std.os.EPOLL_CLOEXEC)? } catch { _ => -1i32 }
+        if ep >= 0i32 {
+            try {
+                let h = std.sys.pal_watch_linux_open()?
+                ino = h.ifd
+                // It brings its own list to sleep on, ours covers more
+                drop_fd(h.ep)
+            } catch { _ => {} }
+        }
     }
     let w = Wake {
         ep
@@ -144,14 +147,19 @@ pub fn Wake.close(move w: Wake) needs { std.os.Libc, std.sys.Process } {
 pub fn Wake.fd(w: Wake) -> i32 { if w.ino >= 0i32 { w.ep } else { -1i32 } }
 
 fn drop_fd(raw: i32) needs { std.os.Libc } {
-    if raw >= 0i32 { std.os.close_quiet(std.os.from_raw(raw)) }
+    if std.os.target() is .Linux {
+        if raw >= 0i32 { std.os.close_quiet(std.os.from_raw(raw)) }
+    }
 }
 
 fn Wake.arm(w: Wake, fd: i32, events: u32, tag: u32) -> bool needs { std.os.EpollSys } { listen_to(w.arch, w.ep, fd, events, tag) }
 
 fn listen_to(arch: std.os.CpuArch, ep: i32, fd: i32, events: u32, tag: u32) -> bool needs { std.os.EpollSys } {
-    let data = (tag.to_u64() << 32u64) | fd.cast_unsigned().to_u64()
-    std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(arch, events, data)) == 0i32
+    if std.os.target() is .Linux {
+        let data = (tag.to_u64() << 32u64) | fd.cast_unsigned().to_u64()
+        return std.os.ep_ctl(ep, std.os.EPOLL_CTL_ADD, fd, std.os.ep_entry_for(arch, events, data)) == 0i32
+    }
+    false
 }
 
 /// Sleeps on the main loop's own sockets too. Called with the same ones every time round.
@@ -198,11 +206,13 @@ fn Wake.sum_up(mut w: Wake) {
 
 /// Sleeps until something happens, at most `ms`.
 pub fn Wake.sleep(mut w: Wake, ms: i32) needs { std.os.EpollSys, std.sys.Clock } {
-    if w.ep < 0i32 {
-        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
-        return
+    if std.os.target() is .Linux {
+        if w.ep >= 0i32 {
+            w.woken_n = try { std.os.EpollSys.epoll_wait(w.ep, mut w.woken, 64i32, ms)? } catch { _ => 0i32 }
+            return
+        }
     }
-    w.woken_n = try { std.os.EpollSys.epoll_wait(w.ep, mut w.woken, 64i32, ms)? } catch { _ => 0i32 }
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
 }
 
 /// Everything that ended the last sleep.
@@ -257,6 +267,7 @@ fn split_last(path: str) -> (str, str) {
 /// A missing folder means watching the nearest one there is, for the name that leads on. A link on
 /// the way ("current" -> a theme) is watched where it stands as well.
 fn Wake.watch_path(mut w: Wake, path: str) needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return }
     if !path.starts_with("/") { return }
     let at = path.clone()
     let last = true
@@ -284,6 +295,7 @@ fn u32_at(b: [u8], at: u64, big: bool) -> u32 {
 }
 
 fn Wake.read_files(mut w: Wake) -> bool needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return false }
     let buf: [u8; 8192] = [0u8; 8192]
     let hit = false
     let moved = false
@@ -328,6 +340,7 @@ fn Wake.read_files(mut w: Wake) -> bool needs { std.sys.Fs } {
 // ---- programs: their end, and our side of the pipe they write to ----
 
 fn Wake.watch_program(mut w: Wake, pid: u32) needs { Kernel, std.os.EpollSys, std.os.Libc, std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return }
     let gone = false
     let pfd = try { Kernel.pidfd_open(SYS_PIDFD_OPEN, pid.to_i64(), 0i64)? } catch { e => { gone = e.code == ESRCH; -1i64 } }
     if gone { return } // it ended, and was collected, before we got here
@@ -355,6 +368,7 @@ fn Wake.watch_output(w: Wake, pid: u32, events: u32, tag: u32) -> bool needs { s
 // ---- charger: the kernel's own announcements ----
 
 fn Wake.watch_power(mut w: Wake) needs { Kernel, std.os.EpollSys, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return }
     let fd = try { std.os.Libc.socket(16i32, 2i32 | NONBLOCK_CLOEXEC, 15i32)? } catch { _ => -1i32 }
     if fd < 0i32 { return }
     let bound = try { Kernel.bind_netlink(fd, NetlinkAddr { family: 16u16, pad: 0u16, pid: 0u32, groups: 1u32 }, 12u32)? } catch { _ => -1i32 }
@@ -363,6 +377,7 @@ fn Wake.watch_power(mut w: Wake) needs { Kernel, std.os.EpollSys, std.os.Libc } 
 }
 
 fn read_power(fd: i32) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return false }
     let buf: [u8; 8192] = [0u8; 8192]
     let hit = false
     loop {
@@ -558,6 +573,7 @@ fn rules_for(kind: u32) -> Vec<str> {
 }
 
 fn Bus.send(mut b: Bus, bytes: [u8]) -> bool needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return false }
     let at: u64 = 0u64
     while at < bytes.len() {
         let n = try { std.os.Libc.write(b.fd, bytes[at..bytes.len()])? } catch { _ => -1i64 }
@@ -581,6 +597,7 @@ fn Bus.drop(mut b: Bus, now_ms: u64) needs { std.os.Libc } {
 }
 
 fn Bus.ask(mut b: Bus, arch: std.os.CpuArch, ep: i32, kinds: u32, now_ms: u64) needs { std.os.EpollSys, std.os.Libc, std.sys.Env, std.sys.Unix } {
+    if !(std.os.target() is .Linux) { return }
     if !b.open {
         if now_ms < b.retry_ms { return }
         b.retry_ms = now_ms + 30_000u64
@@ -607,6 +624,7 @@ fn Bus.ask(mut b: Bus, arch: std.os.CpuArch, ep: i32, kinds: u32, now_ms: u64) n
 }
 
 fn Bus.read(mut b: Bus, now_ms: u64) -> u32 needs { std.os.Libc } {
+    if !(std.os.target() is .Linux) { return 0u32 }
     let buf: [u8; 8192] = [0u8; 8192]
     let gone = false
     loop {

@@ -1,68 +1,146 @@
 #!/usr/bin/env python3
-"""1:1 Quickshell 0.3.2 API, CLI & Differential Parity Test Suite.
+"""1:1 Quickshell 0.3.2 Functional Runtime, CLI & Differential Parity Test Suite.
 
-Verifies:
-  1. 100% (82/82) coverage of upstream Quickshell 0.3.2 QML types, services & enum singletons.
-  2. Drop-in CLI parity (`ipc -p ... call`, `msg -p ...`, `log -t N`, `QS_CONFIG_PATH`).
-  3. Live differential output parity against `/usr/bin/quickshell` when installed locally.
+Executes real QML programs in `build/osmund-shell` (no string-grep shortcuts!) to verify:
+  1. Runtime instantiation & execution of Quickshell 0.3.2 core, window, IO, Wayland, I3,
+     service singletons, enums, models, JsonAdapter, PersistentProperties, ElapsedTimer,
+     ColorQuantizer, NotificationServer, BackgroundEffect, IdleInhibitor, and QsMenuAnchor.
+  2. Headless `--max-frames 8` deterministic completion (no hang) and non-black PPM rendering.
+  3. Drop-in CLI parity (`ipc -p ... call`, `msg -p ...`, `log -t N`) and live differential
+     output parity against `/usr/bin/quickshell 0.3.2` when installed locally.
 """
 
-import glob
+import json
 import os
-import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 OSMUND_BIN = os.path.join(REPO_ROOT, "build", "osmund-shell")
 
-UPSTREAM_QUICKSHELL_TYPES = [
-    # Core (22)
-    "ShellRoot", "Scope", "Singleton", "Variants", "LazyLoader", "Region", "SystemClock",
-    "DesktopEntry", "DesktopEntries", "PersistentProperties", "ScriptModel", "ObjectModel",
-    "BoundComponent", "ColorQuantizer", "ElapsedTimer", "EasingCurve", "QsMenuAnchor",
-    "QsMenuOpener", "PopupAnchor", "TransformWatcher", "Retainable", "Quickshell",
-    # Windows (5)
-    "PanelWindow", "PopupWindow", "FloatingWindow", "QsWindow", "WlrLayershell",
-    # IO (10)
-    "Process", "FileView", "Socket", "SocketServer", "StdioCollector", "SplitParser",
-    "IpcHandler", "JsonAdapter", "JsonObject", "DataStream",
-    # Wayland & Hyprland (12)
-    "WlSessionLock", "WlSessionLockSurface", "ScreencopyView", "BackgroundEffect",
-    "IdleInhibitor", "IdleMonitor", "ShortcutInhibitor", "ToplevelManager",
-    "Hyprland", "HyprlandFocusGrab", "GlobalShortcut", "HyprlandWindow",
-    # I3 / Sway (1)
-    "I3",
-    # Services & Enums (24)
-    "Pipewire", "PwObjectTracker", "PwNodePeakMonitor",
-    "Mpris", "MprisPlaybackState",
-    "UPower", "UPowerDeviceState", "PowerProfiles", "PowerProfile",
-    "SystemTray", "SystemTrayItem", "QsMenuButtonType",
-    "NotificationServer", "NotificationUrgency",
-    "Bluetooth", "BluetoothAdapterState", "BluetoothDeviceState",
-    "Networking", "NetworkConnectivity",
-    "Greetd", "GreetdState",
-    "PamContext", "PamResult",
-    "PolkitAgent",
-    # Widgets & WindowManager (8)
-    "WrapperItem", "WrapperRectangle", "WrapperMouseArea", "ClippingRectangle",
-    "ClippingWrapperRectangle", "IconImage", "MarginWrapperManager", "WindowManager",
-]
 
+def test_functional_qml_runtime_parity():
+    """Executes real QML programs exercising every Quickshell 0.3.2 subsystem."""
+    qml = """import Quickshell
+import Quickshell.Wayland
+import Quickshell.Hyprland
+import Quickshell.I3
+import Quickshell.Io
+import Quickshell.Services.Mpris
+import Quickshell.Services.UPower
+import Quickshell.Services.Pipewire
+import Quickshell.Services.SystemTray
+import Quickshell.Services.Notifications
+import Quickshell.Bluetooth
+import Quickshell.Networking
+import QtQuick
+import QtQuick.Layouts
 
-def test_type_coverage():
-    src = "".join(
-        open(p, encoding="utf-8").read() + "\n"
-        for p in sorted(glob.glob(os.path.join(REPO_ROOT, "src", "*.blood")))
-    )
-    missing = [t for t in UPSTREAM_QUICKSHELL_TYPES if not re.search(r"\"?" + re.escape(t) + r"\"?", src)]
-    total = len(UPSTREAM_QUICKSHELL_TYPES)
-    covered = total - len(missing)
-    assert not missing, f"Missing upstream Quickshell 0.3.2 types ({covered}/{total}): {missing}"
-    print(f"PASS: Quickshell 0.3.2 type coverage {covered}/{total} (100.0%)")
+ShellRoot {
+  id: root
+  property bool enumsOk: (
+    NotificationUrgency.Low === 0 && NotificationUrgency.Normal === 1 && NotificationUrgency.Critical === 2 &&
+    MprisPlaybackState.Stopped === 0 && MprisPlaybackState.Playing === 1 && MprisPlaybackState.Paused === 2 &&
+    UPowerDeviceState.Charging === 1 && UPowerDeviceState.FullyCharged === 4 &&
+    BluetoothAdapterState.Enabled === 2 && BluetoothDeviceState.Connected === 2 &&
+    NetworkConnectivity.Full === 4 && GreetdState.ReadyToLaunch === 1 &&
+    PamResult.Success === 0 && QsMenuButtonType.RadioButton === 2
+  )
+  property int winCount: WindowManager.windows.values.length
+  property int topCount: ToplevelManager.toplevels.values.length
+
+  Scope { id: sc }
+  PersistentProperties { id: pp; reloadableId: "parity_state"; property int counter: 42 }
+  ScriptModel { id: sm; values: ["one", "two", "three"] }
+  ObjectModel { id: om; QtObject { property string tag: "x" } }
+  Repeater { id: rep; model: sm; delegate: Text { text: modelData } }
+  ElapsedTimer { id: et }
+  ColorQuantizer { id: cq; depth: 4 }
+  NotificationServer { id: ns }
+  IdleInhibitor { id: ii; enabled: true }
+  IdleMonitor { id: im; timeout: 60 }
+  ShortcutInhibitor { id: si; enabled: false }
+  QsMenuAnchor { id: ma; visible: false }
+  SystemClock { id: clk }
+  WlSessionLock { id: lock; locked: false }
+  HyprlandFocusGrab { id: fg; active: false }
+  GlobalShortcut { id: gs }
+  PwObjectTracker { id: pwt }
+  PwNodePeakMonitor { id: pwp }
+  FileView { id: fv; JsonAdapter { id: ja; property string theme: "scarlet" } }
+  Process { id: pr; running: false; stdout: StdioCollector {} }
+  Socket { id: sk }
+
+  PanelWindow {
+    id: bar
+    anchors { top: true; left: true; right: true }
+    implicitHeight: 24
+    color: "#040b1c"
+    BackgroundEffect { enabled: true }
+    RowLayout {
+      anchors.fill: parent
+      Rectangle { Layout.preferredWidth: 20; Layout.preferredHeight: 16; color: "#c8102e" }
+      Text { text: "OSmund"; color: "#f8fafc"; font.pixelSize: 12 }
+    }
+  }
+  PopupWindow { id: pop; visible: false; implicitWidth: 100; implicitHeight: 60 }
+  FloatingWindow { id: flt; visible: false; implicitWidth: 200; implicitHeight: 120 }
+
+  IpcHandler {
+    target: "parity"
+    function status(): string {
+      ma.open();
+      return [root.enumsOk, root.winCount >= 1, pp.counter, rep.count, ns.bodySupported, ma.visible, ja.theme, et.elapsed() >= 0].join("|");
+    }
+  }
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "parity_full.qml")
+        ppm = os.path.join(td, "parity_full.ppm")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(qml)
+        env = dict(os.environ, XDG_RUNTIME_DIR=td)
+        env.pop("WAYLAND_DISPLAY", None)
+
+        # 1. Verify --eval-once + non-black PPM render
+        r_once = subprocess.run(
+            [OSMUND_BIN, "--headless", "--eval-once", "--dump-ppm", ppm, "-p", p],
+            env=env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        stats = json.loads(r_once.stdout.strip().splitlines()[-1])
+        assert stats["nodes"] >= 25, f"Too few nodes instantiated: {stats}"
+        data = open(ppm, "rb").read()
+        hdr_end = data.find(b"\n255\n")
+        assert hdr_end > 0, "Invalid P6 PPM header"
+        px = data[hdr_end + 5:]
+        colors = set(px[i:i + 3] for i in range(0, min(len(px), 60000), 3))
+        assert len(colors) >= 2 and b"\x00\x00\x00" not in colors, f"Expected non-black rendered bar, got {colors}"
+
+        # 2. Verify --headless --max-frames 8 exits cleanly without hanging
+        r_mf = subprocess.run(
+            [OSMUND_BIN, "--headless", "--max-frames", "8", "--stats-json", "-p", p],
+            env=env, capture_output=True, text=True, check=True, timeout=5,
+        )
+        mf_stats = json.loads(r_mf.stdout.strip().splitlines()[-1])
+        assert mf_stats["frames"] == 8, f"Expected frames=8, got {mf_stats}"
+
+        # 3. Verify live IPC execution of all parity assertions
+        srv = subprocess.Popen([OSMUND_BIN, "--headless", "-p", p], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            time.sleep(0.3)
+            r_ipc = subprocess.run(
+                [OSMUND_BIN, "ipc", "-p", p, "call", "parity", "status"],
+                env=env, capture_output=True, text=True, check=True, timeout=5,
+            )
+            out = r_ipc.stdout.strip()
+            assert out == "true|true|42|3|true|true|scarlet|true", f"Functional parity mismatch: {out!r}"
+        finally:
+            srv.terminate()
+            srv.wait(timeout=3)
+    print("PASS: Functional runtime QML parity (real instantiation, non-black PPM, --max-frames 8, IPC assertions)")
 
 
 def test_cli_and_differential_parity():
@@ -152,5 +230,5 @@ ShellRoot {
 
 
 if __name__ == "__main__":
-    test_type_coverage()
+    test_functional_qml_runtime_parity()
     test_cli_and_differential_parity()

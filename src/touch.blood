@@ -62,8 +62,10 @@ pub fn TouchInput.disabled() -> TouchInput {
 pub fn TouchInput.raw_fd(t: TouchInput) -> i32 { t.raw }
 
 pub fn TouchInput.close(move t: TouchInput) needs { std.os.Libc } {
-    if t.raw >= 0i32 {
-        std.os.close_quiet(std.os.from_raw(t.raw))
+    if std.os.target() is .Linux {
+        if t.raw >= 0i32 {
+            std.os.close_quiet(std.os.from_raw(t.raw))
+        }
     }
 }
 
@@ -116,6 +118,7 @@ priv fn is_touch_device(idx: i32) -> bool needs { std.sys.Fs } {
 
 /// Opens the first Linux touchscreen `/dev/input/event*` non-blocking. Returns disabled on failure.
 pub fn TouchInput.open(divisor: i32, width: i32, height: i32, rotate: i32) -> TouchInput needs { std.sys.Fs, std.os.Libc } {
+    if !(std.os.target() is .Linux) { return TouchInput.disabled() }
     let div = if divisor < 1i32 { 1i32 } else { divisor }
     let rot = ((rotate % 360i32) + 360i32) % 360i32
     for idx in 0..16i32 {
@@ -220,6 +223,7 @@ pub fn TouchInput.feed_bytes(mut t: TouchInput, chunk: [u8], mut out: Vec<TouchE
 /// Drains any pending evdev events without blocking.
 pub fn TouchInput.poll(mut t: TouchInput) -> Vec<TouchEvent> needs { std.os.Libc } {
     let out: Vec<TouchEvent> = Vec.new()
+    if !(std.os.target() is .Linux) { return out }
     if t.raw < 0i32 { return move out }
     let buf: [u8; 384] = [0u8; 384]
     for _iter in 0..8i32 {

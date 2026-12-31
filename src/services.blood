@@ -238,6 +238,8 @@ pub fn read_battery_info() -> BatteryInfo needs { std.sys.Fs } {
             let st_code: i64 = if st_s == "Charging" { 1i64 }
                 else if st_s == "Discharging" { 2i64 }
                 else if st_s == "Full" { 4i64 }
+                // Plugged in and held where it is: as good as full near the top, waiting to be charged below
+                else if st_s == "Not charging" { if pct >= 0.95 { 4i64 } else { 5i64 } }
                 else { 0i64 }
             return BatteryInfo { present: true, percentage: pct, state: st_code, status_str: move st_s }
         } catch { _ => {} }

@@ -457,8 +457,19 @@ pub fn draw_text(
 }
 
 /// The place an item draws in, in points: its box, and for text that is too long for it where the letters go.
-priv fn reach_of(n: osmund_shell.reactive.SceneNode) -> osmund_shell.layout.Rect {
+priv fn reach_of(nodes: [osmund_shell.reactive.SceneNode], ni: u64) -> osmund_shell.layout.Rect {
+    let n = nodes[ni]
     let box = osmund_shell.layout.Rect { x: n.abs_x, y: n.abs_y, w: n.comp_w, h: n.comp_h }
+    if n.kind == .Shape {
+        // `transform: Scale {}` makes its picture bigger than its box
+        for c in n.children {
+            let t = c.to_u64()
+            if t >= nodes.len() || nodes[t].kind != .Transform { continue }
+            if nodes[t].scale_x > 1.0 { box.w = std.f64.ceil(box.w.to_f64() * nodes[t].scale_x).to_i32() }
+            if nodes[t].scale_y > 1.0 { box.h = std.f64.ceil(box.h.to_f64() * nodes[t].scale_y).to_i32() }
+        }
+        return box
+    }
     if n.kind != .Text && n.kind != .TextInput { return box }
     let w = std.f64.ceil(n.implicit_w).to_i32()
     let h = std.f64.ceil(n.implicit_h).to_i32()
@@ -476,7 +487,7 @@ priv fn reach_of(n: osmund_shell.reactive.SceneNode) -> osmund_shell.layout.Rect
 /// Where an item ends up in its window, scales included.
 priv fn shown_box(nodes: [osmund_shell.reactive.SceneNode], ni: u64, ox: i32, oy: i32) -> osmund_shell.layout.Rect {
     let n = nodes[ni]
-    let at = reach_of(n)
+    let at = reach_of(nodes, ni)
     let by = n.turned_by.to_u64()
     if by < nodes.len() {
         // Turned, it stays as far from the point it turns around as it was, whatever the angle
@@ -1027,8 +1038,8 @@ priv fn paint_items(
         let cw = osmund_shell.layout.at_scale(n.abs_x - origin_x + n.comp_w, s) - lx
         let ch = osmund_shell.layout.at_scale(n.abs_y - origin_y + n.comp_h, s) - ly
         let nr = osmund_shell.layout.Rect { x: lx, y: ly, w: cw, h: ch }
-        if n.kind == .Text || n.kind == .TextInput {
-            let to_draw = reach_of(n)
+        if n.kind == .Text || n.kind == .TextInput || n.kind == .Shape {
+            let to_draw = reach_of(nodes, ni)
             nr.x = osmund_shell.layout.at_scale(to_draw.x - origin_x, s)
             nr.y = osmund_shell.layout.at_scale(to_draw.y - origin_y, s)
             nr.w = osmund_shell.layout.at_scale(to_draw.x - origin_x + to_draw.w, s) - nr.x
@@ -1214,8 +1225,9 @@ priv fn paint_item(
         .Shape => {
             let up = n.parent.to_u64()
             if cw <= 0i32 || ch <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { return 0u64 }
-            let sw = std.num.min(cw, 4096i32)
-            let sh = std.num.min(ch, 4096i32)
+            let whole = reach_of(nodes, nid.to_u64())
+            let sw = std.num.min(std.num.max(cw, osmund_shell.layout.at_scale(whole.w, s)), 4096i32)
+            let sh = std.num.min(std.num.max(ch, osmund_shell.layout.at_scale(whole.h, s)), 4096i32)
             let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
             c2d.sx = sf
             c2d.sy = sf
@@ -1596,6 +1608,26 @@ test "round corners filled in runs are the circle to the pixel" {
                     want = blend_pixel(want, 0xFFFFFFFFu32, (0xC0u32 * (outer - core) + 127u32) / 255u32)
                     std.test.assert_eq("radius $radius border $border at $x,$y", fb[((y + 2i32) * 90i32 + x + 3i32).to_u64()] & 0xFFFFFFu32, want & 0xFFFFFFu32)
                 }
+            }
+        }
+    }
+}
+
+test "a Shape made bigger by a transform is drawn whole" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { PanelWindow { implicitWidth: 60; implicitHeight: 60; color: '#000000'; Item { width: 40; height: 40; Shape { width: 20; height: 20; transform: Scale { xScale: 2; yScale: 2 } ShapePath { fillColor: '#ff0000'; strokeColor: 'transparent'; PathSvg { path: 'M0 0h20v20h-20z' } } } } } }"
+        let eng = osmund_shell.reactive.Engine.new()
+        let rid = eng.load_qml_source("bigger.qml", src)
+        let le = osmund_shell.layout.LayoutEngine.new()
+        le.compute(mut eng.nodes, rid, 60i32, 60i32)
+        let fonts = osmund_shell.font.FontEngine.new()
+        for s in [120i32, 360i32] {
+            let w = osmund_shell.layout.at_scale(60i32, s)
+            let ren = Renderer.new(w, w)
+            let _ = ren.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, true, 0i32, 0i32, s, mut fonts, eng.canvases)
+            for (at, want) in [(5i32, 0xFFFF0000u32), (36i32, 0xFFFF0000u32), (44i32, 0xFF000000u32)] {
+                let p = osmund_shell.layout.at_scale(at, s)
+                std.test.assert_eq("at $at, scale $s", ren.fb[(p * w + p).to_u64()], want)
             }
         }
     }

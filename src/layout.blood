@@ -78,13 +78,14 @@ pub struct Kinds {
     pub popups: Vec<u32>
     pub canvases: Vec<u32>
     pub pictures: Vec<u32>
+    pub clocks: Vec<u32>
 }
 
 pub fn Kinds.new() -> Kinds {
     Kinds {
         texts: Vec.with_capacity(64u64), sized: Vec.with_capacity(64u64), pointed: Vec.with_capacity(64u64)
         windows: Vec.with_capacity(16u64), popups: Vec.with_capacity(16u64), canvases: Vec.with_capacity(16u64)
-        pictures: Vec.with_capacity(16u64)
+        pictures: Vec.with_capacity(16u64), clocks: Vec.with_capacity(4u64)
     }
 }
 
@@ -96,6 +97,7 @@ pub fn Kinds.sort(mut k: Kinds, nodes: [osmund_shell.reactive.SceneNode]) {
     k.popups.clear()
     k.canvases.clear()
     k.pictures.clear()
+    k.clocks.clear()
     for i in 0..nodes.len() {
         if !nodes[i].alive { continue }
         let id = i.to_u32()
@@ -110,6 +112,7 @@ pub fn Kinds.sort(mut k: Kinds, nodes: [osmund_shell.reactive.SceneNode]) {
             .PopupWindow => { k.windows.push(id); k.popups.push(id) }
             .Canvas => k.canvases.push(id)
             .Image => k.pictures.push(id)
+            .SystemClock => k.clocks.push(id)
             _ => {}
         }
     }
@@ -741,7 +744,7 @@ pub fn LayoutEngine.compute(
     vp_w: i32,
     vp_h: i32,
 ) {
-    let kinds = std.mem.replace(mut le.own, Kinds { texts: Vec.new(), sized: Vec.new(), pointed: Vec.new(), windows: Vec.new(), popups: Vec.new(), canvases: Vec.new(), pictures: Vec.new() })
+    let kinds = std.mem.replace(mut le.own, Kinds { texts: Vec.new(), sized: Vec.new(), pointed: Vec.new(), windows: Vec.new(), popups: Vec.new(), canvases: Vec.new(), pictures: Vec.new(), clocks: Vec.new() })
     kinds.sort(nodes)
     le.compute_with(mut nodes, kinds, 0u64, root_id, vp_w, vp_h)
     le.own = move kinds

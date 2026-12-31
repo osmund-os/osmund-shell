@@ -576,6 +576,10 @@ pub fn Canvas2D.add_svg_path(mut c: Canvas2D, d: str) {
     let cmd: u8 = 0u8
     let start_x: f64 = 0.0
     let start_y: f64 = 0.0
+    // Where the curve before was heading: S and T go on from there, turned round its end
+    let ctl_x: f64 = 0.0
+    let ctl_y: f64 = 0.0
+    let after: u8 = 0u8
 
     while pos < bytes.len() {
         while pos < bytes.len() && is_ws_or_comma(bytes[pos]) { pos += 1u64 }
@@ -584,6 +588,35 @@ pub fn Canvas2D.add_svg_path(mut c: Canvas2D, d: str) {
         if (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
             cmd = b
             pos += 1u64
+        }
+        let cubic = cmd == 67u8 || cmd == 99u8 || cmd == 83u8 || cmd == 115u8
+        let quad = cmd == 81u8 || cmd == 113u8 || cmd == 84u8 || cmd == 116u8
+        if (after == 1u8 && !cubic) || (after == 2u8 && !quad) { after = 0u8 }
+        if cmd == 83u8 || cmd == 115u8 { // S / s
+            let .Some(p1) = parse_svg_num(bytes, pos) else { break }
+            let .Some(p2) = parse_svg_num(bytes, p1.1) else { break }
+            let .Some(p3) = parse_svg_num(bytes, p2.1) else { break }
+            let .Some(p4) = parse_svg_num(bytes, p3.1) else { break }
+            pos = p4.1
+            let bx = if cmd == 115u8 { c.cur_x } else { 0.0 }
+            let by = if cmd == 115u8 { c.cur_y } else { 0.0 }
+            let hx = if after == 1u8 { 2.0 * c.cur_x - ctl_x } else { c.cur_x }
+            let hy = if after == 1u8 { 2.0 * c.cur_y - ctl_y } else { c.cur_y }
+            ctl_x = bx + p1.0; ctl_y = by + p2.0; after = 1u8
+            c.cubic_to(hx, hy, ctl_x, ctl_y, bx + p3.0, by + p4.0)
+            continue
+        }
+        if cmd == 84u8 || cmd == 116u8 { // T / t
+            let .Some(p1) = parse_svg_num(bytes, pos) else { break }
+            let .Some(p2) = parse_svg_num(bytes, p1.1) else { break }
+            pos = p2.1
+            let bx = if cmd == 116u8 { c.cur_x } else { 0.0 }
+            let by = if cmd == 116u8 { c.cur_y } else { 0.0 }
+            ctl_x = if after == 2u8 { 2.0 * c.cur_x - ctl_x } else { c.cur_x }
+            ctl_y = if after == 2u8 { 2.0 * c.cur_y - ctl_y } else { c.cur_y }
+            after = 2u8
+            c.quad_to(ctl_x, ctl_y, bx + p1.0, by + p2.0)
+            continue
         }
         if cmd == 90u8 || cmd == 122u8 { // Z / z
             c.close_path()
@@ -635,7 +668,8 @@ pub fn Canvas2D.add_svg_path(mut c: Canvas2D, d: str) {
             let rel = cmd == 113u8
             let bx = if rel { c.cur_x } else { 0.0 }
             let by = if rel { c.cur_y } else { 0.0 }
-            c.quad_to(bx + p1.0, by + p2.0, bx + p3.0, by + p4.0)
+            ctl_x = bx + p1.0; ctl_y = by + p2.0; after = 2u8
+            c.quad_to(ctl_x, ctl_y, bx + p3.0, by + p4.0)
             continue
         }
         if cmd == 67u8 || cmd == 99u8 { // C / c
@@ -649,7 +683,8 @@ pub fn Canvas2D.add_svg_path(mut c: Canvas2D, d: str) {
             let rel = cmd == 99u8
             let bx = if rel { c.cur_x } else { 0.0 }
             let by = if rel { c.cur_y } else { 0.0 }
-            c.cubic_to(bx + p1.0, by + p2.0, bx + p3.0, by + p4.0, bx + p5.0, by + p6.0)
+            ctl_x = bx + p3.0; ctl_y = by + p4.0; after = 1u8
+            c.cubic_to(bx + p1.0, by + p2.0, ctl_x, ctl_y, bx + p5.0, by + p6.0)
             continue
         }
         if cmd == 65u8 || cmd == 97u8 { // A / a
@@ -903,4 +938,24 @@ test "icons with round joins look as they always did" {
         }
     }
     std.test.assert_eq("picture", sum, 8195252678224943956u64)
+}
+
+test "curves that go on smoothly are the ones written out" {
+    let pairs: [(str, str); 3] = [
+        ("M2 12s3-6 9-6 9 6 9 6", "M2 12C2 12 5 6 11 6C17 6 20 12 20 12"),
+        ("M2 12q3-6 6 0t6 0 6 0", "M2 12Q5 6 8 12Q11 18 14 12Q17 6 20 12"),
+        ("M2 4L6 9S9 2 12 9", "M2 4L6 9C6 9 9 2 12 9")]
+    for (short, long) in pairs {
+        let pics: Vec<Vec<u32>> = Vec.new()
+        for d in [short.clone(), long.clone()] {
+            let c = Canvas2D.new(24i32, 24i32)
+            c.stroke_argb = 0xFFFFFFFFu32
+            c.line_width = 1.5
+            c.begin_path()
+            c.add_svg_path(d)
+            c.stroke()
+            pics.push(c.pixels.clone())
+        }
+        std.test.assert_eq(short, pics[0u64] == pics[1u64], true)
+    }
 }

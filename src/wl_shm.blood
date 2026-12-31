@@ -42,7 +42,7 @@ struct Buffer {
     h: i32
     busy: bool
     /// What has changed on screen since this one was last filled
-    owed: osmund_shell.layout.Rect
+    owed: osmund_shell.layout.Region
 }
 
 struct Window {
@@ -691,11 +691,11 @@ fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Ke
     // ARGB8888, colours already multiplied by alpha
     c.ask(pool, 0u32, [id, 0u32, w.to_u32(), h.to_u32(), w.to_u32() * 4u32, 0u32])
     c.ask(pool, 1u32, [])
-    .Some(Buffer { id, fd, w, h, busy: false, owed: osmund_shell.layout.Rect { x: 0i32, y: 0i32, w, h } })
+    .Some(Buffer { id, fd, w, h, busy: false, owed: osmund_shell.layout.Region.of(osmund_shell.layout.Rect { x: 0i32, y: 0i32, w, h }) })
 }
 
 /// Shows a window's new picture. Only what changed is copied.
-pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale: i32, changed: osmund_shell.layout.Rect) -> bool needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
+pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale: i32, changed: osmund_shell.layout.Region) -> bool needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
     let i = 0u64
     while i < c.windows.len() && c.windows[i].id != id { i += 1u64 }
     if i >= c.windows.len() || w <= 0i32 || h <= 0i32 || pixels.len() < w.to_u64() * h.to_u64() { return false }
@@ -713,9 +713,9 @@ pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale:
     let pts_w = std.num.min(c.windows[i].w, (bw * 120i32 + scale / 2i32) / scale)
     let pts_h = std.num.min(c.windows[i].h, (bh * 120i32 + scale / 2i32) / scale)
     let full = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: bw, h: bh }
-    let fresh = osmund_shell.layout.Rect.intersect(changed, full)
+    let fresh = changed.within(full)
     for b in 0..c.windows[i].buffers.len() {
-        c.windows[i].buffers[b].owed = osmund_shell.layout.Rect.union_rect(c.windows[i].buffers[b].owed, fresh)
+        c.windows[i].buffers[b].owed.join(fresh)
     }
     let pick = c.free_buffer(i, bw, bh)
     tries = 0u32
@@ -727,28 +727,39 @@ pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale:
         pick = c.free_buffer(i, bw, bh)
     }
     let .Some(b) = pick else { return false }
-    let owed = osmund_shell.layout.Rect.intersect(c.windows[i].buffers[b].owed, full)
+    let owed = c.windows[i].buffers[b].owed.within(full)
     let fd = c.windows[i].buffers[b].fd
-    let whole = owed.w == bw && bw == w
     let copied = try {
-        if whole {
-            let from = (owed.y * w).to_u64()
-            let count = (owed.h * w).to_u64()
-            let _ = Kernel.put_pixels(c.nr.pwrite, fd, pixels[from..(from + count)], (count * 4u64).to_i64(), (from * 4u64).to_i64())?
-        } else {
-            for y in owed.y..(owed.y + owed.h) {
-                let from = (y * w + owed.x).to_u64()
-                let _ = Kernel.put_pixels(c.nr.pwrite, fd, pixels[from..(from + owed.w.to_u64())], (owed.w * 4i32).to_i64(), ((y * bw + owed.x) * 4i32).to_i64())?
+        for o in owed.boxes {
+            // One long write beats many short ones, even with some more in it
+            if bw == w && o.w * 3i32 >= bw {
+                let from = (o.y * w).to_u64()
+                let count = (o.h * w).to_u64()
+                let _ = Kernel.put_pixels(c.nr.pwrite, fd, pixels[from..(from + count)], (count * 4u64).to_i64(), (from * 4u64).to_i64())?
+                continue
+            }
+            for y in o.y..(o.y + o.h) {
+                let from = (y * w + o.x).to_u64()
+                let _ = Kernel.put_pixels(c.nr.pwrite, fd, pixels[from..(from + o.w.to_u64())], (o.w * 4i32).to_i64(), ((y * bw + o.x) * 4i32).to_i64())?
             }
         }
         true
     } catch { _ => false }
     if !copied { return false }
     let surface = c.windows[i].surface
-    // A window with nothing to see through saves the compositor drawing what is behind it
-    if owed.w == bw && owed.h == bh {
+    // A window with nothing to see through saves the compositor drawing what is behind it. A small change
+    // can end that, but only a look at all of it can begin it
+    let whole = owed.boxes.len() == 1u64 && owed.boxes[0u64].w == bw && owed.boxes[0u64].h == bh
+    if whole || c.windows[i].solid {
         let solid = true
-        for p in 0..(bw.to_u64() * std.num.min(bh, h).to_u64()) { if pixels[p] < 0xFF00_0000u32 { solid = false; break } }
+        for o in owed.boxes {
+            for y in o.y..(o.y + o.h) {
+                let from = (y * w + o.x).to_u64()
+                for p in from..(from + o.w.to_u64()) { if pixels[p] < 0xFF00_0000u32 { solid = false; break } }
+                if !solid { break }
+            }
+            if !solid { break }
+        }
         if solid != c.windows[i].solid {
             c.windows[i].solid = solid
             let area = c.new_id()
@@ -758,12 +769,12 @@ pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale:
             c.ask(area, 0u32, [])
         }
     }
-    c.windows[i].buffers[b].owed = osmund_shell.layout.Rect.empty()
+    c.windows[i].buffers[b].owed.boxes.clear()
     c.windows[i].buffers[b].busy = true
     if c.windows[i].view != 0u32 { c.ask(c.windows[i].view, 2u32, [std.num.max(pts_w, 1i32).to_u32(), std.num.max(pts_h, 1i32).to_u32()]) }
     else { c.ask(surface, 8u32, [(scale / 120i32).to_u32()]) }
     c.ask(surface, 1u32, [c.windows[i].buffers[b].id, 0u32, 0u32])
-    c.ask(surface, 9u32, [fresh.x.to_u32(), fresh.y.to_u32(), fresh.w.to_u32(), fresh.h.to_u32()])
+    for f in fresh.boxes { c.ask(surface, 9u32, [f.x.to_u32(), f.y.to_u32(), f.w.to_u32(), f.h.to_u32()]) }
     c.ask(surface, 6u32, [])
     c.flush()
     true

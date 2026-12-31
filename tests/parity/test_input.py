@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A real pointer and keyboard, through a compositor nobody sees: what QML gets, as Quickshell gives it.
 
-Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver; skips without them. `--headless`
+Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver unless OSMUND_SHELL_DISPLAY=direct; skips without them. `--headless`
 has no input at all, so nothing else here notices a click that lands in the wrong place.
 """
 
@@ -83,6 +83,8 @@ def box(env, colour=(200, 16, 46)):
 def run(prog=OSMUND_BIN):
     missing = [t for t in ("osmund-wm", "wlrctl", "wtype", "grim") if not shutil.which(t)]
     if missing:
+        # Where it has to run (CI), a missing tool is a failure, not a pass
+        assert not os.environ.get("OSMUND_REQUIRE_INPUT"), f"real input needs {missing}"
         print("SKIP: real input needs", ", ".join(missing))
         return
     with tempfile.TemporaryDirectory(prefix="osi", dir="/tmp") as tmp:

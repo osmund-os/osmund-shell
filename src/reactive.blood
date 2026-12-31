@@ -3299,9 +3299,9 @@ priv fn ipc_result(v: osmund_shell.value.QmlVal, ty: str) -> str {
 pub fn Engine.qs_call(mut e: Engine, target: str, method: str, args: [str]) -> Option<str> {
     let nid = INVALID_NODE
     for t in e.ipc_targets { if t.target == target { nid = t.node_id; break } }
-    if nid == INVALID_NODE { return .Some("Target not found.") }
+    if nid == INVALID_NODE { return .Some("no such IPC target: $target") }
     let known = e.nodes[nid.to_u64()].methods.contains(method)
-    if !known { return .Some("Function not found.") }
+    if !known { return .Some("$target has no function $method") }
     let types: Vec<str> = Vec.new()
     let ret = ""
     if e.nodes[nid.to_u64()].methods.get_view(method) is .Some(m) {
@@ -3310,13 +3310,12 @@ pub fn Engine.qs_call(mut e: Engine, target: str, method: str, args: [str]) -> O
     }
     let sig = e.ipc_signature(nid, method)
     if args.len() != types.len() {
-        let few = if args.len() < types.len() { "few" } else { "many" }
-        return .Some("Too $few arguments provided (${types.len()} required but ${args.len()} were provided.)\nFunction definition: $sig")
+        return .Some("$method takes ${types.len()} arguments, got ${args.len()}: $sig")
     }
     let vals: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(args.len())
     for i in 0..args.len() {
         let .Some(v) = ipc_arg(args[i], types[i]) else {
-            return .Some("Unable to parse argument ${i + 1u64} as \"${types[i]}\". Provided argument: \"${args[i]}\"\nFunction definition: $sig")
+            return .Some("argument ${i + 1u64} is not of type ${types[i]}: \"${args[i]}\" ($sig)")
         }
         vals.push(move v)
     }
@@ -3330,11 +3329,11 @@ pub fn Engine.qs_prop(mut e: Engine, target: str, prop: str) -> str {
     for i in 0..e.ipc_targets.len() {
         if e.ipc_targets[i].target != target { continue }
         let v = e.get_prop(e.ipc_targets[i].node_id, prop)
-        if v is .Undefined { return "Property not found." }
+        if v is .Undefined { return "$target has no property $prop" }
         if v is .Color { argb } { return ipc_color(argb) }
         return osmund_shell.value.to_string(v)
     }
-    "Target not found."
+    "no such IPC target: $target"
 }
 
 pub fn Engine.qs_show(e: Engine) -> str {

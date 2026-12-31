@@ -32,5 +32,8 @@ for name in filter(None, files):
             bad.append(f"{name}:{n}: stand-in: {line.strip()[:80]}")
 if "c_sources" in (root / "package.blood").read_text():
     bad.append("package.blood: builds C")
+licence = root / "LICENSE"
+if not licence.is_file() or not licence.read_text().startswith("MIT License\n"):
+    bad.append("LICENSE: missing, or not MIT")
 print("\n".join(bad) or f"PASS: 100% Pure Bloodlang ({blood_count} .blood files): 0 Rust, 0 C, 0 unsafe, 0 stand-ins")
 sys.exit(bool(bad))

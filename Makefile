@@ -44,6 +44,7 @@ ci-bench: build build-optz
 
 install: build
 	install -Dm755 $(BIN) $(DESTDIR)$(BINDIR)/osmund-shell
+	install -Dm644 -t $(DESTDIR)$(PREFIX)/share/doc/osmund-shell LICENSE THIRD-PARTY-NOTICES.md
 
 install-dropin: install
 	ln -sf osmund-shell $(DESTDIR)$(BINDIR)/quickshell

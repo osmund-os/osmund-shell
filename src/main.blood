@@ -406,9 +406,9 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
     if socks.len() == 0u64 && !named { socks = osmund_shell.instance.find("", disp, any_display) }
     if socks.len() == 0u64 {
         if osmund_shell.instance.called_as_quickshell() { return NOT_OURS }
-        let msg = "No running instances for \"$entry\""
+        let msg = "no OSmund Shell runs $entry"
         if !any_display && osmund_shell.instance.find(entry, disp, true).len() > 0u64 {
-            msg = "$msg on the display \"$disp\". It runs on another one: --any-display reaches it."
+            msg = "$msg on display $disp; one on another display does (--any-display)"
         }
         std.sys.Stdio.eprintln(msg)
         return 255u8
@@ -508,7 +508,7 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
     try {
         let resp = osmund_shell.runtime.ipc_client_request(sock, req)?
         if subcmd == "kill" {
-            std.sys.Stdio.write_out("Killed ${osmund_shell.instance.pid_of(osmund_shell.instance.leaf(sock)) ?? 0u64}\n")?
+            std.sys.Stdio.write_out("stopped ${osmund_shell.instance.pid_of(osmund_shell.instance.leaf(sock)) ?? 0u64}\n")?
             return 0u8
         }
         std.sys.Stdio.write_out(resp)?
@@ -655,7 +655,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
         if opts.no_duplicate && osmund_shell.instance.find(entry, disp, false).len() > 0u64 { return 0u8 }
         let pid = std.sys.Process.pid()
         let sock_path = std.path.join(osmund_shell.instance.runtime_dir(), osmund_shell.instance.socket_name(entry, disp, pid))
-        rt.instance_info = "Instance $pid:\n  Process ID: $pid\n  Config path: $entry\n  Display connection: wayland/$disp"
+        rt.instance_info = "$pid\t$disp\t$entry"
         osmund_shell.instance.sweep()
         let ipc_fd_opt: Option<std.os.Fd> = try {
             std.sys.Fs.make_dir_all(osmund_shell.instance.runtime_dir())?

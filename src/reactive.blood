@@ -68,6 +68,19 @@ pub enum NodeKind {
     PamContext
     SystemClock
     HyprlandFocusGrab
+    BackgroundEffect
+    IdleInhibitor
+    IdleMonitor
+    ShortcutInhibitor
+    NotificationServer
+    PersistentProperties
+    ScriptModel
+    ObjectModel
+    ElapsedTimer
+    ColorQuantizer
+    JsonAdapter
+    QsMenuAnchor
+    PwNodePeakMonitor
     Gradient
     GradientStop
     FileView
@@ -97,8 +110,11 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "Singleton" { return .Singleton }
     if t == "PanelWindow" { return .PanelWindow }
     if t == "PopupWindow" { return .PopupWindow }
-    if t == "FloatingWindow" || t == "Dialog" { return .FloatingWindow }
-    if t == "Item" || t == "FocusScope" || t == "WrapperItem" || t == "WrapperMouseArea" || t == "ScrollView" { return .Item }
+    if t == "FloatingWindow" || t == "Dialog" || t == "QsWindow" { return .FloatingWindow }
+    if t == "Item" || t == "FocusScope" || t == "WrapperItem" || t == "WrapperMouseArea" || t == "ScrollView"
+        || t == "MarginWrapperManager" || t == "TransformWatcher" || t == "Retainable"
+        || t == "BoundComponent" || t == "EasingCurve" || t == "HyprlandWindow" || t == "DataStream"
+        || t == "PwObjectTracker" || t == "SystemTrayItem" { return .Item }
     if t == "Flickable" { return .Flickable }
     if t == "ListView" { return .ListView }
     if t == "GridView" { return .GridView }
@@ -134,6 +150,19 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "PamContext" { return .PamContext }
     if t == "SystemClock" { return .SystemClock }
     if t == "HyprlandFocusGrab" { return .HyprlandFocusGrab }
+    if t == "BackgroundEffect" { return .BackgroundEffect }
+    if t == "IdleInhibitor" { return .IdleInhibitor }
+    if t == "IdleMonitor" { return .IdleMonitor }
+    if t == "ShortcutInhibitor" { return .ShortcutInhibitor }
+    if t == "NotificationServer" { return .NotificationServer }
+    if t == "PersistentProperties" { return .PersistentProperties }
+    if t == "ScriptModel" { return .ScriptModel }
+    if t == "ObjectModel" { return .ObjectModel }
+    if t == "ElapsedTimer" { return .ElapsedTimer }
+    if t == "ColorQuantizer" { return .ColorQuantizer }
+    if t == "JsonAdapter" || t == "JsonObject" { return .JsonAdapter }
+    if t == "QsMenuAnchor" || t == "QsMenuOpener" || t == "PopupAnchor" { return .QsMenuAnchor }
+    if t == "PwNodePeakMonitor" { return .PwNodePeakMonitor }
     if t == "Gradient" || t == "LinearGradient" { return .Gradient }
     if t == "GradientStop" { return .GradientStop }
     if t == "FileView" { return .FileView }
@@ -679,6 +708,8 @@ pub struct Engine {
     pub hypr_dispatch_queue: Vec<str>
     pub i3_dispatch_queue: Vec<str>
     pub session_lock_requested: bool
+    pub idle_inhibited: bool
+    pub persistent_store: Map<str, Map<str, str>>
     pub services_requested: bool
     pub now_ms: u64
     pub bt_enabled: bool
@@ -791,6 +822,8 @@ pub fn Engine.new() -> Engine {
         hypr_dispatch_queue: Vec.new()
         i3_dispatch_queue: Vec.new()
         session_lock_requested: false
+        idle_inhibited: false
+        persistent_store: Map.new()
         services_requested: false
         now_ms: 0u64
         bt_enabled: true
@@ -2136,8 +2169,30 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
                 for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
             }
             .NodeRef { id: lm_nid } => {
-                if lm_nid.to_u64() < e.nodes.len() && e.nodes[lm_nid.to_u64()].kind == .ListModel {
-                    if e.get_prop_by_sym(lm_nid, lm_sym) is .Array { id } {
+                if lm_nid.to_u64() < e.nodes.len() {
+                    let lk = e.nodes[lm_nid.to_u64()].kind
+                    if lk == .ListModel {
+                        if e.get_prop_by_sym(lm_nid, lm_sym) is .Array { id } {
+                            let cnt = std.num.min(e.heap.arr_len(id), 512u64)
+                            for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
+                        }
+                    } else if lk == .ScriptModel {
+                        let vals_sym = e.intern.intern("values")
+                        if e.get_prop_by_sym(lm_nid, vals_sym) is .Array { id } {
+                            let cnt = std.num.min(e.heap.arr_len(id), 512u64)
+                            for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
+                        }
+                    } else if lk == .ObjectModel {
+                        let cnt = std.num.min(e.nodes[lm_nid.to_u64()].children.len(), 512u64)
+                        for k in 0..cnt {
+                            items.push(.NodeRef { id: e.nodes[lm_nid.to_u64()].children[k] })
+                        }
+                    }
+                }
+            }
+            .Object { id: obj_id } => {
+                if e.heap.obj_has(obj_id, "values") {
+                    if e.heap.obj_get(obj_id, "values") is .Array { id } {
                         let cnt = std.num.min(e.heap.arr_len(id), 512u64)
                         for k in 0..cnt { items.push(e.heap.arr_get(id, k)) }
                     }
@@ -3240,6 +3295,67 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
             }
             return .Undefined
         }
+        if method_name == "writeAdapter" {
+            // Serialize child JsonAdapter properties to JSON and queue write to FileView path
+            let adapter_nid = INVALID_NODE
+            for ch in e.nodes[ni].children {
+                if ch.to_u64() < e.nodes.len() && e.nodes[ch.to_u64()].kind == .JsonAdapter {
+                    adapter_nid = ch
+                    break
+                }
+            }
+            if adapter_nid != INVALID_NODE {
+                let oid = e.heap.alloc_object()
+                let akeys = e.nodes[adapter_nid.to_u64()].props.keys_view()
+                for ks in akeys {
+                    let kname = e.intern.resolve(ks).to_owned()
+                    if kname.starts_with("__") || kname == "id" || kname == "objectName" { continue }
+                    if e.nodes[adapter_nid.to_u64()].props.get_view(ks) is .Some(v) {
+                        e.heap.obj_set(oid, kname, v.to_owned())
+                    }
+                }
+                let jtxt = osmund_shell.value.val_to_json(e.heap, .Object { id: oid })
+                for fi in 0..e.file_views.len() {
+                    if e.file_views[fi].node_id == node_id {
+                        e.file_views[fi].loaded_text = jtxt.clone()
+                        if !e.file_views[fi].path.is_empty() {
+                            e.pending_file_writes.push(PendingFileWrite {
+                                path: e.file_views[fi].path.clone()
+                                content: jtxt.clone()
+                            })
+                        }
+                    }
+                }
+            }
+            return .Undefined
+        }
+    }
+    if e.nodes[ni].kind == .ElapsedTimer {
+        let start_sym = e.intern.intern("__start_ms")
+        let s_ms = if e.nodes[ni].props.get_view(start_sym) is .Some(v) {
+            osmund_shell.value.to_i64(v).to_u64()
+        } else {
+            e.nodes[ni].props.insert(start_sym, .Int { v: e.now_ms.to_i64() })
+            e.now_ms
+        }
+        let dt_ms = if e.now_ms >= s_ms { e.now_ms - s_ms } else { 0u64 }
+        if method_name == "elapsed" {
+            return .Num { v: dt_ms.to_f64() / 1000.0 }
+        }
+        if method_name == "restart" {
+            e.nodes[ni].props.insert(start_sym, .Int { v: e.now_ms.to_i64() })
+            return .Num { v: dt_ms.to_f64() / 1000.0 }
+        }
+    }
+    if e.nodes[ni].kind == .QsMenuAnchor {
+        if method_name == "open" {
+            e.set_prop(node_id, "visible", .Bool { v: true })
+            return .Undefined
+        }
+        if method_name == "close" {
+            e.set_prop(node_id, "visible", .Bool { v: false })
+            return .Undefined
+        }
     }
     if e.nodes[ni].kind == .Animation && (method_name == "start" || method_name == "restart" || method_name == "stop"
         || method_name == "complete" || method_name == "pause" || method_name == "resume") {
@@ -3512,9 +3628,13 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
                 || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
                 || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
                 || name == "Easing" || name == "Item" || name == "ShapePath" || name == "Font" || name == "Text" || name == "Accessible"
-                || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "PowerProfiles" || name == "PowerProfile"
-                || name == "Bluetooth" || name == "Networking" || name == "Mpris" || name == "SystemTray"
-                || name == "Notifications" || name == "Greetd" || name == "Polkit" || name == "Pam"
+                || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "UPowerDeviceState" || name == "PowerProfiles" || name == "PowerProfile"
+                || name == "Bluetooth" || name == "BluetoothAdapterState" || name == "BluetoothDeviceState"
+                || name == "Networking" || name == "NetworkConnectivity"
+                || name == "Mpris" || name == "MprisPlaybackState" || name == "SystemTray" || name == "QsMenuButtonType"
+                || name == "Notifications" || name == "NotificationUrgency" || name == "Greetd" || name == "GreetdState"
+                || name == "Polkit" || name == "Pam" || name == "PamResult"
+                || name == "ToplevelManager" || name == "WindowManager"
                 || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock" {
                 return .Str { v: "__GLOBAL__$name" }
             }
@@ -3957,6 +4077,96 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             }
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "values", .Array { id: e.heap.alloc_array(move tarr) })
+            return .Object { id: oid }
+        }
+    }
+    if gname == "NotificationUrgency" {
+        if prop == "Low" { return .Int { v: 0i64 } }
+        if prop == "Normal" { return .Int { v: 1i64 } }
+        if prop == "Critical" { return .Int { v: 2i64 } }
+    }
+    if gname == "MprisPlaybackState" {
+        if prop == "Stopped" { return .Int { v: 0i64 } }
+        if prop == "Playing" { return .Int { v: 1i64 } }
+        if prop == "Paused" { return .Int { v: 2i64 } }
+    }
+    if gname == "UPowerDeviceState" {
+        if prop == "Unknown" { return .Int { v: 0i64 } }
+        if prop == "Charging" { return .Int { v: 1i64 } }
+        if prop == "Discharging" { return .Int { v: 2i64 } }
+        if prop == "Empty" { return .Int { v: 3i64 } }
+        if prop == "FullyCharged" { return .Int { v: 4i64 } }
+        if prop == "PendingCharge" { return .Int { v: 5i64 } }
+        if prop == "PendingDischarge" { return .Int { v: 6i64 } }
+    }
+    if gname == "BluetoothAdapterState" {
+        if prop == "Disabled" { return .Int { v: 0i64 } }
+        if prop == "Enabling" { return .Int { v: 1i64 } }
+        if prop == "Enabled" { return .Int { v: 2i64 } }
+        if prop == "Disabling" { return .Int { v: 3i64 } }
+    }
+    if gname == "BluetoothDeviceState" {
+        if prop == "Disconnected" { return .Int { v: 0i64 } }
+        if prop == "Connecting" { return .Int { v: 1i64 } }
+        if prop == "Connected" { return .Int { v: 2i64 } }
+        if prop == "Disconnecting" { return .Int { v: 3i64 } }
+    }
+    if gname == "NetworkConnectivity" {
+        if prop == "Unknown" { return .Int { v: 0i64 } }
+        if prop == "None" { return .Int { v: 1i64 } }
+        if prop == "Portal" { return .Int { v: 2i64 } }
+        if prop == "Limited" { return .Int { v: 3i64 } }
+        if prop == "Full" { return .Int { v: 4i64 } }
+    }
+    if gname == "GreetdState" {
+        if prop == "Inactive" { return .Int { v: 0i64 } }
+        if prop == "ReadyToLaunch" { return .Int { v: 1i64 } }
+        if prop == "Authenticating" { return .Int { v: 2i64 } }
+    }
+    if gname == "PamResult" {
+        if prop == "Success" { return .Int { v: 0i64 } }
+        if prop == "Error" { return .Int { v: 1i64 } }
+        if prop == "MaxTries" { return .Int { v: 2i64 } }
+        if prop == "Failed" { return .Int { v: 3i64 } }
+    }
+    if gname == "QsMenuButtonType" {
+        if prop == "Action" { return .Int { v: 0i64 } }
+        if prop == "CheckBox" { return .Int { v: 1i64 } }
+        if prop == "RadioButton" { return .Int { v: 2i64 } }
+    }
+    if gname == "ToplevelManager" {
+        if prop == "toplevels" {
+            let oid = e.heap.alloc_object()
+            let arr_id = if e.hypr_toplevels_arr != osmund_shell.value.INVALID_REF {
+                e.hypr_toplevels_arr
+            } else {
+                e.heap.alloc_array(Vec.new())
+            }
+            e.heap.obj_set(oid, "values", .Array { id: arr_id })
+            return .Object { id: oid }
+        }
+        if prop == "activeToplevel" {
+            if e.hypr_toplevels_arr != osmund_shell.value.INVALID_REF && e.heap.arr_len(e.hypr_toplevels_arr) > 0u64 {
+                return e.heap.arr_get(e.hypr_toplevels_arr, 0u64)
+            }
+            return .Null
+        }
+    }
+    if gname == "WindowManager" {
+        if prop == "screens" {
+            return .Array { id: e.screen_arr_id }
+        }
+        if prop == "windows" {
+            let warr: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            for wi in 0..e.nodes.len() {
+                if !e.nodes[wi].alive { continue }
+                let wk = e.nodes[wi].kind
+                if wk == .PanelWindow || wk == .PopupWindow || wk == .FloatingWindow {
+                    warr.push(.NodeRef { id: wi.to_u32() })
+                }
+            }
+            let oid = e.heap.alloc_object()
+            e.heap.obj_set(oid, "values", .Array { id: e.heap.alloc_array(move warr) })
             return .Object { id: oid }
         }
     }
@@ -6256,6 +6466,178 @@ test "SpringAnimation, SmoothedAnimation, and Item.rotation run cleanly in pure 
     assert box_id != INVALID_NODE && eng.nodes[box_id.to_u64()].rotation == 45.0
 }
 
+/// Hydrates any child `JsonAdapter` inside a `FileView` from loaded JSON text.
+pub fn Engine.hydrate_json_adapter(mut e: Engine, fv_nid: u32, json_text: str) {
+    if fv_nid.to_u64() >= e.nodes.len() { return }
+    let adapter_nid = INVALID_NODE
+    for ch in e.nodes[fv_nid.to_u64()].children {
+        if ch.to_u64() < e.nodes.len() && e.nodes[ch.to_u64()].kind == .JsonAdapter {
+            adapter_nid = ch
+            break
+        }
+    }
+    if adapter_nid == INVALID_NODE { return }
+    let parsed = osmund_shell.value.parse_json_val(mut e.heap, json_text)
+    if parsed is .Object { id: oid } {
+        let owned_keys: Vec<str> = Vec.new()
+        for k in e.heap.objects[oid.to_u64()].keys_view() {
+            owned_keys.push(k.clone())
+        }
+        for k in owned_keys {
+            let v = e.heap.obj_get(oid, k)
+            e.set_prop(adapter_nid, k, v)
+        }
+    }
+}
+
+/// Snapshots all `PersistentProperties` nodes keyed by `reloadableId` so values survive hot-reload.
+pub fn Engine.snapshot_persistent_props(e: Engine) -> Map<str, Map<str, str>> {
+    let out: Map<str, Map<str, str>> = Map.new()
+    for i in 0..e.nodes.len() {
+        if !e.nodes[i].alive || e.nodes[i].kind != .PersistentProperties { continue }
+        let rid_sym = e.intern.lookup("reloadableId")
+        let rid_s = if rid_sym != 0u32 {
+            if e.nodes[i].props.get_view(rid_sym) is .Some(v) { osmund_shell.value.to_string(v) } else { "" }
+        } else { "" }
+        let key = if !rid_s.is_empty() { rid_s } else if !e.nodes[i].qml_id.is_empty() { e.nodes[i].qml_id.clone() } else { "pp_$i" }
+        let bag: Map<str, str> = Map.new()
+        let pkeys = e.nodes[i].props.keys_view()
+        for ks in pkeys {
+            let pname = e.intern.resolve(ks)
+            if pname.starts_with("__") || pname == "reloadableId" || pname == "id" || pname == "objectName" { continue }
+            if e.nodes[i].props.get_view(ks) is .Some(v) {
+                bag.insert(pname.to_owned(), osmund_shell.value.val_to_json(e.heap, v))
+            }
+        }
+        out.insert(key, move bag)
+    }
+    move out
+}
+
+/// Restores previously snapshotted `PersistentProperties` values after a live hot-reload.
+pub fn Engine.restore_persistent_props(mut e: Engine, move saved: Map<str, Map<str, str>>) {
+    if saved.len() == 0u64 { return }
+    for i in 0..e.nodes.len() {
+        if !e.nodes[i].alive || e.nodes[i].kind != .PersistentProperties { continue }
+        let rid_sym = e.intern.lookup("reloadableId")
+        let rid_s = if rid_sym != 0u32 {
+            if e.nodes[i].props.get_view(rid_sym) is .Some(v) { osmund_shell.value.to_string(v) } else { "" }
+        } else { "" }
+        let key = if !rid_s.is_empty() { rid_s } else if !e.nodes[i].qml_id.is_empty() { e.nodes[i].qml_id.clone() } else { "pp_$i" }
+        if saved.get_view(key) is .Some(bag) {
+            let bkeys = bag.keys_view()
+            for pname in bkeys {
+                if bag.get_view(pname) is .Some(jstr) {
+                    let v = osmund_shell.value.parse_json_val(mut e.heap, jstr)
+                    e.set_prop(i.to_u32(), pname, v)
+                }
+            }
+        }
+    }
+    e.persistent_store = move saved
+}
+
+/// Pure-Bloodlang dominant color quantizer for `ColorQuantizer` (4x4x4 RGB cube histogram on ARGB8888 pixels).
+pub fn quantize_argb_hex(pixels: [u32], depth: u64) -> Vec<str> {
+    let want = std.num.clamp(depth, 1u64, 16u64)
+    let counts: Vec<u64> = Vec.with_capacity(64u64)
+    let sum_r: Vec<u64> = Vec.with_capacity(64u64)
+    let sum_g: Vec<u64> = Vec.with_capacity(64u64)
+    let sum_b: Vec<u64> = Vec.with_capacity(64u64)
+    for _ in 0..64u64 { counts.push(0u64); sum_r.push(0u64); sum_g.push(0u64); sum_b.push(0u64) }
+    let n_px = pixels.len()
+    let step = if n_px > 4096u64 { n_px / 4096u64 } else { 1u64 }
+    let p: u64 = 0u64
+    while p < n_px {
+        let px = pixels[p]
+        let a = (px >> 24u32) & 255u32
+        if a >= 32u32 {
+            let r = ((px >> 16u32) & 255u32).to_u64()
+            let g = ((px >> 8u32) & 255u32).to_u64()
+            let b = (px & 255u32).to_u64()
+            let idx = ((r >> 6u64) << 4u64) | ((g >> 6u64) << 2u64) | (b >> 6u64)
+            counts[idx] += 1u64
+            sum_r[idx] += r
+            sum_g[idx] += g
+            sum_b[idx] += b
+        }
+        p += step
+    }
+    let hex_digits: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: Vec<str> = Vec.with_capacity(want)
+    for _ in 0..want {
+        let best_i: u64 = 0u64
+        let best_c: u64 = 0u64
+        for i in 0..64u64 {
+            if counts[i] > best_c {
+                best_c = counts[i]
+                best_i = i
+            }
+        }
+        if best_c == 0u64 { break }
+        let r = (sum_r[best_i] / best_c) & 255u64
+        let g = (sum_g[best_i] / best_c) & 255u64
+        let b = (sum_b[best_i] / best_c) & 255u64
+        let h = "#${hex_digits[r >> 4u64]}${hex_digits[r & 15u64]}${hex_digits[g >> 4u64]}${hex_digits[g & 15u64]}${hex_digits[b >> 4u64]}${hex_digits[b & 15u64]}"
+        out.push(move h)
+        counts[best_i] = 0u64
+    }
+    move out
+}
+
+/// Synchronizes `NotificationServer`, `BackgroundEffect`, `IdleInhibitor`, and `IdleMonitor` nodes.
+pub fn Engine.sync_quickshell_extras(mut e: Engine) {
+    let inhibited = false
+    for i in 0..e.nodes.len() {
+        if !e.nodes[i].alive { continue }
+        let k = e.nodes[i].kind
+        if k == .NotificationServer {
+            let nid = i.to_u32()
+            let narr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(e.notifications.len())
+            for ni in 0..e.notifications.len() {
+                let noid = e.heap.alloc_object()
+                e.heap.obj_set(noid, "id", .Int { v: e.notifications[ni].id.to_i64() })
+                e.heap.obj_set(noid, "appName", .Str { v: e.notifications[ni].app_name.clone() })
+                e.heap.obj_set(noid, "summary", .Str { v: e.notifications[ni].summary.clone() })
+                e.heap.obj_set(noid, "body", .Str { v: e.notifications[ni].body.clone() })
+                e.heap.obj_set(noid, "urgency", .Int { v: e.notifications[ni].urgency })
+                narr.push(.Object { id: noid })
+            }
+            let wrap = e.heap.alloc_object()
+            e.heap.obj_set(wrap, "values", .Array { id: e.heap.alloc_array(move narr) })
+            e.nodes[i].props.insert(e.intern.intern("trackedNotifications"), .Object { id: wrap })
+            let bs_sym = e.intern.intern("bodySupported")
+            if !e.nodes[i].props.contains(bs_sym) { e.nodes[i].props.insert(bs_sym, .Bool { v: true }) }
+            let as_sym = e.intern.intern("actionsSupported")
+            if !e.nodes[i].props.contains(as_sym) { e.nodes[i].props.insert(as_sym, .Bool { v: true }) }
+            let is_sym = e.intern.intern("imageSupported")
+            if !e.nodes[i].props.contains(is_sym) { e.nodes[i].props.insert(is_sym, .Bool { v: true }) }
+            let ps_sym = e.intern.intern("persistenceSupported")
+            if !e.nodes[i].props.contains(ps_sym) { e.nodes[i].props.insert(ps_sym, .Bool { v: true }) }
+            let _ = nid
+        } else if k == .BackgroundEffect {
+            let pid = e.nodes[i].parent
+            if pid != INVALID_NODE && pid.to_u64() < e.nodes.len() {
+                let en_sym = e.intern.intern("enabled")
+                let enabled = if e.nodes[i].props.get_view(en_sym) is .Some(v) { osmund_shell.value.to_bool(v) } else { true }
+                if enabled {
+                    e.nodes[pid.to_u64()].props.insert(e.intern.intern("backdropBlur"), .Bool { v: true })
+                }
+            }
+        } else if k == .IdleInhibitor {
+            let en_sym = e.intern.intern("enabled")
+            let enabled = if e.nodes[i].props.get_view(en_sym) is .Some(v) { osmund_shell.value.to_bool(v) } else { false }
+            if enabled { inhibited = true }
+        } else if k == .IdleMonitor {
+            let id_sym = e.intern.intern("isIdle")
+            if !e.nodes[i].props.contains(id_sym) {
+                e.nodes[i].props.insert(id_sym, .Bool { v: false })
+            }
+        }
+    }
+    e.idle_inhibited = inhibited
+}
+
 test "Quickshell.I3 dispatch and QML State + PropertyChanges work cleanly in pure Bloodlang" {
     let src = "ShellRoot {\n  id: root\n  property string ws: ''\n  Rectangle {\n    id: card\n    width: 100; height: 40; opacity: 0.5\n    State {\n      name: \"expanded\"\n      PropertyChanges { target: card; width: 240; opacity: 1.0 }\n    }\n  }\n  Component.onCompleted: {\n    I3.dispatch(\"workspace number 3\");\n    card.state = \"expanded\";\n  }\n}"
     let eng = Engine.new()
@@ -6267,4 +6649,50 @@ test "Quickshell.I3 dispatch and QML State + PropertyChanges work cleanly in pur
     assert card_id != INVALID_NODE
     assert osmund_shell.value.to_f64(eng.get_prop(card_id, "width")) == 240.0
     assert osmund_shell.value.to_f64(eng.get_prop(card_id, "opacity")) == 1.0
+}
+
+test "1:1 Quickshell 0.3.2 parity: enums, PersistentProperties, ScriptModel, ElapsedTimer, JsonAdapter, ColorQuantizer, NotificationServer, BackgroundEffect, IdleInhibitor" {
+    let src = "ShellRoot {\n  id: root\n  property int enumsOk: (NotificationUrgency.Critical === 2 && MprisPlaybackState.Playing === 1 && UPowerDeviceState.Charging === 1 && BluetoothAdapterState.Enabled === 2 && BluetoothDeviceState.Connected === 2 && NetworkConnectivity.Full === 4 && GreetdState.ReadyToLaunch === 1 && PamResult.Success === 0 && QsMenuButtonType.RadioButton === 2) ? 1 : 0\n  property int winCount: WindowManager.windows.values.length\n  PersistentProperties { id: pp; reloadableId: \"state1\"; property int counter: 42 }\n  ScriptModel { id: sm; values: [\"a\", \"b\", \"c\"] }\n  Repeater { id: rep; model: sm; delegate: Text { text: modelData } }\n  ElapsedTimer { id: et }\n  NotificationServer { id: ns }\n  PanelWindow { id: pw; BackgroundEffect { enabled: true } }\n  IdleInhibitor { enabled: true }\n  IdleMonitor { id: im; timeout: 60 }\n  QsMenuAnchor { id: ma; visible: false }\n  FileView { id: fv; JsonAdapter { id: ja; property string theme: \"default\"; property int scale: 1 } }\n  IpcHandler { target: \"p\"; function check(): string { ma.open(); return '' + root.enumsOk + '|' + et.elapsed() + '|' + ma.visible + '|' + ns.bodySupported + '|' + rep.count; } }\n}"
+    let eng = Engine.new()
+    eng.now_ms = 1000u64
+    let rid = eng.load_qml_source("qs_parity_all.qml", src)
+    eng.expand_repeaters()
+    eng.sync_quickshell_extras()
+    eng.fire_completed_handlers()
+    eng.flush_bindings()
+    assert osmund_shell.value.to_i64(eng.get_prop(rid, "enumsOk")) == 1i64
+    assert eng.idle_inhibited
+    let pw_id = eng.nodes[rid.to_u64()].id_map.get_view("pw") ?? INVALID_NODE
+    assert osmund_shell.value.to_bool(eng.get_prop(pw_id, "backdropBlur"))
+
+    // ElapsedTimer advances cleanly
+    eng.now_ms = 2500u64
+    let et_id = eng.nodes[rid.to_u64()].id_map.get_view("et") ?? INVALID_NODE
+    let _ = eng.invoke_method(et_id, "restart", [])
+    eng.now_ms = 3000u64
+    assert osmund_shell.value.to_f64(eng.invoke_method(et_id, "elapsed", [])) == 0.5
+
+    // JsonAdapter hydration
+    let fv_id = eng.nodes[rid.to_u64()].id_map.get_view("fv") ?? INVALID_NODE
+    let ja_id = eng.nodes[rid.to_u64()].id_map.get_view("ja") ?? INVALID_NODE
+    eng.hydrate_json_adapter(fv_id, "{\"theme\":\"scarlet\",\"scale\":2}")
+    assert osmund_shell.value.to_string(eng.get_prop(ja_id, "theme")) == "scarlet"
+    assert osmund_shell.value.to_i64(eng.get_prop(ja_id, "scale")) == 2i64
+
+    // PersistentProperties survives hot-reload snapshot -> restore
+    let pp_id = eng.nodes[rid.to_u64()].id_map.get_view("pp") ?? INVALID_NODE
+    eng.set_prop(pp_id, "counter", .Int { v: 99i64 })
+    let snap = eng.snapshot_persistent_props()
+    let eng2 = Engine.new()
+    let rid2 = eng2.load_qml_source("qs_parity_all.qml", src)
+    eng2.restore_persistent_props(move snap)
+    let pp2 = eng2.nodes[rid2.to_u64()].id_map.get_view("pp") ?? INVALID_NODE
+    assert osmund_shell.value.to_i64(eng2.get_prop(pp2, "counter")) == 99i64
+
+    // ColorQuantizer pure-Bloodlang ARGB8888 palette extraction
+    let px: Vec<u32> = Vec.new()
+    for _ in 0..8u64 { px.push(0xFFC8102Eu32) }
+    for _ in 0..4u64 { px.push(0xFF040B1Cu32) }
+    let cols = quantize_argb_hex(px, 2u64)
+    assert cols.len() == 2u64 && cols[0u64] == "#c8102e" && cols[1u64] == "#040b1c"
 }

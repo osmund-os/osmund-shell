@@ -444,6 +444,8 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
         rt.eng.flush_bindings()
     }
     rt.eng.fire_completed_handlers()
+    rt.eng.sync_quickshell_extras()
+    rt.poll_color_quantizers()
     rt.eng.expand_repeaters()
     rt.eng.sync_loaders()
     let t2 = std.perf.now_ns()
@@ -465,6 +467,33 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     rt.render_us = 0u64
     rt.eng.damage_dirty = false
     true
+}
+
+/// Decodes PNG sources for any `ColorQuantizer` nodes and populates `colors` array in pure Bloodlang.
+pub fn ShellRuntime.poll_color_quantizers(mut rt: ShellRuntime) needs { std.sys.Fs } {
+    for i in 0..rt.eng.nodes.len() {
+        if !rt.eng.nodes[i].alive || rt.eng.nodes[i].kind != .ColorQuantizer { continue }
+        let nid = i.to_u32()
+        let src = osmund_shell.value.to_string(rt.eng.get_prop(nid, "source"))
+        if src.is_empty() || src == "undefined" { continue }
+        let clean = if src.starts_with("file://") { src[7u64..src.len()].clone() } else { src }
+        let done_sym = rt.eng.intern.intern("__cq_src")
+        let prev = if rt.eng.nodes[i].props.get_view(done_sym) is .Some(v) { osmund_shell.value.to_string(v) } else { "" }
+        if prev == clean { continue }
+        rt.eng.nodes[i].props.insert(done_sym, .Str { v: clean.clone() })
+        let depth_i = osmund_shell.value.to_i64(rt.eng.get_prop(nid, "depth"))
+        let depth: u64 = if depth_i > 0i64 { depth_i.to_u64() } else { 4u64 }
+        let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(clean)
+        if bytes_opt is .Some(raw) {
+            if osmund_shell.png.decode_png(raw) is .Some(img) {
+                let hexes = osmund_shell.reactive.quantize_argb_hex(img.pixels, depth)
+                let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(hexes.len())
+                for h in move hexes { arr.push(.Str { v: move h }) }
+                let aid = rt.eng.heap.alloc_array(move arr)
+                rt.eng.set_prop(nid, "colors", .Array { id: aid })
+            }
+        }
+    }
 }
 
 /// Checks all `FileView` nodes for initial load or mtime/size changes; fires `onFileChanged` /
@@ -509,7 +538,9 @@ pub fn ShellRuntime.poll_file_views(mut rt: ShellRuntime) -> u64 needs { std.sys
             let sz = st.len
             if !loaded_once || mtime != rt.eng.file_views[i].last_mtime_ns || sz != rt.eng.file_views[i].last_size {
                 let txt = std.sys.Fs.read_text(path)?
+                let txt_copy = txt.clone()
                 rt.eng.file_views[i].loaded_text = move txt
+                rt.eng.hydrate_json_adapter(nid, txt_copy)
                 rt.eng.file_views[i].last_mtime_ns = mtime
                 rt.eng.file_views[i].last_size = sz
                 let was_loaded = rt.eng.file_views[i].loaded_once
@@ -833,12 +864,18 @@ pub fn ShellRuntime.poll_hot_reload(mut rt: ShellRuntime) -> bool needs { std.sy
     let vp_h = rt.vp_height
     let screen_name = if rt.eng.screens.len() > 0u64 { rt.eng.screens[0u64].name.clone() } else { "HEADLESS-1" }
 
+    // Snapshot PersistentProperties before rebuilding engine so state survives live hot-reload!
+    let saved_pp = rt.eng.snapshot_persistent_props()
+
     // Rebuild engine & purge cached QML/assets cleanly (zero leaked state from uninstalled layout packages)
     rt.eng = osmund_shell.reactive.Engine.new()
     rt.purge_layout_package_caches()
     rt.watched_qml.clear()
     rt.eng.set_default_screen(vp_w, vp_h, screen_name)
     let ok = rt.boot(entry, false)
+    rt.eng.restore_persistent_props(move saved_pp)
+    rt.eng.sync_quickshell_extras()
+    rt.eng.flush_bindings()
     rt.last_reload_us = (std.perf.now_ns() - t0) / 1000u64
     rt.hot_reload_count += 1u64
     ok

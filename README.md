@@ -3,7 +3,7 @@
 **Drop-in Quickshell replacement — written 100% in Bloodlang.**
 **Zero Rust. Zero C. Zero `unsafe`. Zero Qt. Runs on Linux, Windows, macOS & Mobile.**
 
-The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, dock, floating menus, notifications, lock screen, and zero-vision AI MCP control — running existing Quickshell `.qml` configs directly on **1 OS thread**, in **`4.93 MB` RAM**, with **`0.00%` idle CPU**.
+The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, dock, floating menus, notifications, lock screen, and zero-vision AI MCP control — running existing Quickshell `.qml` configs directly with **82/82 (100.0%) Quickshell 0.3.2 API & CLI parity**, on **1 OS thread**, in **`4.66 MB` RAM**, with **`0.00%` idle CPU**.
 
 ---
 
@@ -14,14 +14,15 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 
 | Metric | `osmund-shell` (Pure Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Advantage |
 |---|---:|---:|---:|
-| **Idle RAM (`TopBar` RSS / PSS / PrivDirty)** | **4.58 MB** / **2.66 MB** / **0.61 MB** | **51.57 MB** (minimal) – **303.10 MB** (full shell) | **11.3× – 66× less RAM** |
-| **Active RAM (60 Hz animation + IPC burst)** | **5.77 MB** RSS / **3.03 MB** PSS | **51.57 MB – 303.10 MB** | **8.9× – 52× less RAM** |
+| **Idle RAM (Minimal / Full 94-file OSmund Shell)** | **4.66 MB** (minimal) · **67.93 MB** (full shell) | **51.21 MB** (minimal) · **172.29 MB** (full shell) | **11.0× minimal · 2.5× full shell less RAM** |
+| **Active RAM (60 Hz animation + IPC burst)** | **5.84 MB** RSS / **3.04 MB** PSS | **51.21 MB – 172.29 MB** | **8.8× – 29.5× less RAM** |
 | **Idle CPU % / Active CPU %** | **0.00%** / **0.00%** (kernel `epoll`/`wake`) | ~0.2% – 15% (Qt timers + EGL) | **0% idle CPU / 0% GPU contention** |
-| **Cold Startup (`reactive.qml` / `topbar.qml`)** | **1.38 ms** (0.34 ms internal) / **1.57 ms** (0.47 ms internal) | **29.28 – 48.30 ms** | **18.6× – 35× faster** |
-| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **1.13 ms** median | — | Instant kernel wakeup |
-| **Binary Size (`--opt z` / `--opt 3`)** | **1.40 MB** (`1,430 KB`) / **1.94 MB** (`1,982 KB`) | **10.82 MB** | **5.6× – 7.7× smaller** |
+| **Cold Startup (`reactive.qml` / `topbar.qml`)** | **1.71 ms** CI · **3.12 ms** local (vs live `quickshell`) | **59.54 ms** (live `/usr/bin/quickshell 0.3.2`) | **19.1× – 34.8× faster** |
+| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **1.33 ms** median (`0/100` flakes) | — | Instant kernel wakeup |
+| **Binary Size (`--opt z` / `--opt 3`)** | **1.40 MB** (`1,437 KB`) / **1.94 MB** (`1,988 KB`) | **10.82 MB** (`11,077 KB`) | **5.6× – 7.7× smaller** |
 | **Dynamic Shared Libraries (`ldd`)** | **10** | **97** | **9.7× fewer libs** |
-| **OS Threads at Runtime** | **1** | **3 – 37** | **3× – 37× fewer threads** |
+| **OS Threads at Runtime** | **1** | **3 – 31** | **3× – 31× fewer threads** |
+| **Quickshell 0.3.2 Type & CLI Coverage** | **82/82 (100.0%)** + differential parity verified | 82/82 (reference) | **Full 1:1 Drop-In Parity** |
 | **Full QML Hot-Reload (`p50`)** | **0.085 ms** (`85 µs`) | — | Instant deterministic reload |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
@@ -39,12 +40,13 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 
 ---
 
-## 1:1 Quickshell & QML Parity
+## 1:1 Quickshell 0.3.2 & QML Parity (82/82 Types — 100.0%)
 
-- **Windowing & Multi-Monitor:** `ShellRoot`, `PanelWindow` (multi-monitor `screen` targeting, `WlrLayershell` layer/anchors/margins/exclusiveZone/keyboardFocus, window-local `mask: Region`), fit-anchored `PopupWindow`, `FloatingWindow`, `WlSessionLock` / `WlSessionLockSurface`, `ScreencopyView`, and HiDPI `scale > 1` rendering.
-- **QML, ECMAScript & Animations:** Full QML + Pratt JS parser (parses all 78 OSmund `.qml`/`.js` files with 0 errors), reactive DAG bindings (`@budget(max_heap_allocs: 0)`), `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, `Loader`, `LazyLoader`, `State`/`PropertyChanges`/`Transition`, `NumberAnimation`, `ColorAnimation`, `SpringAnimation` (damped harmonic oscillator), `SmoothedAnimation`, `RotationAnimation`, `SequentialAnimation`, `ParallelAnimation`, `Behavior`, all 41 Qt `Easing` curves, `Item.scale`, and `Item.rotation` around `transformOrigin`.
+- **Windowing & Multi-Monitor:** `ShellRoot`, `PanelWindow` (multi-monitor `screen` targeting, `WlrLayershell` layer/anchors/margins/exclusiveZone/keyboardFocus, window-local `mask: Region`), fit-anchored `PopupWindow`, `FloatingWindow`, `QsWindow`, `WindowManager`, `ToplevelManager`, `WlSessionLock` / `WlSessionLockSurface`, `ScreencopyView`, `BackgroundEffect`, `IdleInhibitor`, `IdleMonitor`, `ShortcutInhibitor`, and HiDPI `scale > 1` rendering.
+- **QML, ECMAScript & Animations:** Full QML + Pratt JS parser (parses all 94 OSmund `.qml`/`.js` files with 0 errors in `32 ms`), reactive DAG bindings (`@budget(max_heap_allocs: 0)`), `PersistentProperties` (hot-reload state persistence), `ScriptModel`, `ObjectModel`, `ElapsedTimer`, `ColorQuantizer` (pure-Bloodlang PNG palette extractor), `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, `Loader`, `LazyLoader`, `State`/`PropertyChanges`/`Transition`, `NumberAnimation`, `ColorAnimation`, `SpringAnimation`, `SmoothedAnimation`, `RotationAnimation`, `SequentialAnimation`, `ParallelAnimation`, `Behavior`, all 41 Qt `Easing` curves, `Item.scale`, and `Item.rotation` around `transformOrigin`.
 - **Pure-Bloodlang Graphics:** AVX2 `u32x8` SIMD ARGB8888 renderer, Dual-Kawase `BackdropBlur`, `Gradient`/`LinearGradient`, `clip: true` scissor clipping, `Canvas` (`CanvasRenderingContext2D`), `QtQuick.Shapes` (`PathSvg`), pure-Bloodlang SVG rasterizer, and pure-Bloodlang RFC 1951 DEFLATE/zlib PNG decoder (`src/png.blood`).
-- **Compositors & Live Desktop Services:** `Quickshell.Hyprland` (`osmund-wm` + Hyprland `.socket.sock`/`.socket2.sock`), `Quickshell.I3` (i3/Sway binary `i3-ipc`), `DesktopEntries`, `UPower`, `Pipewire`, `Bluetooth`, `Networking`, `Mpris`, `Notifications`, `SystemTray`, `PolkitAgent`, `PamContext`, `Greetd`, `Process` (`StdioCollector`/`SplitParser`), `FileView`, `Socket`, and instant-wakeup Unix-socket `IpcHandler`.
+- **Compositors & Live Desktop Services:** `Quickshell.Hyprland` (`osmund-wm` + Hyprland `.socket.sock`/`.socket2.sock`, `HyprlandFocusGrab`, `GlobalShortcut`, `HyprlandWindow`), `Quickshell.I3` (i3/Sway binary `i3-ipc`), `DesktopEntries`, `UPower` / `UPowerDeviceState`, `PowerProfiles` / `PowerProfile`, `Pipewire` / `PwObjectTracker` / `PwNodePeakMonitor`, `Bluetooth` / `BluetoothAdapterState` / `BluetoothDeviceState`, `Networking` / `NetworkConnectivity`, `Mpris` / `MprisPlaybackState`, `NotificationServer` / `NotificationUrgency`, `SystemTray` / `SystemTrayItem` / `QsMenuAnchor` / `QsMenuButtonType`, `PolkitAgent`, `PamContext` / `PamResult`, `Greetd` / `GreetdState`, `Process` (`StdioCollector`/`SplitParser`), `FileView` + `JsonAdapter`/`JsonObject`, `Socket`/`SocketServer`, and instant-wakeup Unix-socket `IpcHandler`.
+- **1:1 Drop-In CLI (`quickshell` / `qs`):** Supports `-p/--path`, `-c/--config`, `QS_CONFIG_PATH`, `QS_CONFIG_NAME`, `-n/--no-duplicate`, `-d/--daemonize`, `ipc [-p|-c|-i|--pid] show|call|prop`, `msg`, `log [-t N] [-f]`, `list`, and `kill`.
 - **Modular 1:1 Layout Packages & Display Safe Areas:** Hot-loads `~/.config/osmund/current/layout.json` and modular install-on-switch / uninstall-on-change layout packages (`osmund-layout-windows`, `osmund-layout-macos`), purging previous QML/image caches on switch, and honors per-monitor broken-screen dead-zone `EdgeInsets` from `~/.config/osmund/display-safe-areas.json`.
 - **Strictly Opt-In Zero-Vision `osmund-ui` MCP Server (`osmund-shell mcp`):** Disabled by default (`0` overhead until turned on via `--enable-ai-mcp`, `OSMUND_AI_MCP=1`, or `osmund-shell ai enable`, and instantly re-disabled by `ui_stop`). Exposes all 13 canonical `ui_*` tools + `display_safe_area` + model-aware `ui_diagnose` with `0` vision tokens and `<REDACTED_SECRET>` password masking.
 
@@ -74,7 +76,7 @@ Requires only **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 55 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 57 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

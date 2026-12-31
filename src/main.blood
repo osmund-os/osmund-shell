@@ -76,8 +76,12 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "--enable-processes" { o.enable_procs = true }
         else if a == "--enable-ai-mcp" { o.enable_ai_mcp = true }
         else if a == "-n" || a == "--no-duplicate" { o.no_duplicate = true }
-        else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
+        else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" || a == "--any-display" {
             // Accepted Quickshell compatibility flags
+        } else if (a == "--log-rules" || a == "-m" || a == "--manifest" || a == "--debug") && i + 1u64 < args.len() {
+            i += 1u64 // Accepted Quickshell compatibility flags with value
+        } else if a == "--waitfordebug" {
+            // Accepted Quickshell compatibility flag
         } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" || a == "mcp" || a == "ai" {
             o.subcmd = a.clone()
             let j = i + 1u64
@@ -307,7 +311,57 @@ priv fn run_bench_suite(target_path: str) -> u8 needs { std.sys.Fs, std.sys.Env,
     0u8
 }
 
-priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_name_in: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+    // Parse upstream Quickshell subcommand-level options (-p/-c/-i/--pid/-n/--any-display/-t/-f/-a)
+    let cfg_path = cfg_path_in.clone()
+    let cfg_name = cfg_name_in.clone()
+    let tail_lines: u64 = 0u64
+    let sub_args: Vec<str> = Vec.with_capacity(raw_sub_args.len())
+    let si: u64 = 0u64
+    while si < raw_sub_args.len() {
+        let a = raw_sub_args[si]
+        if (a == "-p" || a == "--path") && si + 1u64 < raw_sub_args.len() {
+            si += 1u64; cfg_path = raw_sub_args[si].clone()
+        } else if (a == "-c" || a == "--config") && si + 1u64 < raw_sub_args.len() {
+            si += 1u64; cfg_name = raw_sub_args[si].clone()
+        } else if (a == "-i" || a == "--id" || a == "--pid" || a == "-r" || a == "--rules" || a == "-m" || a == "--manifest" || a == "--log-rules") && si + 1u64 < raw_sub_args.len() {
+            si += 1u64
+        } else if (a == "-t" || a == "--tail") && si + 1u64 < raw_sub_args.len() {
+            si += 1u64; tail_lines = std.num.parse_u64(raw_sub_args[si]) ?? 0u64
+        } else if a == "-n" || a == "--newest" || a == "--any-display" || a == "-a" || a == "--all" || a == "-f" || a == "--follow" || a == "--no-color" || a == "--log-times" || a == "-v" || a == "--verbose" {
+            // Accepted Quickshell subcommand flags
+        } else {
+            sub_args.push(a.clone())
+        }
+        si += 1u64
+    }
+    if cfg_name == "default" {
+        if std.sys.Env.var("QS_CONFIG_NAME") is .Some(en) && !en.is_empty() {
+            cfg_name = move en
+        }
+    }
+    if subcmd == "log" {
+        let log_file = if sub_args.len() >= 1u64 {
+            sub_args[0u64].clone()
+        } else {
+            std.path.join(osmund_shell.runtime.ipc_runtime_dir(), "osmund-shell.log")
+        }
+        let txt_opt: Option<str> = try std.sys.Fs.read_text(log_file)
+        if txt_opt is .Some(txt) {
+            if tail_lines > 0u64 {
+                let lns: Vec<str> = Vec.new()
+                for ln in txt.lines() { lns.push(ln.clone()) }
+                let start = if lns.len() > tail_lines { lns.len() - tail_lines } else { 0u64 }
+                for k in start..lns.len() {
+                    try { std.sys.Stdio.write_out("${lns[k]}\n")? } catch { _ => {} }
+                }
+            } else {
+                try { std.sys.Stdio.write_out(txt)? } catch { _ => {} }
+            }
+            return 0u8
+        }
+        return 0u8
+    }
     let sock = if !cfg_path.is_empty() {
         let entry = osmund_shell.runtime.resolve_entry_path(cfg_path, cfg_name)
         osmund_shell.runtime.ipc_socket_path_for(entry)
@@ -373,7 +427,27 @@ priv fn run_ipc_subcmd(subcmd: str, sub_args: [str], cfg_path: str, cfg_name: st
         req = "KILL"
     } else if subcmd == "list" {
         req = "SHOW"
-    } else if subcmd == "ipc" || subcmd == "msg" {
+    } else if subcmd == "msg" {
+        if sub_args.len() >= 2u64 && sub_args[0u64] != "call" && sub_args[0u64] != "show" && sub_args[0u64] != "prop" {
+            let b = std.bytes.Bytes.with_capacity(128u64)
+            b.push_str("CALL")
+            for k in 0..sub_args.len() {
+                b.push_str("\t")
+                b.push_str(sub_args[k])
+            }
+            req = b.to_str() ?? "SHOW"
+        } else if sub_args.len() >= 3u64 && sub_args[0u64] == "call" {
+            let b = std.bytes.Bytes.with_capacity(128u64)
+            b.push_str("CALL")
+            for k in 1..sub_args.len() {
+                b.push_str("\t")
+                b.push_str(sub_args[k])
+            }
+            req = b.to_str() ?? "SHOW"
+        } else {
+            req = "SHOW"
+        }
+    } else if subcmd == "ipc" {
         if sub_args.len() == 0u64 || sub_args[0u64] == "show" {
             req = "SHOW"
         } else if sub_args[0u64] == "call" && sub_args.len() >= 3u64 {

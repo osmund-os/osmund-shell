@@ -219,8 +219,13 @@ pub fn create_layer_surface(
             host_h = win.detach()
         }
         if host_h != 0u64 {
-            let nf_spec: [u8] = "Symbols Nerd Font Mono"
+            let nf_spec: [u8] = "/usr/local/share/fonts/NerdFonts/SymbolsNerdFontMono-Regular.ttf"
             let _ = ui.WindowHost.font(host_h, ui.FACE_USER.to_u64(), nf_spec, 400u64)
+            let mono_spec: [u8] = "JetBrains Mono"
+            let _ = ui.WindowHost.font(host_h, 17u64, mono_spec, 400u64)
+            let _ = ui.WindowHost.font(host_h, 18u64, mono_spec, 700u64)
+            let sym_spec: [u8] = "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"
+            let _ = ui.WindowHost.font(host_h, 19u64, sym_spec, 400u64)
             let dm: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
             if ui.WindowHost.window_display(host_h, mut dm) != 0u64 {
                 let d = dm[0u64]

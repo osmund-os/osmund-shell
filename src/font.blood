@@ -80,6 +80,10 @@ priv fn is_mono_family(family: str) -> bool {
 /// Proportional character advance in 1/100th of `px_size` (calibrated to Inter / sans-serif).
 @inline
 priv fn cp_advance_pct(cp: u32, mono: bool) -> i32 {
+    // Nerd Font / PUA icons are a full em even in a mono family. Returning the
+    // 60% mono advance clips TopBar tray glyphs (CPU chip, volume, Wi-Fi) inside
+    // undersized GPU TextRun rects.
+    if cp >= 0xE000u32 { return 110i32 }
     if mono { return 60i32 }
     if cp == 32u32 { return 28i32 } // space
     if cp == 105u32 || cp == 108u32 || cp == 73u32 || cp == 33u32 || cp == 46u32 || cp == 44u32 || cp == 58u32 || cp == 59u32 || cp == 124u32 || cp == 39u32 {
@@ -93,7 +97,6 @@ priv fn cp_advance_pct(cp: u32, mono: bool) -> i32 {
     }
     if cp >= 65u32 && cp <= 90u32 { return 66i32 } // A-Z
     if cp >= 48u32 && cp <= 57u32 { return 58i32 } // 0-9
-    if cp >= 0xE000u32 { return 95i32 } // Nerd Font / icon PUA glyphs
     if cp >= 0x2000u32 { return 78i32 } // ellipsis, arrows, bullets, symbols
     54i32 // lowercase & general
 }
@@ -373,4 +376,12 @@ test "pure Bloodlang font engine measures, elides, and wraps text accurately" {
     assert fe.measure_text("Inter", 16i32, 400i32, cut).0 <= w - 20i32
     let lines = fe.break_lines("Inter", 16i32, 400i32, "one two three four", 60i32, 1i32)
     assert lines.len() >= 2u64
+}
+
+test "mono Nerd Font PUA icons keep a full-em advance so TopBar tray glyphs are not clipped" {
+    let fe = FontEngine.new()
+    let chip = fe.measure_text("JetBrains Mono", 11i32, 400i32, "󰻠").0
+    let digit = fe.measure_text("JetBrains Mono", 11i32, 400i32, "8").0
+    assert chip >= 11i32
+    assert chip > digit
 }

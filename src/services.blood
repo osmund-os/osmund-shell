@@ -120,7 +120,7 @@ pub fn scan_desktop_entries() -> Vec<DesktopEntry> needs { std.sys.Fs, std.sys.E
                         out.push(move de)
                     }
                 } catch { _ => {} }
-                if out.len() >= 256u64 { return out }
+                if out.len() >= 4096u64 { return out }
             }
         } catch { _ => {} }
     }

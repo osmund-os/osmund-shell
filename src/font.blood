@@ -17,12 +17,28 @@ pub struct DecodedImage {
 pub struct FontEngine {
     priv images: Map<u64, DecodedImage>
     priv metric_cache: Map<u64, i32>
+    /// Widths the display host measured, and those still to ask it for. Without a host (`--headless`)
+    /// widths are estimates and nothing is asked
+    pub live: bool
+    priv widths: Map<u64, i32>
+    pub wants: Vec<WantedWidth>
+}
+
+pub struct WantedWidth {
+    pub key: u64
+    pub family: str
+    pub px: i32
+    pub weight: i32
+    pub text: str
 }
 
 pub fn FontEngine.new() -> FontEngine {
     FontEngine {
         images: Map.new()
         metric_cache: Map.new()
+        live: false
+        widths: Map.new()
+        wants: Vec.new()
     }
 }
 
@@ -106,11 +122,34 @@ pub fn FontEngine.open_font(mut _fe: FontEngine, _family: str, _weight: i32) -> 
 }
 
 /// Returns `(width_px, height_px, ascent_px, descent_px)` for UTF-8 text.
-pub fn FontEngine.measure_text(mut _fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> (i32, i32, i32, i32) {
+priv fn FontEngine.want(mut fe: FontEngine, key: u64, family: str, px: i32, weight: i32, text: str) {
+    if fe.wants.len() < 512u64 { fe.wants.push(WantedWidth { key: key, family: family.clone(), px: px, weight: weight, text: text.clone() }) }
+}
+
+/// Notes a width the host measured.
+pub fn FontEngine.learn_width(mut fe: FontEngine, key: u64, w: i32) {
+    // A clock and a CPU figure make new texts for ever
+    if fe.widths.len() > 8192u64 { fe.widths.clear() }
+    fe.widths.insert(key, w)
+}
+
+pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> (i32, i32, i32, i32) {
     let p = std.num.clamp(if px > 0i32 { px } else { 13i32 }, 6i32, 160i32)
     let line_h = std.num.max((p * 135i32 + 50i32) / 100i32, p + 2i32)
     let asc = (p * 82i32 + 50i32) / 100i32
     let desc = std.num.max(line_h - asc, 2i32)
+    if fe.live {
+        let face = (fnv1a_str(family).wrapping_mul(1099511628211u64) ^ (p.to_u64() << 12u64) ^ weight.to_u64()).wrapping_mul(1099511628211u64)
+        // Asked with no text, the host tells the height of a line
+        if fe.widths.get_view(face) is .Some(h) {
+            line_h = h.clone()
+            desc = std.num.max(line_h - asc, 2i32)
+        } else { fe.want(face, family, p, weight, "") }
+        if text.is_empty() { return (0i32, line_h, asc, desc) }
+        let key = (face ^ fnv1a_str(text)).wrapping_mul(1099511628211u64)
+        if fe.widths.get_view(key) is .Some(w) { return (w.clone(), line_h, asc, desc) }
+        fe.want(key, family, p, weight, text)
+    }
     if text.is_empty() { return (0i32, line_h, asc, desc) }
 
     let mono = is_mono_family(family)
@@ -188,7 +227,7 @@ pub fn FontEngine.break_lines(mut fe: FontEngine, family: str, px: i32, weight: 
             while at < bs.len() {
                 let next = decode_utf8_at(bs, at).1
                 let ch = bs[at]
-                if fe.measure_text(family, px, weight, rest[0u64..next]).0 > width { break }
+                if fe.measure_text(family, px, weight, rest[0u64..next].clone()).0 > width { break }
                 last_fit = next
                 if ch == 32u8 || ch == 9u8 { last_space = at }
                 at = next

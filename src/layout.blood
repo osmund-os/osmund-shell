@@ -142,7 +142,7 @@ priv fn is_visual_kind(k: osmund_shell.reactive.NodeKind) -> bool {
 }
 
 @inline
-priv fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
+pub fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
     match k {
         .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
         | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation
@@ -715,7 +715,10 @@ pub fn LayoutEngine.compute(
                 if h <= 0i32 { h = if kind == .FloatingWindow { 520i32 } else { 140i32 } }
                 if w > sv_w { w = sv_w }
                 if h > sv_h { h = sv_h }
-                if kind == .PopupWindow && (nodes[ni].x != 0.0 || nodes[ni].y != 0.0) {
+                if kind == .PopupWindow && nodes[ni].popup_at is .Some((ax, ay)) {
+                    x = ax
+                    y = ay
+                } else if kind == .PopupWindow && (nodes[ni].x != 0.0 || nodes[ni].y != 0.0) {
                     x = std.num.clamp(nodes[ni].x.to_i32(), sv_x, sv_x + std.num.max(sv_w - w, 0i32))
                     y = std.num.clamp(nodes[ni].y.to_i32(), sv_y, sv_y + std.num.max(sv_h - h, 0i32))
                 } else {

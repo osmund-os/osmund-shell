@@ -443,9 +443,9 @@ pub struct Drawn {
 }
 
 /// Draws glyph `g` at `px` pixels per em.
-pub fn Face.draw(f: Face, g: u32, px: i32) -> Drawn {
-    let k = px.to_f64() / f.units
-    let pad = px / 3i32 + 2i32
+pub fn Face.draw(f: Face, g: u32, px: f64) -> Drawn {
+    let k = px / f.units
+    let pad = (px / 3.0).to_i32() + 2i32
     let w = (f.advance(g) * k).to_i32() + pad * 2i32
     let up = (f.ascent * k).to_i32() + pad
     let h = up + (f.descent * k).to_i32() + pad
@@ -489,7 +489,7 @@ test "Inter and JetBrains Mono letters are drawn where they belong" {
             let .Some(f) = Face.open(move data) else { assert false; return }
             let h = f.glyph(72u32)
             assert h != 0u32 && f.glyph(0x10FFFFu32) == 0u32
-            let up = f.draw(h, 48i32)
+            let up = f.draw(h, 48.0)
             // A capital H is about 0.73 em tall, stands on the baseline and has two solid stems
             assert up.h > 30i32 && up.h < 40i32 && up.top + up.h >= -1i32 && up.top + up.h <= 1i32
             let mid = (up.h / 4i32 * up.w).to_u64()
@@ -497,7 +497,7 @@ test "Inter and JetBrains Mono letters are drawn where they belong" {
             for x in 0..up.w.to_u64() { if up.cover[mid + x] > 200u8 { ink += 1u32 } }
             assert ink >= 4u32 && ink < up.w.to_u32()
             // An "o" has a hole in it
-            let o = f.draw(f.glyph(111u32), 48i32)
+            let o = f.draw(f.glyph(111u32), 48.0)
             assert o.cover[(o.h / 2i32 * o.w + o.w / 2i32).to_u64()] == 0u8
             assert o.cover[(o.h / 2i32 * o.w + 2i32).to_u64()] > 0u8
         }

@@ -107,7 +107,7 @@ jobs:
           git -C /tmp/osmund-wm checkout -q FETCH_HEAD
           make -C /tmp/osmund-wm build
           sudo install -m755 "$(find /tmp/osmund-wm -name osmund-wm -type f -perm -u+x | head -1)" /usr/local/bin/osmund-wm
-          python3 tests/parity/test_input.py
+          for scale in 1 1.25 3; do OSMUND_TEST_SCALE=$scale python3 tests/parity/test_input.py; done
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

@@ -203,9 +203,10 @@ pub fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> {
 pub fn open_direct(mut ctx: OssCtx, path: str) -> bool needs { osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let got = osmund_shell.wl_shm.Client.open(path)
     let .Some(c) = got else { return false }
-    ctx.outputs[0u64].width = c.width / c.scale
-    ctx.outputs[0u64].height = c.height / c.scale
-    ctx.outputs[0u64].scale = c.scale
+    ctx.outputs[0u64].width = c.points_w()
+    ctx.outputs[0u64].height = c.points_h()
+    ctx.outputs[0u64].scale = (c.fraction() + 119i32) / 120i32
+    if !c.name.is_empty() { ctx.output_names[0u64] = c.name.clone() }
     ctx.direct.push(c)
     true
 }
@@ -217,6 +218,9 @@ pub fn why_ended(ctx: OssCtx) -> str {
 }
 
 /// Whether the shell has to draw its own text: there is no graphics library to do it.
+/// How the direct display draws, in 120ths of a pixel to a point; 0 for the other ways to show windows.
+pub fn fine_scale(ctx: OssCtx) -> i32 { if ctx.direct.len() > 0u64 { ctx.direct[0u64].fraction() } else { 0i32 } }
+
 pub fn draws_text(ctx: OssCtx) -> bool { ctx.headless || ctx.direct.len() > 0u64 }
 
 pub fn destroy(mut ctx: OssCtx) needs { ui.WindowHost, osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb } {
@@ -269,7 +273,7 @@ pub fn create_layer_surface(
     let host_h: u64 = 0u64
     let scale: i32 = 1i32
     if ctx.direct.len() > 0u64 {
-        scale = ctx.direct[0u64].scale
+        scale = (ctx.direct[0u64].fraction() + 119i32) / 120i32
         ctx.direct[0u64].open_window(id, std.text.from_utf8_slice(ns) ?? "osmund-shell", layer, w, h)
         ctx.direct[0u64].place(id, layer, anchors, w, h, exclusive_zone, [m_top, m_right, m_bottom, m_left], kb_interactivity)
     } else if !ctx.headless {
@@ -475,10 +479,10 @@ pub fn commit_frame(
         for i in 0..ctx.surfaces.len() {
             if ctx.surfaces[i].id != surface_id { continue }
             let changed = osmund_shell.layout.Rect { x: dmg_x, y: dmg_y, w: dmg_w, h: dmg_h }
-            // What the picture was really drawn at. Saying anything else makes the compositor hang up
-            let drawn = std.num.clamp(width / std.num.max(ctx.surfaces[i].width, 1i32), 1i32, 4i32)
-            if width % drawn != 0i32 || height % drawn != 0i32 { drawn = 1i32 }
-            return if ctx.direct[0u64].show(surface_id, pixels, width, height, drawn, changed) { 0i32 } else { -1i32 }
+            // Drawn before the screen changed its scale: the next picture fits again
+            let fine = ctx.direct[0u64].fraction()
+            if width != osmund_shell.layout.at_scale(ctx.surfaces[i].width, fine) { return -1i32 }
+            return if ctx.direct[0u64].show(surface_id, pixels, width, height, fine, changed) { 0i32 } else { -1i32 }
         }
         return -1i32
     }
@@ -728,12 +732,12 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.K
     if ctx.direct.len() > 0u64 {
         ctx.direct[0u64].read()
         // A screen can settle on its size and scale after the shell connected
-        let (sw, sh, sc) = (ctx.direct[0u64].width, ctx.direct[0u64].height, ctx.direct[0u64].scale)
-        if ctx.outputs[0u64].scale != sc || ctx.outputs[0u64].width != sw / sc || ctx.outputs[0u64].height != sh / sc {
-            ctx.outputs[0u64].width = sw / sc
-            ctx.outputs[0u64].height = sh / sc
+        let (sw, sh, sc) = (ctx.direct[0u64].points_w(), ctx.direct[0u64].points_h(), (ctx.direct[0u64].fraction() + 119i32) / 120i32)
+        if ctx.outputs[0u64].scale != sc || ctx.outputs[0u64].width != sw || ctx.outputs[0u64].height != sh {
+            ctx.outputs[0u64].width = sw
+            ctx.outputs[0u64].height = sh
             ctx.outputs[0u64].scale = sc
-            ctx.events.push(OssEvent { kind: EVT_OUTPUT_ADDED, surface_id: 0u32, a: sw / sc, b: sh / sc, u0: 0u32, u1: 0u32, time_ms: 0u64 })
+            ctx.events.push(OssEvent { kind: EVT_OUTPUT_ADDED, surface_id: 0u32, a: sw, b: sh, u0: 0u32, u1: 0u32, time_ms: 0u64 })
         }
         let heard = std.mem.replace(mut ctx.direct[0u64].input, Vec.new())
         for e in heard {

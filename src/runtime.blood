@@ -1477,6 +1477,11 @@ pub fn ShellRuntime.present_wayland(
     mut ctx: osmund_shell.wl_ffi.OssCtx,
 ) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Process, osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.os.Libc, std.sys.Clock } {
     rt.font_eng.live = !osmund_shell.wl_ffi.draws_text(ctx)
+    let fine_now = osmund_shell.wl_ffi.fine_scale(ctx)
+    if fine_now > 0i32 && fine_now != rt.eng.screen_scale {
+        rt.eng.screen_scale = fine_now
+        rt.eng.layout_dirty = true
+    }
     if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     // Eliding and wrapping try one width after another, so it takes a few rounds
     let round: u32 = 0u32
@@ -1536,7 +1541,12 @@ pub fn ShellRuntime.present_wayland(
         let wl_ez = if kind == .PopupWindow { -1i32 } else { rt.eng.nodes[i].exclusive_zone }
         let wl_kb = if kind == .PopupWindow { osmund_shell.wl_ffi.KB_ON_DEMAND } else { rt.eng.nodes[i].wlr_kb_focus }
 
-        let (wl_out_id, win_scale, win_mon) = rt.resolve_window_screen(nid)
+        let (wl_out_id, whole_scale, win_mon) = rt.resolve_window_screen(nid)
+        // In 120ths. Only the direct display draws at fractions; elsewhere the host stretches
+        let fine = osmund_shell.wl_ffi.fine_scale(ctx)
+        let win_scale = if fine > 0i32 { fine } else { whole_scale * osmund_shell.layout.WHOLE }
+        let pix_w = osmund_shell.layout.at_scale(win_w, win_scale)
+        let pix_h = osmund_shell.layout.at_scale(win_h, win_scale)
         let sa = rt.safe_area_for_monitor(win_mon)
         let wl_m: [i32; 4] = if kind == .PopupWindow { [win_y, 0i32, 0i32, win_x] } else {
             [rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top, rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
@@ -1585,12 +1595,12 @@ pub fn ShellRuntime.present_wayland(
                     rt.eng.damage_dirty = true
                 }
             }
-            if created != 0u32 && win_scale > 1i32 {
-                osmund_shell.wl_ffi.set_buffer_scale(mut ctx, created, win_scale)
+            if created != 0u32 && win_scale > osmund_shell.layout.WHOLE && fine == 0i32 {
+                osmund_shell.wl_ffi.set_buffer_scale(mut ctx, created, whole_scale)
             }
             rt.eng.nodes[i].surface_id = created
             let w_ren = osmund_shell.render.Renderer.new_lazy()
-            w_ren.resize(win_w * win_scale, win_h * win_scale)
+            w_ren.resize(pix_w, pix_h)
             rt.surfaces.push(SurfaceBinding {
                 node_id: nid
                 wl_surface_id: created
@@ -1614,7 +1624,7 @@ pub fn ShellRuntime.present_wayland(
                     )
                 }
                 if rt.surfaces[s_idx].scale != win_scale && rt.surfaces[s_idx].wl_surface_id != 0u32 {
-                    osmund_shell.wl_ffi.set_buffer_scale(mut ctx, rt.surfaces[s_idx].wl_surface_id, win_scale)
+                    osmund_shell.wl_ffi.set_buffer_scale(mut ctx, rt.surfaces[s_idx].wl_surface_id, whole_scale)
                 }
                 rt.surfaces[s_idx].scale = win_scale
                 rt.surfaces[s_idx].width = win_w
@@ -1624,7 +1634,7 @@ pub fn ShellRuntime.present_wayland(
                 rt.surfaces[s_idx].exclusive_zone = wl_ez
                 rt.surfaces[s_idx].kb_focus = wl_kb
                 rt.surfaces[s_idx].margins = wl_m
-                rt.surfaces[s_idx].renderer.resize(win_w * win_scale, win_h * win_scale)
+                rt.surfaces[s_idx].renderer.resize(pix_w, pix_h)
             }
         }
 

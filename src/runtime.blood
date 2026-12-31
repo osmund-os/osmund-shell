@@ -1140,6 +1140,8 @@ pub fn ShellRuntime.sync_wayland_outputs(
         }
     }
     if rt.eng.screens.len() > 0u64 {
+        rt.vp_width = rt.eng.screens[0u64].width
+        rt.vp_height = rt.eng.screens[0u64].height
         rt.eng.hypr_focused_monitor = rt.eng.screens[0u64].name.clone()
         rt.eng.rebuild_screens_value()
     }

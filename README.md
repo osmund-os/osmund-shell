@@ -51,7 +51,7 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 
 ---
 
-## Architecture (100% Pure Bloodlang — 23 `.blood` Files)
+## Architecture (100% Pure Bloodlang — 25 `.blood` Files)
 
 | Module | Responsibility |
 |---|---|
@@ -75,7 +75,7 @@ Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 57 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 61 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

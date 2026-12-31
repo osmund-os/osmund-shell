@@ -1217,6 +1217,35 @@ pub fn Renderer.render_frame_rich_scaled(
                     }
                 }
             }
+            .Canvas => {
+                if canvases.get_view(n.id) is .Some(c2d) {
+                    if c2d.width > 0i32 && c2d.height > 0i32 && cw > 0i32 && ch > 0i32 {
+                        let w_u = r.width.to_u64()
+                        let csw = c2d.width.to_u64()
+                        let csh = c2d.height.to_u64()
+                        let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
+                        let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
+                        let x1 = std.num.min(std.num.min(lx + cw, r.width), eff_clip.x + eff_clip.w)
+                        let y1 = std.num.min(std.num.min(ly + ch, r.height), eff_clip.y + eff_clip.h)
+                        for py in y0..y1 {
+                            let sy = (((py - ly).to_u64() * csh) / ch.to_u64())
+                            if sy >= csh { continue }
+                            let srow = sy * csw
+                            let drow = py.to_u64() * w_u
+                            for px in x0..x1 {
+                                let sx = (((px - lx).to_u64() * csw) / cw.to_u64())
+                                if sx >= csw { continue }
+                                let sp = c2d.pixels[srow + sx]
+                                let sp_a = (sp >> 24u32) & 0xFFu32
+                                let sa = if op_f >= 255u32 { sp_a } else { (sp_a * op_f + 127u32) / 255u32 }
+                                if sa == 0u32 { continue }
+                                r.fb[drow + px.to_u64()] = blend_pixel(r.fb[drow + px.to_u64()], sp, sa)
+                                px_count += 1u64
+                            }
+                        }
+                    }
+                }
+            }
             .Shape => {
                 let up = n.parent.to_u64()
                 if cw <= 0i32 || ch <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { continue }

@@ -466,6 +466,26 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
                 ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_SCROLL {
                 ctx.events.push(OssEvent { kind: EVT_POINTER_AXIS, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_RESIZE && e.a >= 16i32 && e.b >= 16i32 {
+                // ui.WindowHost encodes EV_RESIZE dimensions in 1/16th of a logical point (w * 16, h * 16)
+                let rw = e.a / 16i32
+                let rh = e.b / 16i32
+                ctx.surfaces[i].width = rw
+                ctx.surfaces[i].height = rh
+                if ctx.outputs.len() > 0u64 {
+                    let changed = false
+                    if rw >= 800i32 && ctx.outputs[0u64].width != rw {
+                        ctx.outputs[0u64].width = rw
+                        changed = true
+                    }
+                    if rh >= 500i32 && ctx.outputs[0u64].height != rh {
+                        ctx.outputs[0u64].height = rh
+                        changed = true
+                    }
+                    if changed {
+                        ctx.events.push(OssEvent { kind: EVT_OUTPUT_ADDED, surface_id: sid, a: rw, b: rh, u0: 0u32, u1: 0u32, time_ms: t_ms })
+                    }
+                }
             } else if e.kind == ui.engine.EV_KEY {
                 ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 1i32, b: 1i32, u0: e.a.to_u32(), u1: e.b.to_u32(), time_ms: t_ms })
             } else if e.kind == ui.engine.EV_KEY_UP {

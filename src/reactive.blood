@@ -422,6 +422,7 @@ pub struct SceneNode {
     pub no_cache: bool
     /// The compositor shows this picture below the window
     pub hole: bool
+    pub focus_scope: bool
     /// What is in it is cut off at its round corners (`ClippingRectangle`)
     pub round_clip: bool
     /// Its contents begin inside its border, not under it (`contentInsideBorder`)
@@ -593,6 +594,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         mirror: false
         no_cache: false
         hole: false
+        focus_scope: false
         round_clip: false
         content_inside: true
         turned_by: INVALID_NODE
@@ -712,6 +714,8 @@ pub struct Engine {
     priv kinds_of: u64
     /// Goes up when an item is made, taken away or becomes another kind
     pub shape_no: u64
+    /// What was called and isn't there, said once each
+    missing: Set<str>
     priv free_nodes: Vec<u32>
     priv free_bindings: Vec<u32>
     pub wall_off_ms: i64 // wall clock minus monotonic clock
@@ -748,6 +752,7 @@ pub struct Engine {
     /// An animation is writing, so no `Behavior` steps in
     playing: bool
     sym_scale: u32
+    sym_focusable: u32
     sym_font: u32
     sym_fill: u32
     sym_mirror: u32
@@ -841,6 +846,7 @@ pub fn Engine.new() -> Engine {
         kinds: osmund_shell.layout.Kinds.new()
         kinds_of: 0u64
         shape_no: 1u64
+        missing: Set.new()
         free_nodes: Vec.new()
         free_bindings: Vec.new()
         wall_off_ms: 0i64
@@ -882,6 +888,7 @@ pub fn Engine.new() -> Engine {
         heading: Vec.new()
         playing: false
         sym_scale: 0u32
+        sym_focusable: 0u32
         sym_font: 0u32
         sym_fill: 0u32
         sym_mirror: 0u32
@@ -947,6 +954,7 @@ pub fn Engine.new() -> Engine {
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
+    e.sym_focusable = e.intern.intern("focusable")
     e.sym_font = e.intern.intern("font")
     e.sym_fill = e.intern.intern("fillMode")
     e.sym_mirror = e.intern.intern("mirror")
@@ -1249,6 +1257,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
         e.nodes[ni].content_inside = osmund_shell.value.to_bool(val)
         e.layout_dirty = true
     }
+    if sym == e.sym_focusable && e.nodes[ni].kind == .PanelWindow { e.nodes[ni].wlr_kb_focus = if osmund_shell.value.to_bool(val) { 2u32 } else { 0u32 } }
     if sym == e.sym_scale { e.nodes[ni].grow = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
     if sym == e.sym_origin { e.nodes[ni].grow_from = osmund_shell.value.to_i64(val).to_i32() }
     if sym == e.sym_rotation { e.nodes[ni].rotation = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
@@ -1602,6 +1611,7 @@ priv fn Engine.instantiate_object(
     let sroot = if own { nid } else { around }
     let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
     node.own_scope = own
+    if tname == "FocusScope" { node.focus_scope = true }
     if tname == "IconImage" { node.fill_mode = osmund_shell.picture.FIT }
     if is_clipping_type(tname) { node.round_clip = true; node.clip = true }
     node.qml_id = qid.clone()
@@ -2059,6 +2069,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     if base_kind != .Custom {
         if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
+        if base_tname == "FocusScope" { e.nodes[ni].focus_scope = true }
         if base_tname == "IconImage" && !e.nodes[ni].fill_set { e.nodes[ni].fill_mode = osmund_shell.picture.FIT }
         if is_clipping_type(base_tname) { e.nodes[ni].round_clip = true; e.nodes[ni].clip = true }
         e.shape_no += 1u64
@@ -2552,8 +2563,32 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
     }
 }
 
+/// A FocusScope hands the keyboard on to the item in it that asked for it with `focus: true`.
+priv fn Engine.focus_within(e: Engine, node: u32) -> u32 {
+    let at = node
+    let hops: u32 = 0u32
+    while hops < 32u32 && at.to_u64() < e.nodes.len() && e.nodes[at.to_u64()].focus_scope {
+        hops += 1u32
+        let next = INVALID_NODE
+        let todo: Vec<u32> = e.nodes[at.to_u64()].children.clone()
+        let k = 0u64
+        while k < todo.len() {
+            let c = todo[k].to_u64()
+            k += 1u64
+            if c >= e.nodes.len() || !e.nodes[c].alive || !e.nodes[c].visible { continue }
+            if e.nodes[c].props.get_view(osmund_shell.intern.SYM_FOCUS) is .Some(v) { if osmund_shell.value.to_bool(v) { next = e.nodes[c].id; break } }
+            // What a scope inside this one holds is its own affair
+            if !e.nodes[c].focus_scope { for g in e.nodes[c].children { todo.push(g) } }
+        }
+        if next == INVALID_NODE { break }
+        at = next
+    }
+    at
+}
+
 /// Moves the keyboard to an item: only one has it at a time.
-pub fn Engine.give_focus(mut e: Engine, node: u32) {
+pub fn Engine.give_focus(mut e: Engine, wanted: u32) {
+    let node = e.focus_within(wanted)
     let old = e.active_focus_node
     if old != node && old != INVALID_NODE && old.to_u64() < e.nodes.len() && e.nodes[old.to_u64()].alive {
         e.set_prop_by_sym(old, osmund_shell.intern.SYM_ACTIVE_FOCUS, .Bool { v: false })
@@ -2695,7 +2730,7 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
     if target == INVALID_NODE {
         for i in 0..e.nodes.len() {
             if osmund_shell.value.to_bool(e.get_prop_by_sym(e.nodes[i].id, osmund_shell.intern.SYM_FOCUS)) {
-                target = e.nodes[i].id
+                target = e.focus_within(e.nodes[i].id)
                 break
             }
         }
@@ -2718,7 +2753,21 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         else if keysym == 0xFF63u32 { 0x01000006i64 }               // Insert
         else if keysym >= 0xFFBEu32 && keysym <= 0xFFC9u32 { 0x01000030i64 + (keysym - 0xFFBEu32).to_i64() } // F1..F12
         else if keysym >= 97u32 && keysym <= 122u32 { (keysym - 32u32).to_i64() } // Qt names letters by the capital
-        else { keysym.to_i64() }
+        else {
+            match keysym {
+                0xFF67 => 0x01000055i64                                  // Menu
+                0xFF61 => 0x01000009i64, 0xFF13 => 0x01000008i64          // Print, Pause
+                0xFF14 => 0x01000026i64                                  // ScrollLock
+                0xFFE1 => 0x01000020i64, 0xFFE2 => 0x01000020i64          // Shift
+                0xFFE3 => 0x01000021i64, 0xFFE4 => 0x01000021i64          // Control
+                0xFFE9 => 0x01000023i64, 0xFFEA => 0x01000023i64          // Alt
+                0xFFEB => 0x01000022i64, 0xFFEC => 0x01000022i64          // the logo key
+                0x1008FF11 => 0x01000070i64, 0x1008FF12 => 0x01000071i64, 0x1008FF13 => 0x01000072i64 // Quieter, mute, louder
+                0x1008FF14 => 0x01000080i64, 0x1008FF15 => 0x01000081i64  // Play, stop
+                0x1008FF16 => 0x01000082i64, 0x1008FF17 => 0x01000083i64  // Previous, next
+                _ => keysym.to_i64()
+            }
+        }
 
     let ev_oid = e.heap.alloc_object()
     e.heap.obj_set(ev_oid, "key", .Int { v: qt_key })
@@ -5543,6 +5592,160 @@ priv fn Engine.eval_builtin_call(
     .Undefined
 }
 
+/// Says once that something was called that isn't there, instead of passing over it in silence.
+priv fn Engine.no_such(mut e: Engine, what: str, method: str) {
+    let said = "TypeError: '$method' of $what is not a function"
+    if e.missing.contains(said) || e.missing.len() > 200u64 { return }
+    let _ = e.missing.insert(said.clone())
+    e.console.push(move said)
+}
+
+/// Puts a list in order, keeping what counts as equal as it was. Halves are sorted and laid together, so a
+/// list of hundreds of apps doesn't call the script tens of thousands of times.
+priv fn Engine.sort_list(mut e: Engine, id: u32, args: [osmund_shell.value.QmlVal]) {
+    let ai = id.to_u64()
+    if ai >= e.heap.arrays.len() { return }
+    let from = e.heap.arrays[ai].clone()
+    let n = from.len()
+    let by = args.len() >= 1u64 && (args[0u64] is .Func { .. })
+    let run = 1u64
+    while run < n {
+        let to: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(n)
+        let at = 0u64
+        while at < n {
+            let (a, b) = (at, std.num.min(at + run, n))
+            let (a_end, b_end) = (b, std.num.min(at + 2u64 * run, n))
+            while a < a_end || b < b_end {
+                let first = if a >= a_end { false } else if b >= b_end { true } else if by {
+                    let pair: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(2u64)
+                    pair.push(from[a].clone())
+                    pair.push(from[b].clone())
+                    !(osmund_shell.value.to_f64(e.call_func_val(args[0u64], pair)) > 0.0)
+                } else { !(osmund_shell.value.to_string(from[a]) > osmund_shell.value.to_string(from[b])) }
+                if first { to.push(from[a].clone()); a += 1u64 } else { to.push(from[b].clone()); b += 1u64 }
+            }
+            at += 2u64 * run
+        }
+        from = move to
+        run *= 2u64
+    }
+    if ai < e.heap.arrays.len() { e.heap.arrays[ai] = move from }
+}
+
+priv fn whole_or(args: [osmund_shell.value.QmlVal], k: u64, otherwise: i64) -> i64 {
+    if args.len() > k && !(args[k] is .Undefined) { osmund_shell.value.to_i64(args[k]) } else { otherwise }
+}
+
+/// The rest of what a list can do. Nothing for a name it doesn't know.
+priv fn Engine.list_method(mut e: Engine, id: u32, method: str, args: [osmund_shell.value.QmlVal]) -> Option<osmund_shell.value.QmlVal> {
+    let ai = id.to_u64()
+    if ai >= e.heap.arrays.len() { return .None }
+    let n = e.heap.arrays[ai].len().to_i64()
+    match method {
+        "splice" => {
+            let at = whole_or(args, 0u64, 0i64)
+            at = if at < 0i64 { std.num.max(n + at, 0i64) } else { std.num.min(at, n) }
+            let gone = if args.len() == 0u64 { 0i64 } else { std.num.clamp(whole_or(args, 1u64, n - at), 0i64, n - at) }
+            let old = std.mem.replace(mut e.heap.arrays[ai], Vec.new())
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            let k = 0i64
+            for v in move old {
+                if k == at { for x in 2u64..args.len() { e.heap.arrays[ai].push(args[x].clone()) } }
+                if k >= at && k < at + gone { out.push(move v) } else { e.heap.arrays[ai].push(move v) }
+                k += 1i64
+            }
+            if at >= n { for x in 2u64..args.len() { e.heap.arrays[ai].push(args[x].clone()) } }
+            .Some(.Array { id: e.heap.alloc_array(move out) })
+        }
+        "shift" => {
+            if n == 0i64 { return .Some(.Undefined) }
+            let first: Option<osmund_shell.value.QmlVal> = try e.heap.arrays[ai].remove(0u64)
+            .Some(first ?? .Undefined)
+        }
+        "unshift" => {
+            let old = std.mem.replace(mut e.heap.arrays[ai], Vec.new())
+            for a in args { e.heap.arrays[ai].push(a.clone()) }
+            for v in move old { e.heap.arrays[ai].push(move v) }
+            .Some(.Int { v: e.heap.arrays[ai].len().to_i64() })
+        }
+        "fill" => {
+            let from = whole_or(args, 1u64, 0i64)
+            let to = whole_or(args, 2u64, n)
+            if from < 0i64 { from = std.num.max(n + from, 0i64) }
+            if to < 0i64 { to = n + to }
+            for k in from..std.num.min(to, n) { e.heap.arrays[ai][k.to_u64()] = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined } }
+            .Some(.Array { id: id })
+        }
+        "lastIndexOf" => {
+            let k = n
+            while k > 0i64 {
+                k -= 1i64
+                if args.len() > 0u64 && osmund_shell.value.strict_eq(e.heap.arrays[ai][k.to_u64()], args[0u64]) { return .Some(.Int { v: k }) }
+            }
+            .Some(.Int { v: -1i64 })
+        }
+        "reduce" => e.reduce_list(id, args, false)
+        "reduceRight" => e.reduce_list(id, args, true)
+        "flat" => {
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.flatten(id, whole_or(args, 0u64, 1i64), mut out)
+            .Some(.Array { id: e.heap.alloc_array(move out) })
+        }
+        "flatMap" => {
+            if args.len() == 0u64 { return .None }
+            let each: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            for k in 0..n.to_u64() {
+                let given: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(2u64)
+                given.push(e.heap.arr_get(id, k))
+                given.push(.Int { v: k.to_i64() })
+                each.push(e.call_func_val(args[0u64], given))
+            }
+            let made = e.heap.alloc_array(move each)
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.flatten(made, 1i64, mut out)
+            .Some(.Array { id: e.heap.alloc_array(move out) })
+        }
+        "keys" => {
+            let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            for k in 0..n { out.push(.Int { v: k }) }
+            .Some(.Array { id: e.heap.alloc_array(move out) })
+        }
+        "toString" => {
+            let parts: Vec<str> = Vec.new()
+            for k in 0..n.to_u64() { parts.push(osmund_shell.value.to_string(e.heap.arr_get(id, k))) }
+            .Some(.Str { v: std.text.join(parts, ",") })
+        }
+        _ => .None
+    }
+}
+
+priv fn Engine.reduce_list(mut e: Engine, id: u32, args: [osmund_shell.value.QmlVal], back: bool) -> Option<osmund_shell.value.QmlVal> {
+    let n = e.heap.arr_len(id)
+    if args.len() == 0u64 { return .None }
+    let done = 0u64
+    let so_far: osmund_shell.value.QmlVal = .Undefined
+    if args.len() >= 2u64 { so_far = args[1u64].clone() }
+    else if n > 0u64 { so_far = e.heap.arr_get(id, if back { n - 1u64 } else { 0u64 }); done = 1u64 }
+    while done < n {
+        let k = if back { n - 1u64 - done } else { done }
+        let given: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(3u64)
+        given.push(move so_far)
+        given.push(e.heap.arr_get(id, k))
+        given.push(.Int { v: k.to_i64() })
+        so_far = e.call_func_val(args[0u64], given)
+        done += 1u64
+    }
+    .Some(move so_far)
+}
+
+priv fn Engine.flatten(e: Engine, id: u32, deep: i64, mut out: Vec<osmund_shell.value.QmlVal>) {
+    for k in 0..e.heap.arr_len(id) {
+        let v = e.heap.arr_get(id, k)
+        if deep > 0i64 && deep < 1000i64 && out.len() < 1_000_000u64 { if v is .Array { id: inner } { e.flatten(inner, deep - 1i64, mut out); continue } }
+        out.push(move v)
+    }
+}
+
 priv fn Engine.eval_method_on_val(
     mut e: Engine,
     base: osmund_shell.value.QmlVal,
@@ -5750,6 +5953,7 @@ priv fn Engine.eval_method_on_val(
                 if la > lb { return .Int { v: 1i64 } }
                 return .Int { v: if v > other { -1i64 } else if v < other { 1i64 } else { 0i64 } }
             }
+            e.no_such("a text", method)
             .Undefined
         }
         .Array { id } => {
@@ -5902,37 +6106,7 @@ priv fn Engine.eval_method_on_val(
                 }
                 return .Undefined
             }
-            if method == "sort" {
-                // Insertion sort supporting optional JS comparator `(a, b) => number`
-                let ai = id.to_u64()
-                if ai < e.heap.arrays.len() {
-                    let n = e.heap.arrays[ai].len()
-                    let has_cmp = args.len() >= 1u64 && (args[0u64] is .Func { .. })
-                    let cmp = if has_cmp { args[0u64].clone() } else { osmund_shell.value.QmlVal.Undefined }
-                    let i: u64 = 1u64
-                    while i < n {
-                        let j = i
-                        while j > 0u64 {
-                            let a = e.heap.arr_get(id, j - 1u64)
-                            let b = e.heap.arr_get(id, j)
-                            let swap = if has_cmp {
-                                let cargs: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                                cargs.push(a.clone())
-                                cargs.push(b.clone())
-                                osmund_shell.value.to_f64(e.call_func_val(cmp, cargs)) > 0.0
-                            } else {
-                                osmund_shell.value.to_string(a) > osmund_shell.value.to_string(b)
-                            }
-                            if !swap { break }
-                            e.heap.arrays[ai][j - 1u64] = move b
-                            e.heap.arrays[ai][j] = move a
-                            j -= 1u64
-                        }
-                        i += 1u64
-                    }
-                }
-                return .Array { id: id }
-            }
+            if method == "sort" { e.sort_list(id, args); return .Array { id: id } }
             if method == "reverse" {
                 let ai = id.to_u64()
                 if ai < e.heap.arrays.len() {
@@ -5950,6 +6124,8 @@ priv fn Engine.eval_method_on_val(
                 }
                 return .Array { id: id }
             }
+            if e.list_method(id, method, args) is .Some(v) { return move v }
+            e.no_such("a list", method)
             .Undefined
         }
         .Object { id } => {
@@ -6055,7 +6231,9 @@ priv fn Engine.eval_method_on_val(
                     e.hypr_dispatch_queue.push(cmd)
                     e.hypr_refresh_requested = true
                 }
+                return .Undefined
             }
+            if !(mv is .Undefined) || !method.starts_with("to") { e.no_such("an object", method) }
             .Undefined
         }
         .RegExp { pattern, flags } => {
@@ -7538,4 +7716,35 @@ test "an object written as a property's value is made, and bindings follow it" {
     let _ = eng.invoke_method(rid, "go", none)
     eng.flush_bindings()
     std.test.assert_eq("after", osmund_shell.value.to_string(eng.get_prop(rid, "shown")), "é725")
+}
+
+test "lists do what JavaScript's lists do, and a name they don't know is said" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("lists.qml", "Item { id: root; function go(): string { const a = [1, 2, 3, 4, 5]; const cut = a.splice(1, 2, 'x', 'y', 'z'); const b = [1, 2]; b.splice(9, 0, 3); b.splice(-1, 1); const c = [3]; c.unshift(1, 2); const d = c.shift(); const rows = []; for (let i = 0; i < 40; i++) rows.push({ k: (i * 7) % 5, i: i }); rows.sort((p, q) => p.k - q.k); let calm = true; for (let i = 1; i < 40; i++) if (rows[i - 1].k > rows[i].k || (rows[i - 1].k === rows[i].k && rows[i - 1].i > rows[i].i)) calm = false; return JSON.stringify([a, cut, b, c, d, [1, 2, 3].reduce((s, v) => s + v, 10), [1, 2, 3].reduce((s, v) => s * v), ['a', 'b'].reduceRight((s, v) => s + v), [1, [2, [3]]].flat(), [1, [2, [3]]].flat(9), [1, 2].flatMap(v => [v, v * 2]), [1, 2, 1].lastIndexOf(1), [0, 0, 0].fill(7, 1), calm, [10, 9, 1].sort()]); } function odd() { [1].wobble(); [2].wobble(); 'a'.wobble(); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    std.test.assert_eq("lists", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "[[1,\"x\",\"y\",\"z\",4,5],[2,3],[1,2],[2,3],1,16,6,\"ba\",[1,2,[3]],[1,2,3],[1,2,2,4],2,[0,7,7],true,[1,10,9]]")
+    let before = eng.console.len()
+    let _ = eng.invoke_method(rid, "odd", none)
+    assert eng.console.len() == before + 2u64 && eng.console[before].contains("'wobble' of a list is not a function")
+}
+
+test "the Menu key and a window that asks for the keyboard" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("menu.qml", "PanelWindow { id: root; focusable: true; property string got: ''; Item { focus: true; Keys.onPressed: ev => { root.got += [ev.key === Qt.Key_Menu, ev.key === Qt.Key_Print, ev.key === Qt.Key_VolumeUp].join() + ' '; } } }")
+    eng.flush_bindings()
+    assert eng.nodes[rid.to_u64()].wlr_kb_focus == 2u32
+    for k in [0xFF67u32, 0xFF61u32, 0x1008FF13u32] { eng.dispatch_key_event(k, 0u32, true) }
+    std.test.assert_eq("keys", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "true,false,false false,true,false false,false,true ")
+}
+
+test "a FocusScope hands the keyboard to the item in it that asked" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("scope.qml", "Item { id: root; property string got: ''; FocusScope { id: outer; focus: true; Item { Item { id: a; focus: true; Keys.onPressed: ev => { root.got += 'a'; } } } FocusScope { id: inner; Item { id: b; focus: true; Keys.onPressed: ev => { root.got += 'b'; } } } } function go() { inner.forceActiveFocus(); } }")
+    eng.flush_bindings()
+    eng.dispatch_key_event(0xFF51u32, 0u32, true)
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    let _ = eng.invoke_method(rid, "go", none)
+    eng.dispatch_key_event(0xFF51u32, 0u32, true)
+    std.test.assert_eq("who got the keys", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "ab")
 }

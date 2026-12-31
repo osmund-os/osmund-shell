@@ -17,12 +17,18 @@ pub struct DecodedImage {
 pub struct FontEngine {
     priv images: Map<u64, DecodedImage>
     priv metric_cache: Map<u64, i32>
+    /// Real font files, once `load_faces` found them: Light, Regular, Medium, SemiBold, Bold,
+    /// mono Regular, mono Bold, then what to fall back on
+    priv faces: Vec<Option<osmund_shell.opentype.Face>>
+    priv letters: Map<u64, osmund_shell.opentype.Drawn>
 }
 
 pub fn FontEngine.new() -> FontEngine {
     FontEngine {
         images: Map.new()
         metric_cache: Map.new()
+        faces: Vec.new()
+        letters: Map.new()
     }
 }
 
@@ -105,13 +111,68 @@ pub fn FontEngine.open_font(mut _fe: FontEngine, _family: str, _weight: i32) -> 
     0i32
 }
 
+const FACE_FILES: [str; 8] = [
+    "opentype/inter/Inter-Light.otf", "opentype/inter/Inter-Regular.otf", "opentype/inter/Inter-Medium.otf"
+    "opentype/inter/Inter-SemiBold.otf", "opentype/inter/Inter-Bold.otf"
+    "truetype/jetbrains-mono/JetBrainsMono-Regular.ttf", "truetype/jetbrains-mono/JetBrainsMono-Bold.ttf"
+    "truetype/dejavu/DejaVuSans.ttf"
+]
+
+/// Reads the shell's typefaces, for a display where it draws its own text. Without them text keeps
+/// the built-in letters.
+pub fn FontEngine.load_faces(mut fe: FontEngine) needs { std.sys.Fs } {
+    fe.faces.clear()
+    for name in FACE_FILES {
+        let data: Option<Vec<u8>> = try std.sys.Fs.read("/usr/share/fonts/$name")
+        fe.faces.push(if move data is .Some(d) { osmund_shell.opentype.Face.open(move d) } else { .None })
+    }
+    if fe.faces[1u64] is .None { fe.faces.clear() }
+}
+
+fn face_for(family: str, weight: i32) -> u64 {
+    if is_mono_family(family) { return if weight >= 600i32 { 6u64 } else { 5u64 } }
+    if weight >= 650i32 { 4u64 } else if weight >= 550i32 { 3u64 } else if weight >= 480i32 { 2u64 }
+    else if weight > 0i32 && weight <= 350i32 { 0u64 } else { 1u64 }
+}
+
+/// Which face draws `cp`, and as which glyph.
+priv fn FontEngine.find_letter(fe: FontEngine, want: u64, cp: u32) -> (u64, u32) {
+    for f in [want, 1u64, 7u64] {
+        if fe.faces[f] is .Some(face) {
+            let g = face.glyph(cp)
+            if g != 0u32 { return (f, g) }
+        }
+    }
+    (1u64, 0u32)
+}
+
+priv fn FontEngine.real_width(fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> f64 {
+    let want = face_for(family, weight)
+    let bytes: [u8] = text
+    let pos: u64 = 0u64
+    let sum = 0.0
+    while pos < bytes.len() {
+        let (cp, next) = decode_utf8_at(bytes, pos)
+        pos = next
+        if cp < 32u32 { continue }
+        let (f, g) = fe.find_letter(want, cp)
+        if fe.faces[f] is .Some(face) { sum += face.advance(g) * px.to_f64() / face.units }
+    }
+    sum
+}
+
 /// Returns `(width_px, height_px, ascent_px, descent_px)` for UTF-8 text.
-pub fn FontEngine.measure_text(mut _fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> (i32, i32, i32, i32) {
-    let p = std.num.clamp(if px > 0i32 { px } else { 13i32 }, 6i32, 160i32)
+pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> (i32, i32, i32, i32) {
+    let p = std.num.clamp(if px > 0i32 { px } else { 13i32 }, 6i32, if fe.faces.len() > 0u64 { 480i32 } else { 160i32 })
     let line_h = std.num.max((p * 135i32 + 50i32) / 100i32, p + 2i32)
     let asc = (p * 82i32 + 50i32) / 100i32
     let desc = std.num.max(line_h - asc, 2i32)
     if text.is_empty() { return (0i32, line_h, asc, desc) }
+
+    if fe.faces.len() > 0u64 {
+        let w = fe.real_width(family, p, weight, text)
+        return (std.num.max((w + 0.999).to_i32(), 1i32), line_h, asc, desc)
+    }
 
     let mono = is_mono_family(family)
     let w_mul = if weight >= 650i32 { 106i32 } else if weight >= 550i32 { 103i32 } else { 100i32 }
@@ -230,26 +291,72 @@ priv fn blend_aa(dst: u32, src_rgb: u32, alpha: u32) -> u32 {
     (oa << 24u32) | (or_ << 16u32) | (og << 8u32) | ob
 }
 
-/// Renders UTF-8 text cleanly into `fb` using proportional anti-aliased glyph rasterization
-/// (returns 0 so `render.blood` falls through to its fast SIMD-friendly pixel rasterizer when appropriate,
-/// or paints directly with anti-aliased coverage for smooth headings & body text).
+/// Draws a line of text with its top left at `(x, y)`. Returns 0, having drawn nothing, when the
+/// typefaces aren't loaded and the built-in letters have to do.
 pub fn FontEngine.draw_text_aa(
-    mut _fe: FontEngine,
-    mut _fb: [u32],
-    _fb_w: i32,
-    _fb_h: i32,
-    _x: i32,
-    _y: i32,
-    _family: str,
-    _px: i32,
-    _weight: i32,
-    _text: str,
-    _argb: u32,
-    _clip: osmund_shell.layout.Rect,
+    mut fe: FontEngine,
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    family: str,
+    px: i32,
+    weight: i32,
+    text: str,
+    argb: u32,
+    clip: osmund_shell.layout.Rect,
 ) -> u64 {
-    // Returning 0 delegates cleanly to render.blood's pure-Bloodlang built-in rasterizer
-    // while keeping measure_text / elide / break_lines proportional & crisp.
-    0u64
+    if fe.faces.len() == 0u64 || px <= 0i32 { return 0u64 }
+    let want = face_for(family, weight)
+    let (_w, line_h, _a, _d) = fe.measure_text(family, px, weight, "")
+    let base = y
+    if fe.faces[want] is .Some(face) {
+        let k = px.to_f64() / face.units
+        base = y + ((line_h.to_f64() - (face.ascent + face.descent) * k) / 2.0 + face.ascent * k + 0.5).to_i32()
+    }
+    let x_lo = std.num.max(clip.x, 0i32)
+    let y_lo = std.num.max(clip.y, 0i32)
+    let x_hi = std.num.min(clip.x + clip.w, fb_w)
+    let y_hi = std.num.min(clip.y + clip.h, fb_h)
+    let ink = argb >> 24u32
+    let pen = x.to_f64()
+    let bytes: [u8] = text
+    let pos: u64 = 0u64
+    let painted: u64 = 1u64
+    while pos < bytes.len() {
+        let (cp, next) = decode_utf8_at(bytes, pos)
+        pos = next
+        if cp < 32u32 { continue }
+        let (f, g) = fe.find_letter(want, cp)
+        let key = (f << 56u64) | (px.to_u64() << 32u64) | g.to_u64()
+        let step = 0.0
+        if fe.faces[f] is .Some(face) {
+            step = face.advance(g) * px.to_f64() / face.units
+            if !fe.letters.contains(key) {
+                // Many sizes over a long day: start again rather than grow for ever
+                if fe.letters.len() > 1500u64 { fe.letters.clear() }
+                fe.letters.insert(key, face.draw(g, px))
+            }
+        }
+        if fe.letters.get_view(key) is .Some(l) {
+            let gx = (pen + 0.5).to_i32() + l.left
+            let gy = base + l.top
+            for yy in std.num.max(gy, y_lo)..std.num.min(gy + l.h, y_hi) {
+                let row = (yy * fb_w).to_u64()
+                let src = ((yy - gy) * l.w).to_u64()
+                for xx in std.num.max(gx, x_lo)..std.num.min(gx + l.w, x_hi) {
+                    let cover = l.cover[src + (xx - gx).to_u64()].to_u32()
+                    if cover == 0u32 { continue }
+                    let at = row + xx.to_u64()
+                    fb[at] = blend_aa(fb[at], argb, if ink == 255u32 { cover } else { cover * ink / 255u32 })
+                    painted += 1u64
+                }
+            }
+        }
+        pen += step
+    }
+    painted
 }
 
 priv fn image_key(source: str, w: i32, h: i32) -> u64 {

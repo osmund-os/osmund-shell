@@ -428,6 +428,8 @@ pub struct SceneNode {
     pub content_inside: bool
     /// The outermost item that turns it, itself included
     pub turned_by: u32
+    /// Its place in the order things are drawn in: a higher one lies in front
+    pub rank: u32
     /// The window it was last laid out in
     pub window: u32
     pub eff_opacity: f64
@@ -595,6 +597,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         content_inside: true
         turned_by: INVALID_NODE
         window: INVALID_NODE
+        rank: 0u32
         eff_opacity: 1.0
         has_clip: false
         clip_x: 0i32
@@ -2778,16 +2781,10 @@ pub fn Engine.dispatch_wheel(mut e: Engine, px: i32, py: i32, delta_y: i32) {
     let ch_sym = e.intern.intern("contentHeight")
     let changed = false
     e.sort_kinds()
-    let over = e.kinds.pointed.clone()
-    let at = over.len()
-    while at > 0u64 {
-        at -= 1u64
-        let i = over[at].to_u64()
-        if !e.nodes[i].computed_visible { continue }
+    for hit in e.tops(e.kinds.pointed, px, py) {
+        let i = hit.to_u64()
         let k = e.nodes[i].kind
         if k != .Flickable && k != .ListView && k != .GridView && k != .MouseArea && k != .WheelHandler { continue }
-        let inside = e.under_pointer(i, px, py)
-        if !inside { continue }
         let nid = e.nodes[i].id
         if k == .MouseArea || k == .WheelHandler {
             if e.nodes[i].handlers.contains("onWheel") {
@@ -3182,6 +3179,25 @@ priv fn Engine.under_pointer(e: Engine, ni: u64, px: i32, py: i32) -> bool {
     false
 }
 
+/// Which of these items the pointer is over, the one in front first. The order they were made in says nothing
+/// about that: a list behind an open page can get new entries any time.
+priv fn Engine.tops(e: Engine, items: [u32], px: i32, py: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new()
+    for id in items {
+        let i = id.to_u64()
+        if !e.nodes[i].alive || !e.nodes[i].computed_visible || !e.under_pointer(i, px, py) { continue }
+        let at = out.len()
+        out.push(id)
+        // Of two that were never drawn, the later one, as in a file
+        while at > 0u64 && e.nodes[out[at - 1u64].to_u64()].rank <= e.nodes[i].rank {
+            out[at] = out[at - 1u64]
+            at -= 1u64
+        }
+        out[at] = id
+    }
+    out
+}
+
 /// How far a finger moves before a press becomes a scroll.
 const DRAG_START: i32 = 10i32
 
@@ -3192,15 +3208,11 @@ priv fn Engine.begin_drag(mut e: Engine, px: i32, py: i32, hit_ma: u32) {
     e.dragging = false
     if hit_ma != INVALID_NODE && e.nodes[hit_ma.to_u64()].handlers.contains("onPositionChanged") { return }
     e.sort_kinds()
-    let at = e.kinds.pointed.len()
-    while at > 0u64 {
-        at -= 1u64
-        let i = e.kinds.pointed[at].to_u64()
+    for nid in e.tops(e.kinds.pointed, px, py) {
+        let i = nid.to_u64()
         let k = e.nodes[i].kind
-        if (k != .Flickable && k != .ListView && k != .GridView) || !e.nodes[i].computed_visible { continue }
-        if !e.under_pointer(i, px, py) { continue }
-        let nid = e.nodes[i].id
-        if hit_ma != INVALID_NODE && hit_ma > nid {
+        if k != .Flickable && k != .ListView && k != .GridView { continue }
+        if hit_ma != INVALID_NODE && e.nodes[hit_ma.to_u64()].rank > e.nodes[i].rank {
             let up = hit_ma
             while up != INVALID_NODE && up != nid { up = e.nodes[up.to_u64()].parent }
             if up != nid { return }
@@ -3241,6 +3253,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
     let hover_sym = e.intern.intern("hovered")
     let cursor_sym = e.intern.intern("cursorShape")
     let desired_cursor: u32 = 1u32
+    let front: u32 = 0u32
     e.sort_kinds()
     // What a handler makes or takes away has to wait for the next time
     let over = e.kinds.pointed.clone()
@@ -3254,6 +3267,8 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
             let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE))
             if inside {
                 let cs = osmund_shell.value.to_i64(e.get_prop_by_sym(nid, cursor_sym))
+                // The arrow is that of the item in front that asks for one
+                if e.nodes[i].rank < front { cs = 0i64 } else if cs != 0i64 { front = e.nodes[i].rank }
                 if cs == 13i64 { desired_cursor = 9u32 }       // Qt.PointingHandCursor -> pointer
                 else if cs == 4i64 { desired_cursor = 5u32 }   // Qt.IBeamCursor -> text
                 else if cs == 2i64 { desired_cursor = 7u32 }   // Qt.CrossCursor -> crosshair
@@ -3335,18 +3350,8 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
     // Focus any clicked TextInput / TextEdit
     if pressed {
         e.sort_kinds()
-        let at = e.kinds.texts.len()
-        while at > 0u64 {
-            at -= 1u64
-            let ti = e.kinds.texts[at].to_u64()
-            if e.nodes[ti].kind == .TextInput && e.nodes[ti].computed_visible {
-                let inside = e.under_pointer(ti, px, py)
-                if inside {
-                    let tnid = e.nodes[ti].id
-                    e.give_focus(tnid)
-                    break
-                }
-            }
+        for hit in e.tops(e.kinds.texts, px, py) {
+            if e.nodes[hit.to_u64()].kind == .TextInput { e.give_focus(hit); break }
         }
     }
 
@@ -3356,16 +3361,10 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
     let en_sym = e.intern.intern("enabled")
     let hit_ma = INVALID_NODE
     e.sort_kinds()
-    let at = e.kinds.pointed.len()
-    while at > 0u64 {
-        at -= 1u64
-        let i = e.kinds.pointed[at].to_u64()
-        if e.nodes[i].kind != .MouseArea || !e.nodes[i].computed_visible { continue }
-        let nid = e.nodes[i].id
+    for nid in e.tops(e.kinds.pointed, px, py) {
+        if e.nodes[nid.to_u64()].kind != .MouseArea { continue }
         let en_v = e.get_prop_by_sym(nid, en_sym)
         if en_v is .Bool { v } && !v { continue }
-        let inside = e.under_pointer(i, px, py)
-        if !inside { continue }
         let acc_v = e.get_prop_by_sym(nid, acc_sym)
         let acc_mask: i64 = match acc_v {
             .Int { v } => v

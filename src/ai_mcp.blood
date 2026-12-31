@@ -657,9 +657,13 @@ pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str,
         let cy = rt.eng.nodes[ni].abs_y + std.num.max(rt.eng.nodes[ni].comp_h / 2i32, 0i32)
         let sid = node_semantic_id(mut rt.eng, nid)
         let nm = node_semantic_name(mut rt.eng, nid)
+        // In the window it is in: another may lie in the same place on the screen
+        let real = rt.eng.pointer_window
+        rt.eng.pointer_window = rt.eng.nodes[ni].window
         let _ = rt.eng.dispatch_pointer_motion(cx, cy)
         rt.eng.dispatch_pointer_button(cx, cy, wl_btn, true)
         rt.eng.dispatch_pointer_button(cx, cy, wl_btn, false)
+        rt.eng.pointer_window = real
         rt.eng.expand_repeaters()
         rt.eng.sync_loaders()
         return Option.Some("{\"ok\":true,\"action\":\"${if btn_str == "right" { "right_click" } else { "click" }}\",\"id\":\"${json_esc(sid)}\",\"node_id\":$nid,\"name\":\"${json_esc(nm)}\",\"point\":{\"x\":$cx,\"y\":$cy}}")
@@ -678,7 +682,10 @@ pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str,
         let cy = rt.eng.nodes[ni].abs_y + std.num.max(rt.eng.nodes[ni].comp_h / 2i32, 0i32)
         let sid = node_semantic_id(mut rt.eng, nid)
         let nm = node_semantic_name(mut rt.eng, nid)
+        let real = rt.eng.pointer_window
+        rt.eng.pointer_window = rt.eng.nodes[ni].window
         let _ = rt.eng.dispatch_pointer_motion(cx, cy)
+        rt.eng.pointer_window = real
         return Option.Some("{\"ok\":true,\"action\":\"hover\",\"id\":\"${json_esc(sid)}\",\"node_id\":$nid,\"name\":\"${json_esc(nm)}\",\"point\":{\"x\":$cx,\"y\":$cy}}")
     }
     if op == "AI_FOCUS" && parts.len() >= 2u64 {
@@ -749,7 +756,10 @@ pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str,
         let cx = rt.eng.nodes[ni].abs_x + std.num.max(rt.eng.nodes[ni].comp_w / 2i32, 0i32)
         let cy = rt.eng.nodes[ni].abs_y + std.num.max(rt.eng.nodes[ni].comp_h / 2i32, 0i32)
         let sid = node_semantic_id(mut rt.eng, nid)
+        let real = rt.eng.pointer_window
+        rt.eng.pointer_window = rt.eng.nodes[ni].window
         rt.eng.dispatch_wheel(cx, cy, delta)
+        rt.eng.pointer_window = real
         return Option.Some("{\"ok\":true,\"action\":\"scroll\",\"id\":\"${json_esc(sid)}\",\"node_id\":$nid,\"delta_y\":$delta}")
     }
     if op == "AI_SET_PROP" && parts.len() >= 4u64 {

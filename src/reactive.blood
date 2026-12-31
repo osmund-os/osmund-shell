@@ -388,6 +388,8 @@ pub struct SceneNode {
     pub max_h: f64
     pub seen_mw: i32
     pub seen_mh: i32
+    /// Where a `PopupWindow`'s `anchor` puts it on the screen, once that's known
+    pub popup_at: Option<(i32, i32)>
     // Geometry last seen by bindings, and the text/font last measured
     pub seen_w: i32
     pub seen_h: i32
@@ -547,6 +549,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         max_h: 1000000.0
         seen_mw: 0i32
         seen_mh: 0i32
+        popup_at: .None
         seen_w: 0i32
         seen_h: 0i32
         text_key: 0u64
@@ -3223,6 +3226,12 @@ priv fn int_in_base(n: i64, base: i64) -> str {
     b.to_str() ?? "$n"
 }
 
+test "a script may call itself deeply" {
+    let e = Engine.new()
+    let root = e.load_qml_source("deep.qml", "Item { function d(n) { return n === 0 ? 0 : 1 + d(n - 1) } }")
+    assert osmund_shell.value.to_i64(e.invoke_method(root, "d", [.Int { v: 40i64 }])) == 40i64
+}
+
 test "whole numbers print in other bases" {
     assert int_in_base(255i64, 16i64) == "ff"
     assert int_in_base(-10i64, 2i64) == "-1010"
@@ -3665,22 +3674,21 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
             return .Undefined
         }
     }
-    if method_name == "mapToItem" {
-        let px = if args.len() >= 2u64 { osmund_shell.value.to_f64(args[1u64]) } else { 0.0 }
-        let py = if args.len() >= 3u64 { osmund_shell.value.to_f64(args[2u64]) } else { 0.0 }
-        let gx = e.nodes[ni].abs_x.to_f64() + px
-        let gy = e.nodes[ni].abs_y.to_f64() + py
-        if args.len() >= 1u64 {
-            if args[0u64] is .NodeRef { id: tid } {
-                if tid.to_u64() < e.nodes.len() {
-                    gx -= e.nodes[tid.to_u64()].abs_x.to_f64()
-                    gy -= e.nodes[tid.to_u64()].abs_y.to_f64()
-                }
-            }
+    if method_name == "mapToItem" || method_name == "mapFromItem" || method_name == "mapToGlobal" || method_name == "mapFromGlobal" {
+        let global = method_name.ends_with("Global")
+        let at: u64 = if global { 0u64 } else { 1u64 }
+        let (px, py) = if args.len() > at && args[at] is .Object { id } {
+            (osmund_shell.value.to_f64(e.heap.obj_get(id, "x")), osmund_shell.value.to_f64(e.heap.obj_get(id, "y")))
+        } else {
+            (if args.len() > at { osmund_shell.value.to_f64(args[at]) } else { 0.0 }, if args.len() > at + 1u64 { osmund_shell.value.to_f64(args[at + 1u64]) } else { 0.0 })
         }
+        // No item means the window's own coordinates
+        let other = if global { INVALID_NODE } else if args.len() >= 1u64 && args[0u64] is .NodeRef { id } { id } else { e.window_of(node_id) }
+        let (ox, oy) = if other != INVALID_NODE && other.to_u64() < e.nodes.len() { (e.nodes[other.to_u64()].abs_x, e.nodes[other.to_u64()].abs_y) } else { (0i32, 0i32) }
+        let sign = if method_name.starts_with("mapTo") { 1.0 } else { -1.0 }
         let pt = e.heap.alloc_object()
-        e.heap.obj_set(pt, "x", .Num { v: gx })
-        e.heap.obj_set(pt, "y", .Num { v: gy })
+        e.heap.obj_set(pt, "x", .Num { v: px + sign * (e.nodes[ni].abs_x - ox).to_f64() })
+        e.heap.obj_set(pt, "y", .Num { v: py + sign * (e.nodes[ni].abs_y - oy).to_f64() })
         return .Object { id: pt }
     }
     if method_name == "itemAt" && args.len() >= 1u64 {
@@ -3810,7 +3818,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
                 || name == "Polkit" || name == "Pam" || name == "PamResult"
                 || name == "ToplevelManager" || name == "WindowManager"
                 || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock"
-                || name == "Image" {
+                || name == "Image" || name == "Edges" || name == "PopupAdjustment" {
                 return .Str { v: "__GLOBAL__$name" }
             }
             // Namespace-aliased imports (`import qs.Commons as Commons`)
@@ -3923,7 +3931,174 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
     if e.js_libs.get_view(name) is .Some(oid) {
         return .Object { id: oid }
     }
+    // 7. The object's own `font`, `border`, `anchor`...
+    if is_group(name) && node_id != INVALID_NODE { return group_ref(node_id, name) }
     .Undefined
+}
+
+/// Qt's `Accessible.Role`.
+priv const ACCESSIBLE_ROLES: [(str, i64); 76] = [
+    ("NoRole", 0i64), ("TitleBar", 1i64), ("MenuBar", 2i64), ("ScrollBar", 3i64), ("Grip", 4i64), ("Sound", 5i64),
+    ("Cursor", 6i64), ("Caret", 7i64), ("AlertMessage", 8i64), ("Window", 9i64), ("Client", 10i64), ("PopupMenu", 11i64),
+    ("MenuItem", 12i64), ("ToolTip", 13i64), ("Application", 14i64), ("Document", 15i64), ("Pane", 16i64), ("Chart", 17i64),
+    ("Dialog", 18i64), ("Border", 19i64), ("Grouping", 20i64), ("Separator", 21i64), ("ToolBar", 22i64), ("StatusBar", 23i64),
+    ("Table", 24i64), ("ColumnHeader", 25i64), ("RowHeader", 26i64), ("Column", 27i64), ("Row", 28i64), ("Cell", 29i64),
+    ("Link", 30i64), ("HelpBalloon", 31i64), ("Assistant", 32i64), ("List", 33i64), ("ListItem", 34i64), ("Tree", 35i64),
+    ("TreeItem", 36i64), ("PageTab", 37i64), ("PropertyPage", 38i64), ("Indicator", 39i64), ("Graphic", 40i64), ("StaticText", 41i64),
+    ("EditableText", 42i64), ("Button", 43i64), ("CheckBox", 44i64), ("RadioButton", 45i64), ("ComboBox", 46i64), ("ProgressBar", 48i64),
+    ("Dial", 49i64), ("HotkeyField", 50i64), ("Slider", 51i64), ("SpinBox", 52i64), ("Canvas", 53i64), ("Animation", 54i64),
+    ("Equation", 55i64), ("ButtonDropDown", 56i64), ("ButtonMenu", 57i64), ("ButtonDropGrid", 58i64), ("Whitespace", 59i64), ("PageTabList", 60i64),
+    ("Clock", 61i64), ("Splitter", 62i64), ("LayeredPane", 128i64), ("Terminal", 129i64), ("Desktop", 130i64), ("Paragraph", 131i64),
+    ("WebDocument", 132i64), ("Section", 133i64), ("Notification", 134i64), ("ColorChooser", 1028i64), ("Footer", 1038i64), ("Form", 1040i64),
+    ("Heading", 1044i64), ("Note", 1051i64), ("ComplementaryContent", 1068i64), ("UserRole", 65535i64)
+]
+
+/// Nested expressions and statements, together, before a script is stopped. At 600 the worst script tried
+/// fills 8.0 of the stack's 8 MB; this leaves a third of it.
+priv const MAX_EVAL_DEPTH: u32 = 400u32
+
+/// Names whose properties are kept flat (`font.pixelSize`, `anchor.rect.x`, `Accessible.role`).
+priv fn is_group(name: str) -> bool {
+    name == "font" || name == "border" || name == "anchors" || name == "anchor" || name == "margins"
+        || name == "Accessible" || name == "WlrLayershell" || name == "Layout"
+}
+
+/// Stands for such a group of an object until one of its properties is asked for or set.
+priv fn group_ref(id: u32, name: str) -> osmund_shell.value.QmlVal {
+    .Str { v: "__GROUP__$id $name" }
+}
+
+priv fn group_of(v: str) -> Option<(u32, str)> {
+    if !v.starts_with("__GROUP__") { return .None }
+    try {
+        let p = v[9u64..v.len()].split_once(" ")?
+        let id = std.num.parse_u64(p.before)?
+        Option.Some((id.to_u32(), p.after.clone()))
+    } catch { _ => Option.None }
+}
+
+/// What a property reads as before anything sets it.
+priv fn Engine.unset_prop(mut e: Engine, id: u32, prop: str) -> osmund_shell.value.QmlVal {
+    let ni = id.to_u64()
+    if ni >= e.nodes.len() { return .Undefined }
+    let window = match e.nodes[ni].kind { .PanelWindow | .PopupWindow | .FloatingWindow => true, _ => false }
+    if window && prop == "screen" {
+        return if e.heap.arr_len(e.screen_arr_id) > 0u64 { e.heap.arr_get(e.screen_arr_id, 0u64) } else { .Null }
+    }
+    let item = match e.nodes[ni].kind {
+        .Item | .Rectangle | .Text | .Image | .MouseArea | .TextInput | .Row | .Column | .RowLayout | .ColumnLayout
+            | .GridLayout | .Grid | .Flow | .Flickable | .ListView | .GridView | .Canvas | .Shape | .Loader | .Repeater => true
+        _ => false
+    }
+    // A window stands for its own `contentItem`
+    if !item && !window { return .Undefined }
+    if prop == "width" || prop == "height" { return .Num { v: 0.0 } }
+    if prop == "opacity" || prop == "scale" { return .Num { v: 1.0 } }
+    if prop == "x" || prop == "y" || prop == "z" || prop == "rotation" { return .Num { v: 0.0 } }
+    if prop == "enabled" { return .Bool { v: true } }
+    if prop == "clip" || prop == "focus" || prop == "activeFocus" { return .Bool { v: false } }
+    .Undefined
+}
+
+priv fn Engine.unset_group_prop(e: Engine, id: u32, key: str) -> osmund_shell.value.QmlVal {
+    let ni = id.to_u64()
+    if ni >= e.nodes.len() { return .Undefined }
+    if key == "Accessible.role" { return .Int { v: 0i64 } }
+    if key == "Accessible.name" || key == "Accessible.description" { return .Str { v: "" } }
+    if key == "Accessible.ignored" || key == "Accessible.passwordEdit" { return .Bool { v: false } }
+    if key == "WlrLayershell.namespace" { return .Str { v: "quickshell" } }
+    if key == "WlrLayershell.layer" { return .Int { v: e.nodes[ni].wlr_layer.to_i64() } }
+    if key == "anchor.rect.width" || key == "anchor.rect.height" { return .Num { v: 1.0 } }
+    if key.starts_with("anchor.rect.") || key.starts_with("anchor.margins.") { return .Num { v: 0.0 } }
+    if key == "font.pixelSize" { return .Int { v: e.nodes[ni].font_px.to_i64() } }
+    if key == "font.weight" { return .Int { v: e.nodes[ni].font_weight.to_i64() } }
+    if key == "font.bold" { return .Bool { v: e.nodes[ni].font_weight >= 700i32 } }
+    if key == "font.family" { return .Str { v: e.nodes[ni].font_family.clone() } }
+    if key == "border.width" { return .Num { v: e.nodes[ni].border_w } }
+    if key == "border.color" { return .Color { argb: e.nodes[ni].border_color } }
+    .Undefined
+}
+
+priv const EDGE_TOP: i64 = 1i64
+priv const EDGE_LEFT: i64 = 2i64
+priv const EDGE_RIGHT: i64 = 4i64
+priv const EDGE_BOTTOM: i64 = 8i64
+priv const SLIDE_X: i64 = 1i64
+priv const SLIDE_Y: i64 = 2i64
+priv const FLIP_X: i64 = 4i64
+priv const FLIP_Y: i64 = 8i64
+
+/// One axis of a popup's place: the anchor box is `at`..`at + len`, the popup is `size` long. `edge` and
+/// `grav` are -1 (top or left), 1 (bottom or right) or 0 (the middle).
+priv fn popup_axis(at: i32, len: i32, size: i32, edge: i32, grav: i32, flip: bool, slide: bool, room: i32) -> i32 {
+    let place = if edge < 0i32 { at } else if edge > 0i32 { at + len } else { at + len / 2i32 }
+    let pos = if grav < 0i32 { place - size } else if grav > 0i32 { place } else { place - size / 2i32 }
+    if pos >= 0i32 && pos + size <= room { return pos }
+    if flip && (edge != 0i32 || grav != 0i32) {
+        let other = popup_axis(at, len, size, -edge, -grav, false, false, room)
+        if other >= 0i32 && other + size <= room { return other }
+    }
+    if slide { std.num.clamp(pos, 0i32, std.num.max(room - size, 0i32)) } else { pos }
+}
+
+/// The window an item is in.
+priv fn Engine.window_of(e: Engine, id: u32) -> u32 {
+    let at = id
+    while at != INVALID_NODE && at.to_u64() < e.nodes.len() {
+        match e.nodes[at.to_u64()].kind {
+            .PanelWindow | .PopupWindow | .FloatingWindow | .WlSessionLockSurface => { return at }
+            _ => {}
+        }
+        at = e.nodes[at.to_u64()].parent
+    }
+    INVALID_NODE
+}
+
+priv fn edge_side(bits: i64, low: i64, high: i64) -> i32 {
+    (if (bits & high) != 0i64 { 1i32 } else { 0i32 }) - (if (bits & low) != 0i64 { 1i32 } else { 0i32 })
+}
+
+/// Works out where each open `PopupWindow` with an `anchor` goes. True when one moved.
+pub fn Engine.place_popups(mut e: Engine, room_w: i32, room_h: i32) -> bool {
+    let moved = false
+    for i in 0..e.nodes.len() {
+        if e.nodes[i].kind != .PopupWindow || !e.nodes[i].alive || !e.nodes[i].visible { continue }
+        let id = e.nodes[i].id
+        let item = if e.get_prop(id, "anchor.item") is .NodeRef { id: a } { a } else { INVALID_NODE }
+        let base = if item != INVALID_NODE { item } else if e.get_prop(id, "anchor.window") is .NodeRef { id: a } { a } else { INVALID_NODE }
+        if base == INVALID_NODE || base.to_u64() >= e.nodes.len() { continue }
+        let bi = base.to_u64()
+        let names: [str; 10] = ["anchor.rect.x", "anchor.rect.y", "anchor.rect.width", "anchor.rect.height",
+            "anchor.margins.left", "anchor.margins.top", "anchor.margins.right", "anchor.margins.bottom", "anchor.edges", "anchor.gravity"]
+        let n: [i32; 10] = [0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32, -1i32, -1i32]
+        let boxed = false
+        for k in 0..10u64 {
+            let v = e.get_prop(id, names[k])
+            if v is .Undefined || v is .Null { continue }
+            n[k] = std.f64.round(osmund_shell.value.to_f64(v)).to_i32()
+            if k < 4u64 { boxed = true }
+        }
+        // An item is its own box until a rectangle inside it is asked for
+        let own = item != INVALID_NODE && !boxed
+        let w = if own { e.nodes[bi].comp_w } else { std.num.max(n[2u64], 1i32) }
+        let h = if own { e.nodes[bi].comp_h } else { std.num.max(n[3u64], 1i32) }
+        let x = e.nodes[bi].abs_x + n[0u64] + n[4u64]
+        let y = e.nodes[bi].abs_y + n[1u64] + n[5u64]
+        let edges = if n[8u64] < 0i32 { EDGE_TOP | EDGE_LEFT } else { n[8u64].to_i64() }
+        let grav = if n[9u64] < 0i32 { EDGE_BOTTOM | EDGE_RIGHT } else { n[9u64].to_i64() }
+        let adj_v = e.get_prop(id, "anchor.adjustment")
+        let adj = if adj_v is .Undefined { SLIDE_X | SLIDE_Y } else { osmund_shell.value.to_i64(adj_v) }
+        let px = popup_axis(x, w - n[4u64] - n[6u64], e.nodes[i].comp_w, edge_side(edges, EDGE_LEFT, EDGE_RIGHT), edge_side(grav, EDGE_LEFT, EDGE_RIGHT),
+            (adj & FLIP_X) != 0i64, (adj & SLIDE_X) != 0i64, room_w)
+        let py = popup_axis(y, h - n[5u64] - n[7u64], e.nodes[i].comp_h, edge_side(edges, EDGE_TOP, EDGE_BOTTOM), edge_side(grav, EDGE_TOP, EDGE_BOTTOM),
+            (adj & FLIP_Y) != 0i64, (adj & SLIDE_Y) != 0i64, room_h)
+        let same = if e.nodes[i].popup_at is .Some((ox, oy)) { ox == px && oy == py } else { false }
+        if !same {
+            e.nodes[i].popup_at = .Some((px, py))
+            moved = true
+        }
+    }
+    moved
 }
 
 priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop: str) -> osmund_shell.value.QmlVal {
@@ -3933,7 +4108,11 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
             if prop == "children" && id.to_u64() < e.nodes.len() {
                 let nch = e.nodes[id.to_u64()].children.len()
                 let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(nch)
-                for ci in 0..nch { out.push(.NodeRef { id: e.nodes[id.to_u64()].children[ci] }) }
+                for ci in 0..nch {
+                    let ch = e.nodes[id.to_u64()].children[ci]
+                    // Only what can be seen; timers and the like are in Qt's `data`
+                    if ch.to_u64() < e.nodes.len() && !osmund_shell.layout.is_non_layout_item(e.nodes[ch.to_u64()].kind) { out.push(.NodeRef { id: ch }) }
+                }
                 return .Array { id: e.heap.alloc_array(move out) }
             }
             if prop == "contentItem" { return .NodeRef { id: id } }
@@ -3953,9 +4132,11 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
             }
             let sym = e.intern.lookup(prop)
             if sym != osmund_shell.intern.SYM_INVALID {
-                return e.get_prop_by_sym(id, sym)
+                let v = e.get_prop_by_sym(id, sym)
+                if !(v is .Undefined) { return v }
             }
-            .Undefined
+            if is_group(prop) { return group_ref(id, prop) }
+            e.unset_prop(id, prop)
         }
         .Object { id } => {
             if prop == "size" && osmund_shell.value.to_bool(e.heap.obj_get(id, "__is_set")) {
@@ -3981,6 +4162,13 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
         .Str { v } => {
             if v.starts_with("__GLOBAL__") {
                 return e.eval_global_prop(v[10u64..v.len()], prop)
+            }
+            if group_of(v) is .Some((nid, name)) {
+                let key = "$name.$prop"
+                let got = e.get_prop(nid, key)
+                if !(got is .Undefined) { return got }
+                if key == "anchor.rect" || key == "anchor.margins" { return group_ref(nid, key) }
+                return e.unset_group_prop(nid, key)
             }
             if v.starts_with("__NS__") {
                 let ns = v[6u64..v.len()]
@@ -4361,6 +4549,26 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             return .Object { id: oid }
         }
     }
+    if gname == "Edges" {
+        if prop == "None" { return .Int { v: 0i64 } }
+        if prop == "Top" { return .Int { v: EDGE_TOP } }
+        if prop == "Left" { return .Int { v: EDGE_LEFT } }
+        if prop == "Right" { return .Int { v: EDGE_RIGHT } }
+        if prop == "Bottom" { return .Int { v: EDGE_BOTTOM } }
+    }
+    if gname == "PopupAdjustment" {
+        if prop == "None" { return .Int { v: 0i64 } }
+        if prop == "SlideX" { return .Int { v: SLIDE_X } }
+        if prop == "SlideY" { return .Int { v: SLIDE_Y } }
+        if prop == "Slide" { return .Int { v: SLIDE_X | SLIDE_Y } }
+        if prop == "FlipX" { return .Int { v: FLIP_X } }
+        if prop == "FlipY" { return .Int { v: FLIP_Y } }
+        if prop == "Flip" { return .Int { v: FLIP_X | FLIP_Y } }
+        if prop == "ResizeX" { return .Int { v: 16i64 } }
+        if prop == "ResizeY" { return .Int { v: 32i64 } }
+        if prop == "Resize" { return .Int { v: 48i64 } }
+        if prop == "All" { return .Int { v: 63i64 } }
+    }
     if gname == "Image" {
         if prop == "Null" { return .Int { v: 0i64 } }
         if prop == "Ready" { return .Int { v: 1i64 } }
@@ -4414,25 +4622,7 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "Infinite" { return .Int { v: -1i64 } }
     }
     if gname == "Accessible" {
-        if prop == "Button" { return .Int { v: 43i64 } }
-        if prop == "StaticText" { return .Int { v: 41i64 } }
-        if prop == "Heading" { return .Int { v: 138i64 } }
-        if prop == "RadioButton" { return .Int { v: 45i64 } }
-        if prop == "CheckBox" { return .Int { v: 44i64 } }
-        if prop == "EditableText" { return .Int { v: 42i64 } }
-        if prop == "List" { return .Int { v: 33i64 } }
-        if prop == "ListItem" { return .Int { v: 34i64 } }
-        if prop == "Dialog" { return .Int { v: 18i64 } }
-        if prop == "AlertMessage" { return .Int { v: 8i64 } }
-        if prop == "Slider" { return .Int { v: 51i64 } }
-        if prop == "ProgressBar" { return .Int { v: 48i64 } }
-        if prop == "MenuItem" { return .Int { v: 12i64 } }
-        if prop == "PopupMenu" { return .Int { v: 11i64 } }
-        if prop == "PageTab" { return .Int { v: 37i64 } }
-        if prop == "PageTabList" { return .Int { v: 60i64 } }
-        if prop == "Grouping" { return .Int { v: 20i64 } }
-        if prop == "Link" { return .Int { v: 30i64 } }
-        if prop == "Window" { return .Int { v: 9i64 } }
+        for r in ACCESSIBLE_ROLES { if r.0 == prop { return .Int { v: r.1 } } }
     }
     if gname == "WlrLayer" {
         if prop == "Background" { return .Int { v: 0i64 } }
@@ -5596,7 +5786,7 @@ priv fn Engine.eval_expr(
     scope_root: u32,
     expr_id: u32,
 ) -> osmund_shell.value.QmlVal {
-    if expr_id == osmund_shell.ast.NO_NODE || e.eval_depth > 48u32 { return .Undefined }
+    if expr_id == osmund_shell.ast.NO_NODE || e.eval_depth > MAX_EVAL_DEPTH { return .Undefined }
     let di = doc_id.to_u64()
     if di >= e.docs.len() || expr_id.to_u64() >= e.docs[di].arena.exprs.len() { return .Undefined }
     e.eval_depth += 1u32
@@ -6355,6 +6545,10 @@ priv fn Engine.eval_assign_target(
                     if !e.set_audio(id, prop, val) { e.heap.obj_set(id, prop, move val) }
                 }
                 .Str { v } => {
+                    if group_of(v) is .Some((nid, name)) {
+                        e.set_prop(nid, "$name.$prop", move val)
+                        return
+                    }
                     if v == "__GLOBAL__Pipewire" && prop.starts_with("preferredDefaultAudio") {
                         if val is .Object { id } { e.choose_audio(id, prop.ends_with("Sink")) }
                     }
@@ -6409,7 +6603,7 @@ priv fn Engine.eval_stmt(
     scope_root: u32,
     stmt_id: u32,
 ) -> EvalFlow {
-    if stmt_id == osmund_shell.ast.NO_NODE || e.eval_depth > 48u32 { return flow_ok(.Undefined) }
+    if stmt_id == osmund_shell.ast.NO_NODE || e.eval_depth > MAX_EVAL_DEPTH { return flow_ok(.Undefined) }
     let di = doc_id.to_u64()
     if di >= e.docs.len() || stmt_id.to_u64() >= e.docs[di].arena.stmts.len() { return flow_ok(.Undefined) }
 

@@ -724,7 +724,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let ev = osmund_shell.wl_ffi.empty_event()
             while osmund_shell.wl_ffi.poll_event(mut ctx, mut ev) > 0i32 {
                 if ev.kind == osmund_shell.wl_ffi.EVT_CLOSED {
-                    rt.running = false
+                    if ev.surface_id == 0u32 { rt.running = false } else { rt.close_window(ev.surface_id) }
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_ENTER || ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
                     let (ox, oy) = rt.surface_origin(ev.surface_id)
                     last_ptr_x = ox + ev.a

@@ -1170,6 +1170,20 @@ pub fn ShellRuntime.surface_origin(rt: ShellRuntime, surface_id: u32) -> (i32, i
     (0i32, 0i32)
 }
 
+/// The close button of a `FloatingWindow`: it hides, and the config decides whether to quit.
+pub fn ShellRuntime.close_window(mut rt: ShellRuntime, surface_id: u32) {
+    for i in 0..rt.surfaces.len() {
+        if rt.surfaces[i].wl_surface_id != surface_id { continue }
+        let nid = rt.surfaces[i].node_id
+        rt.eng.set_prop(nid, "visible", .Bool { v: false })
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        rt.eng.invoke_handler(nid, "onClosed", none)
+        rt.eng.flush_bindings()
+        rt.eng.layout_dirty = true
+        return
+    }
+}
+
 priv fn node_in_window_subtree(nodes: [osmund_shell.reactive.SceneNode], nid: u32, win_nid: u32) -> bool {
     let cur = nid
     let hops: u32 = 0u32
@@ -1260,7 +1274,8 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) {
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
         }
         rt.layout.compute(mut rt.eng.nodes, rt.eng.root_node, rt.vp_width, rt.vp_height)
-        let moved = false
+        // A popup's place depends on where what it's anchored to has come to lie
+        let moved = rt.eng.place_popups(rt.vp_width, rt.vp_height)
         for i in 0..rt.eng.nodes.len() {
             let id = rt.eng.nodes[i].id
             if rt.eng.nodes[i].abs_x != rt.eng.nodes[i].seen_x || rt.eng.nodes[i].abs_y != rt.eng.nodes[i].seen_y {
@@ -1342,13 +1357,78 @@ pub fn ShellRuntime.safe_area_for_monitor(rt: ShellRuntime, mon: str) -> SafeAre
     rt.active_safe_area()
 }
 
+/// The text of the window being painted (`win_paint`), for the host to draw over its picture.
+priv fn ShellRuntime.text_runs(
+    mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx, win_x: i32, win_y: i32, win_w: i32, win_h: i32,
+) -> (Vec<ui.engine.TextRun>, std.bytes.Bytes) {
+    let runs: Vec<ui.engine.TextRun> = Vec.with_capacity(64u64)
+    let bytes = std.bytes.Bytes.with_capacity(512u64)
+    for pi in 0..rt.win_paint.len() {
+        let i = rt.win_paint[pi].to_u64()
+        if i >= rt.eng.nodes.len() { continue }
+        let kind = rt.eng.nodes[i].kind
+        if (kind != .Text && kind != .TextInput) || !rt.eng.nodes[i].computed_visible || rt.eng.nodes[i].text.is_empty() { continue }
+        let c = rt.eng.nodes[i].color
+        let a = std.num.clamp((((c >> 24u32) & 0xFFu32).to_f64() * rt.eng.nodes[i].eff_opacity).to_i64(), 0i64, 255i64).to_u8()
+        if a == 0u8 { continue }
+        let clip = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: win_w, h: win_h }
+        if rt.eng.nodes[i].has_clip {
+            clip = osmund_shell.layout.Rect.intersect(clip, osmund_shell.layout.Rect {
+                x: rt.eng.nodes[i].clip_x - win_x, y: rt.eng.nodes[i].clip_y - win_y, w: rt.eng.nodes[i].clip_w, h: rt.eng.nodes[i].clip_h
+            })
+        }
+        if clip.is_empty() { continue }
+        let clip_r = ui.Rect.new(clip.x.to_f32(), clip.y.to_f32(), clip.w.to_f32(), clip.h.to_f32())
+        let fam = rt.eng.nodes[i].font_family.clone()
+        let weight = rt.eng.nodes[i].font_weight
+        let px = std.num.clamp(rt.eng.nodes[i].font_px, 6i32, 160i32)
+        let base = osmund_shell.wl_ffi.face_for(mut ctx, fam, weight)
+        for ln in osmund_shell.text.lines(rt.eng.nodes[i], mut rt.font_eng) {
+            if osmund_shell.text.is_covered(rt.eng.nodes, rt.win_paint, pi, ln) { continue }
+            let x = ln.x - win_x
+            for p in osmund_shell.text.pieces(ln.text, base) {
+                let part = ln.text[p.from..p.to].clone()
+                let w = rt.font_eng.measure_text(fam, px, weight, part).0
+                let off = bytes.len().to_u32()
+                bytes.push_str(part)
+                let r = ui.Rect.new(x.to_f32(), (ln.y - win_y).to_f32(), std.num.max(w, 1i32).to_f32() + 2.0f32, ln.h.to_f32())
+                runs.push(ui.engine.text_run(r, clip_r, off, part.len().to_u32(), px.to_f32(), p.face, 0u8,
+                    ((c >> 16u32) & 0xFFu32).to_u8(), ((c >> 8u32) & 0xFFu32).to_u8(), (c & 0xFFu32).to_u8(), a))
+                x += w
+            }
+        }
+    }
+    (move runs, move bytes)
+}
+
+/// Asks the host for the text widths the layout guessed at. True when it answered any.
+priv fn ShellRuntime.learn_widths(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx) -> bool needs { ui.WindowHost } {
+    let wants = std.mem.replace(mut rt.font_eng.wants, Vec.new())
+    let learned = false
+    for w in wants {
+        if osmund_shell.wl_ffi.measure(mut ctx, w.family, w.weight, w.px, w.text) is .Some(got) {
+            rt.font_eng.learn_width(w.key, got)
+            learned = true
+        }
+    }
+    if learned { for i in 0..rt.eng.nodes.len() { rt.eng.nodes[i].text_key = 0u64 } }
+    learned
+}
+
 /// Creates/updates/destroys per-window Wayland layer-shell / popup / toplevel / session-lock surfaces
 /// and commits independent per-window rendered ARGB8888 frames with window-local damage tracking.
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     mut ctx: osmund_shell.wl_ffi.OssCtx,
 ) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs } {
+    rt.font_eng.live = !osmund_shell.wl_ffi.is_headless(ctx)
     if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
+    // Eliding and wrapping try one width after another, so it takes a few rounds
+    let round: u32 = 0u32
+    while round < 6u32 && rt.font_eng.wants.len() > 0u64 && rt.learn_widths(mut ctx) {
+        rt.settle_layout()
+        round += 1u32
+    }
     rt.eng.damage_dirty = false
 
     // 1. Activate or release session lock if any WlSessionLock node toggled `locked`
@@ -1547,95 +1627,7 @@ pub fn ShellRuntime.present_wayland(
             )
             if !dmg.is_empty() {
                 if !osmund_shell.wl_ffi.is_headless(ctx) {
-                    // Build native GPU HarfBuzz + FreeType + Fontconfig TextRuns at exact fractional HiDPI
-                    let text_runs: Vec<ui.engine.TextRun> = Vec.with_capacity(64u64)
-                    let text_bytes = std.bytes.Bytes.with_capacity(512u64)
-                    let surf_clip = ui.Rect.new(0.0f32, 0.0f32, win_w.to_f32(), win_h.to_f32())
-                    for pi in 0..rt.win_paint.len() {
-                        let pnid = rt.win_paint[pi].to_u64()
-                        if pnid >= rt.eng.nodes.len() { continue }
-                        let nk = rt.eng.nodes[pnid].kind
-                        if (nk != .Text && nk != .TextInput) || !rt.eng.nodes[pnid].computed_visible { continue }
-                        if rt.eng.nodes[pnid].text.is_empty() { continue }
-                        let op = rt.eng.nodes[pnid].opacity
-                        if op <= 0.01 { continue }
-                        let tc = rt.eng.nodes[pnid].color
-                        let ca = ((tc >> 24u32) & 0xFFu32).to_f64() * op
-                        let a_u8 = std.num.clamp(ca.to_i64(), 0i64, 255i64).to_u8()
-                        if a_u8 == 0u8 { continue }
-                        let r_u8 = ((tc >> 16u32) & 0xFFu32).to_u8()
-                        let g_u8 = ((tc >> 8u32) & 0xFFu32).to_u8()
-                        let b_u8 = (tc & 0xFFu32).to_u8()
-
-                        let lx = (rt.eng.nodes[pnid].abs_x - win_x).to_f32()
-                        let ly = (rt.eng.nodes[pnid].abs_y - win_y).to_f32()
-                        let lw = std.num.max(rt.eng.nodes[pnid].comp_w, 1i32).to_f32()
-                        let lh = std.num.max(rt.eng.nodes[pnid].comp_h, 1i32).to_f32()
-                        let disp = if nk == .TextInput && rt.eng.nodes[pnid].echo_mode == 2i32 {
-                            let mb = std.bytes.Bytes.with_capacity(rt.eng.nodes[pnid].text.len() * 3u64)
-                            for _c in rt.eng.nodes[pnid].text.chars() { mb.push_str("●") }
-                            mb.to_str() ?? rt.eng.nodes[pnid].text.clone()
-                        } else { rt.eng.nodes[pnid].text.clone() }
-                        let fam = rt.eng.nodes[pnid].font_family
-                        let wt = rt.eng.nodes[pnid].font_weight
-                        let px_i = std.num.clamp(if rt.eng.nodes[pnid].font_px > 0i32 { rt.eng.nodes[pnid].font_px } else { 12i32 }, 7i32, 160i32)
-                        let px_f = px_i.to_f32()
-                        let base_face: u8 = if fam.contains("Nerd") || fam.contains("Symbols") {
-                            ui.FACE_USER
-                        } else if fam.contains("Mono") || fam.contains("mono") || fam.contains("Code") {
-                            if wt >= 650i32 { 18u8 } else { 17u8 }
-                        } else if wt >= 650i32 {
-                            ui.FACE_BOLD
-                        } else if wt >= 550i32 {
-                            ui.FACE_SEMIBOLD
-                        } else if wt >= 480i32 {
-                            ui.FACE_MEDIUM
-                        } else {
-                            ui.FACE_REGULAR
-                        }
-                        // Split mixed icon+label strings: Symbols Nerd Font has PUA icons but no
-                        // digits or '%', and JetBrains Mono has no '✦'. Qt falls those back per glyph.
-                        let dbytes: [u8] = disp
-                        let total_w = rt.font_eng.measure_text(fam, px_i, wt, disp).0.to_f32()
-                        let ha = rt.eng.nodes[pnid].h_align
-                        let run_x = lx
-                        if (ha & 4i32) != 0i32 { run_x = lx + (lw - total_w) / 2.0f32 }
-                        else if (ha & 2i32) != 0i32 { run_x = lx + (lw - total_w) }
-                        let seg_start: u64 = 0u64
-                        let dpos: u64 = 0u64
-                        let cur_face: u8 = 0u8
-                        let have_seg = false
-                        while dpos <= dbytes.len() {
-                            let at_end = dpos == dbytes.len()
-                            let face_here: u8 = if at_end { 0u8 } else {
-                                let (cp, _nxt) = osmund_shell.font.decode_utf8_at(dbytes, dpos)
-                                if (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32 { ui.FACE_USER }
-                                else if cp == 0x2726u32 || cp == 0x2727u32 { 19u8 }
-                                else { base_face }
-                            }
-                            if !have_seg {
-                                cur_face = face_here
-                                have_seg = true
-                                seg_start = dpos
-                            } else if at_end || face_here != cur_face {
-                                let seg = disp[seg_start..dpos].clone()
-                                if !seg.is_empty() {
-                                    let off = text_bytes.len().to_u32()
-                                    text_bytes.push_str(seg)
-                                    let blen = text_bytes.len().to_u32() - off
-                                    let sw = rt.font_eng.measure_text(fam, px_i, wt, seg).0.to_f32()
-                                    let tr_rect = ui.Rect.new(run_x, ly, std.num.max(sw, 1.0f32) + 2.0f32, lh)
-                                    text_runs.push(ui.engine.text_run(tr_rect, surf_clip, off, blen, px_f, cur_face, 0u8, r_u8, g_u8, b_u8, a_u8))
-                                    run_x += sw
-                                }
-                                if at_end { break }
-                                cur_face = face_here
-                                seg_start = dpos
-                            }
-                            if at_end { break }
-                            dpos = osmund_shell.font.decode_utf8_at(dbytes, dpos).1
-                        }
-                    }
+                    let (text_runs, text_bytes) = rt.text_runs(mut ctx, win_x, win_y, win_w, win_h)
                     let _ = osmund_shell.wl_ffi.commit_frame_with_text(
                         rt.surfaces[s_idx].renderer.fb, text_runs, text_bytes.view_of(), mut ctx, sid,
                         rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
@@ -1651,6 +1643,8 @@ pub fn ShellRuntime.present_wayland(
             }
         }
     }
+    // Drawing asked for widths nobody had measured yet: draw once more when they are
+    if rt.font_eng.wants.len() > 0u64 && rt.surfaces.len() > 0u64 { rt.eng.layout_dirty = true }
 }
 
 // =========================================================================

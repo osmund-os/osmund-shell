@@ -1,0 +1,105 @@
+/// OSmund Shell — text for the GPU: which face draws what, and where each line goes.
+///
+/// `render.blood` draws the same lines in software for `--headless`; the two follow the same rules for
+/// wrapping, eliding, alignment and clipping.
+namespace osmund_shell.text
+
+/// A stretch of a line that one face draws.
+pub struct Piece {
+    pub from: u64
+    pub to: u64
+    pub face: u8
+}
+
+pub const FACE_ICONS: u8 = 16u8
+pub const FACE_SYMBOLS: u8 = 19u8
+
+/// Icon glyphs live in a font of their own and no text font has them, so a label with an icon in it is
+/// drawn in pieces (Qt looks up another font for each such glyph).
+pub fn pieces(text: str, base: u8) -> Vec<Piece> {
+    let out: Vec<Piece> = Vec.new()
+    let bs: [u8] = text
+    let at: u64 = 0u64
+    while at < bs.len() {
+        let (cp, next) = osmund_shell.font.decode_utf8_at(bs, at)
+        let face = if (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32 { FACE_ICONS }
+            else if cp == 0x2726u32 || cp == 0x2727u32 { FACE_SYMBOLS }
+            else { base }
+        let n = out.len()
+        if n > 0u64 && out[n - 1u64].face == face { out[n - 1u64].to = next } else { out.push(Piece { from: at, to: next, face: face }) }
+        at = next
+    }
+    out
+}
+
+/// What a text item shows, before wrapping: a password field its dots.
+pub fn shown(n: osmund_shell.reactive.SceneNode) -> str {
+    if n.kind != .TextInput || n.echo_mode != 2i32 { return n.text.clone() }
+    let b = std.bytes.Bytes.with_capacity(n.text.len() * 3u64)
+    for _c in n.text.chars() { b.push_str("●") }
+    b.to_str() ?? ""
+}
+
+pub struct Line {
+    pub text: str
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+/// The lines of a text item and where they go on the screen.
+pub fn lines(n: osmund_shell.reactive.SceneNode, mut fe: osmund_shell.font.FontEngine) -> Vec<Line> {
+    let out: Vec<Line> = Vec.new()
+    let px = n.font_px
+    let all = if n.wrapped.is_empty() { shown(n) } else { n.wrapped.clone() }
+    let parts = all.split("\n")
+    let line_h = fe.measure_text(n.font_family, px, n.font_weight, "").1
+    let th = line_h * parts.len().to_i32()
+    let y = if (n.v_align & 128i32) != 0i32 { n.abs_y + (n.comp_h - th) / 2i32 }
+        else if (n.v_align & 64i32) != 0i32 { n.abs_y + n.comp_h - th }
+        else { n.abs_y }
+    for part in parts {
+        let s = part.clone()
+        let w = fe.measure_text(n.font_family, px, n.font_weight, s).0
+        if n.elide != 3i32 && n.kind == .Text && n.comp_w > 0i32 && w > n.comp_w {
+            s = fe.elide(n.font_family, px, n.font_weight, s, n.comp_w, n.elide)
+            w = fe.measure_text(n.font_family, px, n.font_weight, s).0
+        }
+        let x = if (n.h_align & 4i32) != 0i32 { n.abs_x + (n.comp_w - w) / 2i32 }
+            else if (n.h_align & 2i32) != 0i32 { n.abs_x + n.comp_w - w }
+            else { n.abs_x }
+        if !s.is_empty() { out.push(Line { text: move s, x: x, y: y, w: w, h: line_h }) }
+        y += line_h
+    }
+    out
+}
+
+/// Text is laid over the finished picture, so what a later solid box hides must not be drawn at all.
+pub fn is_covered(nodes: [osmund_shell.reactive.SceneNode], order: [u32], at: u64, ln: Line) -> bool {
+    for k in at + 1u64..order.len() {
+        let i = order[k].to_u64()
+        if i >= nodes.len() { continue }
+        let kind = nodes[i].kind
+        if kind != .Rectangle && kind != .PanelWindow && kind != .PopupWindow { continue }
+        if !nodes[i].has_color || !nodes[i].computed_visible { continue }
+        if ((nodes[i].color >> 24u32) & 255u32).to_f64() * nodes[i].eff_opacity < 230.0 { continue }
+        if nodes[i].abs_x <= ln.x && nodes[i].abs_y <= ln.y
+            && nodes[i].abs_x + nodes[i].comp_w >= ln.x + ln.w && nodes[i].abs_y + nodes[i].comp_h >= ln.y + ln.h { return true }
+    }
+    false
+}
+
+/// The host's weights: 0 regular, 1 medium, 2 semibold, 3 bold.
+pub fn weight_step(css: i32) -> u64 {
+    if css < 450i32 { 0u64 } else if css < 550i32 { 1u64 } else if css < 650i32 { 2u64 } else { 3u64 }
+}
+
+test "icons and words in one label are drawn by their own faces" {
+    let p = pieces("\u{f011} 98%", 32u8)
+    assert p.len() == 2u64
+    assert p[0u64].face == FACE_ICONS && p[0u64].to == 3u64
+    assert p[1u64].face == 32u8 && p[1u64].to == 7u64
+    assert pieces("", 32u8).len() == 0u64
+    assert weight_step(400i32) == 0u64 && weight_step(700i32) == 3u64
+}

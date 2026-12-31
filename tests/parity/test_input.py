@@ -31,6 +31,9 @@ ShellRoot { id: root
         onEntered: root.note("in"); onExited: root.note("out")
         onClicked: m => root.note(({ [Qt.LeftButton]: "L", [Qt.RightButton]: "R", [Qt.MiddleButton]: "M" })[m.button] + Math.round(m.x) + "," + Math.round(m.y))
         onWheel: w => root.note(w.angleDelta.y > 0 ? "up" : "down") } } }
+  PanelWindow { id: dock; anchors.bottom: true; implicitWidth: 200; implicitHeight: 40; color: "#203040"; WlrLayershell.namespace: "dock"
+    Rectangle { id: tile; x: 40; y: 4; width: 32; height: 32; color: "#406080"; Accessible.role: Accessible.Button; Accessible.name: "Files" }
+    PopupWindow { id: tip; visible: false; implicitWidth: 60; implicitHeight: 20; color: "#22c55e"; anchor.window: dock; anchor.rect.x: 26; anchor.rect.y: -26 } }
   PanelWindow { id: o; property bool open: false; visible: open; color: "transparent"
     anchors { top: true; bottom: true; left: true; right: true }
     WlrLayershell.layer: WlrLayer.Overlay; exclusionMode: ExclusionMode.Ignore
@@ -38,7 +41,10 @@ ShellRoot { id: root
       Behavior on x { NumberAnimation { duration: 120 } }
       Behavior on y { NumberAnimation { duration: 120 } }
       Behavior on width { NumberAnimation { duration: 120 } } } }
-  IpcHandler { target: "t"; function overlay(on: bool): void { o.open = on; }
+  function said(it) { return it.Accessible.role === Accessible.Button ? it.Accessible.name : "?"; }
+  IpcHandler { target: "t"; function tip(on: bool): void { tip.visible = on; } function tipTo(x: int): void { tip.anchor.rect.x = x; }
+    function reads(): string { return [dock.WlrLayershell.namespace, root.said(dock.contentItem.children[0]), tile.opacity, tile.enabled, dock.screen !== null, tip.anchor.rect.x, dock.contentItem.opacity, tile.mapToItem(null, 1, 2).x, tile.mapToItem(null, 1, 2).y, tile.mapFromItem(null, 50, 9).x].join(); }
+    function overlay(on: bool): void { o.open = on; }
     function take(): string { const l = root.log; root.log = ""; return l; } } }
 """
 
@@ -59,12 +65,12 @@ def show_overlay(prog, qml, env, on):
     subprocess.run([prog, "-p", qml, "ipc", "call", "t", "overlay", on], env=env, check=True, capture_output=True, timeout=20)
 
 
-def red_box(env):
-    """Where the card is on the screen: left, top, right, bottom."""
+def box(env, colour=(200, 16, 46)):
+    """Where that colour is on the screen: left, top, right, bottom."""
     ppm = subprocess.run(["grim", "-t", "ppm", "-"], env=env, check=True, capture_output=True).stdout
     size, px = ppm.split(b"\n", 3)[1], ppm.split(b"\n", 3)[3]
     w, h = map(int, size.split())
-    red, rows = bytes((200, 16, 46)), []
+    red, rows = bytes(colour), []
     for y in range(0, h):
         row = px[y * w * 3:(y + 1) * w * 3]
         first = row.find(red)
@@ -120,16 +126,31 @@ def run(prog=OSMUND_BIN):
             for cmd, want in STEPS:
                 subprocess.run(cmd, env=env, check=True)
                 wait_for(want, " ".join(cmd))
+            # A popup opens where its anchor says
+            def ipc(*a):
+                return subprocess.run([prog, "-p", qml, "ipc", "call", "t", *a], env=env, capture_output=True, text=True, timeout=20).stdout.strip()
+
+            assert ipc("reads") == "dock,Files,1,true,true,26,1,41,6,10", ipc("reads")
+            for x, want in ((26, (886, 1014, 946, 1034)), (100, (960, 1014, 1020, 1034))):
+                ipc("tipTo", str(x))
+                ipc("tip", "true")
+                end = time.time() + 15
+                while box(env, (34, 197, 94)) != want:
+                    assert time.time() < end, f"the popup is at {box(env, (34, 197, 94))}, not {want}"
+                    time.sleep(0.1)
+                ipc("tip", "false")
+                while box(env, (34, 197, 94)):
+                    assert time.time() < end, "the popup stayed up"
             # The last frame of an animation is the one the compositor turns down most easily
             # (Not with Quickshell: osmund-wm's stray wl_callback event ends its connection when an overlay closes)
             for _ in range(5 if prog == OSMUND_BIN else 0):
                 show_overlay(prog, qml, env, "true")
                 end = time.time() + 15
-                while red_box(env) != (640, 432, 1280, 532):
-                    assert time.time() < end, f"the card stayed at {red_box(env)}"
+                while box(env) != (640, 432, 1280, 532):
+                    assert time.time() < end, f"the card stayed at {box(env)}"
                     time.sleep(0.1)
                 show_overlay(prog, qml, env, "false")
-                while red_box(env):
+                while box(env):
                     assert time.time() < end + 15, "the overlay stayed up"
         finally:
             for p in reversed(up):

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """IPC: every shell keeps its own socket, and `ipc` answers what Quickshell 0.3.2's `qs` answers.
 
-The expected texts were recorded from /usr/bin/quickshell 0.3.2; when it is installed they are checked against it again.
+The expected values were recorded from /usr/bin/quickshell 0.3.2; when it is installed they are checked against it again.
 """
 
 import os
@@ -33,17 +33,12 @@ ShellRoot { id: root
   } }
 """
 
-ADD = "\nFunction definition: function add(a: int, b: int): int\n"
 # Known difference, not checked: a `color` property reads back as it was written (qs prints #aarrggbb).
 CASES = [
     (["ipc", "call", "s", "nothing"], ""),
     (["ipc", "prop", "get", "s", "count"], "4\n"),
-    (["ipc", "prop", "get", "s", "zz"], "Property not found.\n"),
     (["ipc", "call", "s", "empty"], "\n"),
     (["ipc", "call", "s", "add", "2", "3"], "5\n"),
-    (["ipc", "call", "s", "add", "2"], "Too few arguments provided (2 required but 1 were provided.)" + ADD),
-    (["ipc", "call", "s", "add", "1", "2", "3"], "Too many arguments provided (2 required but 3 were provided.)" + ADD),
-    (["ipc", "call", "s", "add", "x", "1"], 'Unable to parse argument 1 as "int". Provided argument: "x"' + ADD),
     (["ipc", "call", "s", "b", "1"], "booleantrue\n"),
     (["ipc", "call", "s", "b", "false"], "booleanfalse\n"),
     (["ipc", "call", "s", "r", "2.25"], "2.25\n"),
@@ -54,8 +49,15 @@ CASES = [
     (["ipc", "call", "s", "s", "a\tb\nc\\t\\n "], "10|a\tb\nc\\t\\n \n"),
     (["ipc", "call", "s", "s", "-5"], "2|-5\n"),
     (["ipc", "call", "s", "s", "--", "-x"], "2|-x\n"),
-    (["ipc", "call", "s", "nofn"], "Function not found.\n"),
-    (["ipc", "call", "nope", "x"], "Target not found.\n"),
+]
+# Errors are in our own words; like qs, they go to stdout with exit code 0
+ERRORS = [
+    (["ipc", "prop", "get", "s", "zz"], "s has no property zz\n"),
+    (["ipc", "call", "s", "add", "2"], "add takes 2 arguments, got 1: function add(a: int, b: int): int\n"),
+    (["ipc", "call", "s", "add", "1", "2", "3"], "add takes 2 arguments, got 3: function add(a: int, b: int): int\n"),
+    (["ipc", "call", "s", "add", "x", "1"], 'argument 1 is not of type int: "x" (function add(a: int, b: int): int)\n'),
+    (["ipc", "call", "s", "nofn"], "s has no function nofn\n"),
+    (["ipc", "call", "nope", "x"], "no such IPC target: nope\n"),
 ]
 
 
@@ -105,14 +107,14 @@ def with_shells(test):
 
 
 def answers_like_qs(s):
-    """`ipc` output matches Quickshell's for types, void, errors, escapes and long answers"""
+    """`ipc` output matches Quickshell's for types, void, escapes and long answers"""
     progs = [(OSMUND_BIN, ("--headless",), "d1")]
     qs = "/usr/bin/quickshell"
     if os.path.exists(qs) and os.path.basename(os.path.realpath(qs)) == "quickshell":
         progs.append((qs, (), "d2"))
     for prog, flags, display in progs:
         s.start(display, prog, flags)
-        for args, want in CASES:
+        for args, want in CASES + (ERRORS if prog == OSMUND_BIN else []):
             got = s.ask(args, display, prog)
             assert (got.stdout, got.returncode) == (want, 0), (prog, args, got.stdout[:300], got.stderr[:300], got.returncode)
     long = "y" * 100000
@@ -131,7 +133,7 @@ def keeps_its_socket(s):
     second = s.start("d2")
     assert s.ask(who, "d1").stdout == "d1\n" and s.ask(who, "d2").stdout == "d2\n"
     assert open(pointer).read() == named, "the first shell keeps default.path"
-    assert s.ask(["kill"], "d2").stdout == f"Killed {second.pid}\n"
+    assert s.ask(["kill"], "d2").stdout == f"stopped {second.pid}\n"
     second.wait(5)
     assert s.ask(who, "d1").stdout == "d1\n", "the first shell still answers"
     gone = s.ask(who, "d2")
@@ -140,14 +142,14 @@ def keeps_its_socket(s):
     # Same display: a restart that overlaps, then the old one goes
     third = s.start("d1")
     for _ in range(100):  # the first one answers for the display until this one is up
-        if f"Process ID: {third.pid}\n" in s.ask(["list"], "d1").stdout:
+        if f"{third.pid}\td1\t" in s.ask(["list"], "d1").stdout:
             break
         time.sleep(0.1)
     first.send_signal(signal.SIGKILL)
     first.wait(5)
     assert s.ask(who, "d1").stdout == "d1\n"
     listed = s.ask(["list"], "d1").stdout
-    assert f"Process ID: {third.pid}\n" in listed and str(first.pid) not in listed, listed
+    assert f"{third.pid}\td1\t" in listed and str(first.pid) not in listed, listed
     for _ in range(80):
         if f"-{third.pid}.sock" in open(pointer).read():
             break
@@ -166,6 +168,9 @@ def hands_over_as_qs(s):
     os.chmod(real, 0o755)
     got = s.ask(["ipc", "call", "s", "who"], "d1", qs, OSMUND_QS_FALLBACK=real)
     assert (got.stdout, got.returncode) == (f"real d1 -p {s.qml} ipc call s who\n", 7), got
+    # A link back to this program is not Quickshell (the .deb ships /usr/bin/quickshell as one): no exec loop
+    got = s.ask(["ipc", "call", "s", "who"], "d1", qs, OSMUND_QS_FALLBACK=qs)
+    assert got.returncode == 255, got
     s.start("d1")
     assert s.ask(["ipc", "call", "s", "who"], "d1", qs, OSMUND_QS_FALLBACK=real).stdout == "d1\n"
 

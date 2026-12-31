@@ -5927,7 +5927,10 @@ priv fn Engine.eval_method_on_val(
                 if method == "delete" && args.len() >= 1u64 {
                     let oi = id.to_u64()
                     if oi < e.heap.objects.len() {
-                        return .Bool { v: e.heap.objects[oi].remove(osmund_shell.value.to_string(args[0u64])).is_some() }
+                        let key = osmund_shell.value.to_string(args[0u64])
+                        let had = e.heap.objects[oi].contains(key)
+                        e.heap.obj_delete(oi.to_u32(), key)
+                        return .Bool { v: had }
                     }
                     return .Bool { v: false }
                 }
@@ -6122,6 +6125,7 @@ priv fn Engine.eval_expr(
         .Unary { op, arg } => {
             let u_op = op
             let a_id = arg
+            if u_op == .Delete { return .Bool { v: e.eval_delete(doc_id, node_id, scope_root, a_id) } }
             let av = e.eval_expr(doc_id, node_id, scope_root, a_id)
             return match u_op {
                 .Not => .Bool { v: !osmund_shell.value.to_bool(av) }
@@ -6148,56 +6152,17 @@ priv fn Engine.eval_expr(
             let l_id = left
             let r_id = right
             if b_op == .And {
-                if b_op == .In {
                 let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
-                let rv = e.eval_expr(doc_id, node_id, scope_root, r_id)
-                let key = osmund_shell.value.to_string(lv)
-                return match rv {
-                    .Object { id } => .Bool { v: e.heap.obj_has(id, key) }
-                    .NodeRef { id } => {
-                        let sym = e.intern.lookup(key)
-                        .Bool { v: sym != osmund_shell.intern.SYM_INVALID && id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].props.contains(sym) }
-                    }
-                    _ => .Bool { v: false }
-                }
-            }
-            let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
                 if !osmund_shell.value.to_bool(lv) { return lv }
                 return e.eval_expr(doc_id, node_id, scope_root, r_id)
             }
             if b_op == .Or {
-                if b_op == .In {
                 let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
-                let rv = e.eval_expr(doc_id, node_id, scope_root, r_id)
-                let key = osmund_shell.value.to_string(lv)
-                return match rv {
-                    .Object { id } => .Bool { v: e.heap.obj_has(id, key) }
-                    .NodeRef { id } => {
-                        let sym = e.intern.lookup(key)
-                        .Bool { v: sym != osmund_shell.intern.SYM_INVALID && id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].props.contains(sym) }
-                    }
-                    _ => .Bool { v: false }
-                }
-            }
-            let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
                 if osmund_shell.value.to_bool(lv) { return lv }
                 return e.eval_expr(doc_id, node_id, scope_root, r_id)
             }
             if b_op == .Nullish {
-                if b_op == .In {
                 let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
-                let rv = e.eval_expr(doc_id, node_id, scope_root, r_id)
-                let key = osmund_shell.value.to_string(lv)
-                return match rv {
-                    .Object { id } => .Bool { v: e.heap.obj_has(id, key) }
-                    .NodeRef { id } => {
-                        let sym = e.intern.lookup(key)
-                        .Bool { v: sym != osmund_shell.intern.SYM_INVALID && id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].props.contains(sym) }
-                    }
-                    _ => .Bool { v: false }
-                }
-            }
-            let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
                 if !(lv is .Null | .Undefined) { return lv }
                 return e.eval_expr(doc_id, node_id, scope_root, r_id)
             }
@@ -6340,6 +6305,7 @@ priv fn Engine.eval_expr(
             }
         }
         .Unary { op, arg } => {
+            if op == .Delete { return .Bool { v: e.eval_delete(doc_id, node_id, scope_root, arg) } }
             let av = e.eval_expr(doc_id, node_id, scope_root, arg)
             match op {
                 .Not => .Bool { v: !osmund_shell.value.to_bool(av) }
@@ -6799,6 +6765,34 @@ priv fn Engine.choose_audio(mut e: Engine, oid: u32, sink: bool) {
         if e.audio_nodes[i].is_sink == sink { e.audio_nodes[i].is_default = e.audio_nodes[i].oid == oid }
     }
     e.service_changed("Pipewire")
+}
+
+/// `delete object.field`, `delete object[key]` and `delete list[i]`, which leaves a gap. Anything else stays.
+priv fn Engine.eval_delete(mut e: Engine, doc_id: u32, node_id: u32, scope_root: u32, target: u32) -> bool {
+    let di = doc_id.to_u64()
+    if di >= e.docs.len() || target.to_u64() >= e.docs[di].arena.exprs.len() { return true }
+    let t = e.docs[di].arena.exprs[target.to_u64()].clone()
+    let (from, key): (osmund_shell.value.QmlVal, str) = match t {
+        .Member { obj, prop, .. } => (e.eval_expr(doc_id, node_id, scope_root, obj), prop.clone())
+        .Index { obj, idx, .. } => {
+            let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+            let at = e.eval_expr(doc_id, node_id, scope_root, idx)
+            (move base, osmund_shell.value.to_string(at))
+        }
+        _ => return false
+    }
+    match from {
+        .Object { id } => { e.heap.obj_delete(id, key); true }
+        .Array { id } => {
+            let at: Option<i64> = try std.num.parse_i64(key)
+            let k = at ?? -1i64
+            if k >= 0i64 && k.to_u64() < e.heap.arrays[id.to_u64()].len() { e.heap.arrays[id.to_u64()][k.to_u64()] = .Undefined }
+            true
+        }
+        // A property of an item can't be taken away
+        .NodeRef { .. } => false
+        _ => true
+    }
 }
 
 priv fn Engine.eval_assign_target(
@@ -7425,4 +7419,12 @@ test "a binding worked out while a script runs doesn't see the script's own vari
     eng.flush_bindings()
     let pic = eng.nodes[rid.to_u64()].id_map.get_view("pic") ?? 0u32
     std.test.assert_eq("after it", (osmund_shell.value.to_string(eng.get_prop(rid, "shown")), osmund_shell.value.to_bool(eng.get_prop(pic, "visible"))), ("mine2", true))
+}
+
+test "delete takes a field out of an object" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("delete.qml", "Item { id: root; property int kept: 3; function go(): string { const o = { a: 1, b: 2, c: 3 }; const k = 'c'; const l = [1, 2, 3]; const said = [delete o.a, delete o[k], delete o.nothing, delete l[1]]; const left = []; for (const n in o) left.push(n); return JSON.stringify([said, left, o.a === undefined, 'a' in o, 'b' in o, l.length, l[1] === undefined, root.kept, order()]); } function order(): string { const o = { a: 1, b: 2, c: 3, d: 4 }; delete o.a; o.e = 5; return Object.keys(o).join(''); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    std.test.assert_eq("delete", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "[[true,true,true,true],[\"b\"],true,false,true,3,true,3,\"bcde\"]")
 }

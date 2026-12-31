@@ -727,6 +727,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                     rt.running = false
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_ENTER || ev.kind == osmund_shell.wl_ffi.EVT_POINTER_MOTION {
                     let (ox, oy) = rt.surface_origin(ev.surface_id)
+                    rt.eng.pointer_window = rt.surface_window(ev.surface_id)
                     last_ptr_x = ox + ev.a
                     last_ptr_y = oy + ev.b
                     let cur_shape = rt.eng.dispatch_pointer_motion(last_ptr_x, last_ptr_y)
@@ -742,6 +743,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                     }
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_POINTER_BUTTON {
                     let (ox, oy) = rt.surface_origin(ev.surface_id)
+                    rt.eng.pointer_window = rt.surface_window(ev.surface_id)
                     if ev.a != 0i32 || ev.b != 0i32 {
                         last_ptr_x = ox + ev.a
                         last_ptr_y = oy + ev.b

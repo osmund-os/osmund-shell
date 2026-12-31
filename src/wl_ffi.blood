@@ -449,6 +449,17 @@ pub fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 {
     timeout_ms
 }
 
+/// `ui.WindowHost` reports positions in 1/16ths of a logical point. Rounds down, so a pointer that has
+/// left (-1) stays outside the window.
+pub fn point_of(sixteenths: i32) -> i32 {
+    if sixteenths < 0i32 { (sixteenths - 15i32) / 16i32 } else { sixteenths / 16i32 }
+}
+
+test "pointer positions are whole points, and outside stays outside" {
+    assert point_of(3840i32) == 240i32 && point_of(3855i32) == 240i32
+    assert point_of(0i32) == 0i32 && point_of(-16i32) == -1i32 && point_of(-1i32) == -1i32
+}
+
 pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
     if ctx.headless { return 0i32 }
     for i in 0..ctx.surfaces.len() {
@@ -461,14 +472,14 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
             let e = ctx.host_ev_buf[k]
             let t_ms = e.t_ns / 1_000_000u64
             if e.kind == ui.engine.EV_MOVE {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_MOTION, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_MOTION, surface_id: sid, a: point_of(e.a), b: point_of(e.b), u0: 0u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_DOWN {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x110u32, u1: 1u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: point_of(e.a), b: point_of(e.b), u0: 0x110u32, u1: 1u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_UP {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x110u32, u1: 0u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: point_of(e.a), b: point_of(e.b), u0: 0x110u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_MENU {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 1u32, time_ms: t_ms })
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 0u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: point_of(e.a), b: point_of(e.b), u0: 0x111u32, u1: 1u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: point_of(e.a), b: point_of(e.b), u0: 0x111u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_SCROLL {
                 ctx.events.push(OssEvent { kind: EVT_POINTER_AXIS, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_RESIZE && e.a >= 16i32 && e.b >= 16i32 {

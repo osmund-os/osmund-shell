@@ -1152,6 +1152,14 @@ pub fn ShellRuntime.sync_wayland_outputs(
     }
 }
 
+/// The window a surface shows, or INVALID_NODE.
+pub fn ShellRuntime.surface_window(rt: ShellRuntime, surface_id: u32) -> u32 {
+    for i in 0..rt.surfaces.len() {
+        if rt.surfaces[i].wl_surface_id == surface_id { return rt.surfaces[i].node_id }
+    }
+    osmund_shell.reactive.INVALID_NODE
+}
+
 pub fn ShellRuntime.surface_origin(rt: ShellRuntime, surface_id: u32) -> (i32, i32) {
     for i in 0..rt.surfaces.len() {
         if rt.surfaces[i].wl_surface_id == surface_id {
@@ -1618,7 +1626,11 @@ pub fn ShellRuntime.present_wayland(
                                     text_bytes.push_str(seg)
                                     let blen = text_bytes.len().to_u32() - off
                                     let sw = rt.font_eng.measure_text(fam, px_i, wt, seg).0.to_f32()
-                                    let tr_rect = ui.Rect.new(run_x, ly, std.num.max(sw, 1.0f32) + 2.0f32, lh)
+                                    // Our width is an estimate and the real glyphs can be wider. Text that fits its
+                                    // item gets room to spare; only text the item cuts is held to the edge.
+                                    let left_over = lx + lw - run_x
+                                    let room = if total_w > lw + 1.0f32 { left_over } else { std.num.max(left_over, sw * 1.35f32 + 8.0f32) }
+                                    let tr_rect = ui.Rect.new(run_x, ly, std.num.max(room, 1.0f32), lh)
                                     text_runs.push(ui.engine.text_run(tr_rect, surf_clip, off, blen, px_f, cur_face, 0u8, r_u8, g_u8, b_u8, a_u8))
                                     run_x += sw
                                 }
@@ -2487,6 +2499,63 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
         // Verify 1:1 Hyprland monitors / monitorFor / refresh APIs + adaptive idle/120fps wake timeout
         assert rt.next_wake_ms(1000u64) == 250i32
     }
+}
+
+test "a restarted timer waits its whole interval again" {
+    let src = "ShellRoot {\n  id: root\n  property int fired: 0\n  Timer { id: t; interval: 1000; onTriggered: root.fired += 1 }\n}"
+    let rt = ShellRuntime.new(100i32, 100i32)
+    let rid = rt.eng.load_qml_source("timer.qml", src)
+    rt.eng.fire_completed_handlers()
+    let t = rt.eng.nodes[rid.to_u64()].id_map.get_view("t") ?? osmund_shell.reactive.INVALID_NODE
+    let _ = rt.eng.invoke_method(t, "restart", [])
+    let _ = rt.poll_timers(1_000u64)
+    let _ = rt.poll_timers(2_000u64)
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "fired")) == 1i64
+    // Long after it ran out
+    let _ = rt.eng.invoke_method(t, "restart", [])
+    let _ = rt.poll_timers(9_000u64)
+    let _ = rt.poll_timers(9_500u64)
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "fired")) == 1i64
+    // Restarting while it runs starts the wait over
+    let _ = rt.eng.invoke_method(t, "restart", [])
+    let _ = rt.poll_timers(9_600u64)
+    let _ = rt.poll_timers(10_200u64)
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "fired")) == 1i64
+    let _ = rt.poll_timers(10_700u64)
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "fired")) == 2i64
+}
+
+test "a tap reaches the window it lands in, not one behind the same spot" {
+    let src = "ShellRoot {\n  id: root\n  property string got: \"\"\n  PanelWindow { id: a; implicitWidth: 100; implicitHeight: 100; MouseArea { anchors.fill: parent; onClicked: root.got += \"a\" } }\n  PanelWindow { id: b; implicitWidth: 100; implicitHeight: 100; MouseArea { anchors.fill: parent; onClicked: root.got += \"b\" } }\n}"
+    let rt = ShellRuntime.new(100i32, 100i32)
+    let rid = rt.eng.load_qml_source("two.qml", src)
+    rt.eng.fire_completed_handlers()
+    rt.settle_layout()
+    for name in ["a", "b"] {
+        rt.eng.pointer_window = rt.eng.nodes[rid.to_u64()].id_map.get_view(name) ?? osmund_shell.reactive.INVALID_NODE
+        rt.eng.dispatch_pointer_button(5i32, 5i32, 272u32, true)
+        rt.eng.dispatch_pointer_button(5i32, 5i32, 272u32, false)
+    }
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "got")) == "ab"
+}
+
+test "a finger scrolls a list without tapping it, and a tap still taps" {
+    let src = "ShellRoot {\n  id: root\n  property int taps: 0\n  PanelWindow {\n    implicitWidth: 200; implicitHeight: 200\n    Flickable {\n      id: fl\n      width: 200; height: 200\n      contentHeight: 600\n      Rectangle { width: 200; height: 600; MouseArea { anchors.fill: parent; onClicked: root.taps += 1 } }\n    }\n  }\n}"
+    let rt = ShellRuntime.new(200i32, 200i32)
+    let rid = rt.eng.load_qml_source("drag.qml", src)
+    rt.eng.fire_completed_handlers()
+    rt.settle_layout()
+    let fl = rt.eng.nodes[rid.to_u64()].id_map.get_view("fl") ?? osmund_shell.reactive.INVALID_NODE
+    rt.eng.dispatch_pointer_button(100i32, 150i32, 272u32, true)
+    let _ = rt.eng.dispatch_pointer_motion(100i32, 145i32)
+    assert osmund_shell.value.to_f64(rt.eng.get_prop(fl, "contentY")) == 0.0
+    let _ = rt.eng.dispatch_pointer_motion(100i32, 50i32)
+    assert osmund_shell.value.to_f64(rt.eng.get_prop(fl, "contentY")) == 100.0
+    rt.eng.dispatch_pointer_button(100i32, 50i32, 272u32, false)
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "taps")) == 0i64
+    rt.eng.dispatch_pointer_button(100i32, 50i32, 272u32, true)
+    rt.eng.dispatch_pointer_button(100i32, 50i32, 272u32, false)
+    assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "taps")) == 1i64
 }
 
 test "runtime 1:1 Hyprland monitors, monitorFor, and refresh APIs work seamlessly" {

@@ -1670,7 +1670,8 @@ priv fn Engine.instantiate_object(
         let pname = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].name.clone()
         let pexpr = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
         let sym = e.intern.intern(pname)
-        if pexpr != osmund_shell.ast.NO_NODE {
+        if e.make_value(nid, sym, doc_id, obj_id, pi, sroot, depth) {
+        } else if pexpr != osmund_shell.ast.NO_NODE {
             e.register_binding(nid, sym, pname, doc_id, pexpr, sroot)
         } else {
             // Default zero value by QML type
@@ -1999,6 +2000,30 @@ pub fn Engine.hydrate_node_from_doc(mut e: Engine, nid: u32, comp_doc_id: u32) {
     e.hydrate_node_from_ast(nid, comp_doc_id, root_obj, 1u32)
 }
 
+/// `property QtObject keys: QtObject { ... }` and `property list<Item> all: [A {}, B {}]`: makes what is written
+/// there and keeps it in the property. False when the value is something else.
+priv fn Engine.make_value(mut e: Engine, nid: u32, sym: u32, doc_id: u32, obj_id: u32, at: u64, scope: u32, depth: u32) -> bool {
+    let di = doc_id.to_u64()
+    let one = e.docs[di].arena.objects[obj_id.to_u64()].props[at].init_obj
+    let many = e.docs[di].arena.objects[obj_id.to_u64()].props[at].init_objs.clone()
+    // A Component is a plan, not a thing
+    if e.docs[di].arena.objects[obj_id.to_u64()].props[at].type_name == "Component" { return false }
+    if one == osmund_shell.ast.NO_NODE && many.len() == 0u64 { return false }
+    let made: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    let list = many.clone()
+    if one != osmund_shell.ast.NO_NODE { list.clear(); list.push(one) }
+    for o in list {
+        let sub = e.instantiate_object(doc_id, o, nid, scope, depth + 1u32)
+        if sub == INVALID_NODE { continue }
+        // It goes when its owner goes, but a value isn't shown
+        if !osmund_shell.layout.is_non_layout_item(e.nodes[sub.to_u64()].kind) { e.nodes[sub.to_u64()].visible = false }
+        made.push(.NodeRef { id: sub })
+    }
+    let v: osmund_shell.value.QmlVal = if one == osmund_shell.ast.NO_NODE { .Array { id: e.heap.alloc_array(move made) } } else { made.pop() ?? .Null }
+    e.set_prop_by_sym(nid, sym, move v)
+    true
+}
+
 /// What a file's component is made from.
 pub fn Engine.root_type(e: Engine, doc_id: u32) -> str {
     let di = doc_id.to_u64()
@@ -2089,7 +2114,8 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         let sym = e.intern.intern(pname)
         if caller_syms.contains(sym) { continue }
         let pexpr = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
-        if pexpr != osmund_shell.ast.NO_NODE {
+        if e.make_value(nid, sym, comp_doc_id, obj_id, pi, nid, depth) {
+        } else if pexpr != osmund_shell.ast.NO_NODE {
             e.register_binding(nid, sym, pname, comp_doc_id, pexpr, nid)
         } else if !e.nodes[ni].props.contains(sym) {
             let ptype = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].type_name.clone()
@@ -4528,7 +4554,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
                 }
                 return .Undefined
             }
-            if prop == "length" { return .Int { v: v.len().to_i64() } }
+            if prop == "length" { return .Int { v: osmund_shell.strings.units(v).to_i64() } }
             .Undefined
         }
         _ => .Undefined
@@ -5574,9 +5600,11 @@ priv fn Engine.eval_method_on_val(
                 return e.eval_builtin_call(v[10u64..v.len()], method, args)
             }
             if method == "trim" { return .Str { v: v.trim() } }
+            if method == "trimStart" || method == "trimLeft" { return .Str { v: v.trim_start().clone() } }
+            if method == "trimEnd" || method == "trimRight" { return .Str { v: v.trim_end().clone() } }
             if method == "toString" { return .Str { v: v.clone() } }
-            if method == "toLowerCase" { return .Str { v: to_ascii_lower(v) } }
-            if method == "toUpperCase" { return .Str { v: to_ascii_upper(v) } }
+            if method == "toLowerCase" || method == "toLocaleLowerCase" { return .Str { v: v.lower() } }
+            if method == "toUpperCase" || method == "toLocaleUpperCase" { return .Str { v: v.upper() } }
             if method == "startsWith" && args.len() >= 1u64 {
                 return .Bool { v: v.starts_with(osmund_shell.value.to_string(args[0u64])) }
             }
@@ -5587,19 +5615,26 @@ priv fn Engine.eval_method_on_val(
                 return .Bool { v: v.contains(osmund_shell.value.to_string(args[0u64])) }
             }
             if method == "indexOf" && args.len() >= 1u64 {
-                let needle = osmund_shell.value.to_string(args[0u64])
-                try {
-                    let pos = v.find(needle)?
-                    return .Int { v: pos.to_i64() }
-                } catch {
-                    _ => { return .Int { v: -1i64 } }
-                }
+                let from = if args.len() >= 2u64 { osmund_shell.value.to_i64(args[1u64]) } else { 0i64 }
+                return .Int { v: osmund_shell.strings.index_of(v, osmund_shell.value.to_string(args[0u64]), from) }
             }
-            if method == "split" && args.len() >= 1u64 {
-                let sep = osmund_shell.value.to_string(args[0u64])
-                let parts = v.split(sep)
+            if method == "search" && args.len() >= 1u64 {
+                let (pattern, flags) = match args[0u64] { .RegExp { pattern: p, flags: f } => (p.clone(), f.clone()), _ => (osmund_shell.value.to_string(args[0u64]), "") }
+                let m = osmund_shell.regex.regex_find_from(pattern, flags, v, 0u64)
+                return .Int { v: if m.matched { osmund_shell.strings.place(v, m.start).to_i64() } else { -1i64 } }
+            }
+            if method == "concat" {
+                let out = v.clone()
+                for a in args { out.push(osmund_shell.value.to_string(a)) }
+                return .Str { v: move out }
+            }
+            if method == "split" {
+                let parts = if args.len() == 0u64 || args[0u64] is .Undefined { let one: Vec<str> = Vec.new(); one.push(v.clone()); one }
+                    else if args[0u64] is .RegExp { pattern, flags } { osmund_shell.strings.split_at(v, pattern, flags) }
+                    else { osmund_shell.strings.split(v, osmund_shell.value.to_string(args[0u64])) }
+                let most = if args.len() >= 2u64 { osmund_shell.value.to_i64(args[1u64]) } else { -1i64 }
                 let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(parts.len())
-                for p in parts { out.push(.Str { v: p.clone() }) }
+                for p in parts { if most < 0i64 || out.len().to_i64() < most { out.push(.Str { v: p.clone() }) } }
                 return .Array { id: e.heap.alloc_array(move out) }
             }
             if method == "replace" && args.len() >= 2u64 {
@@ -5619,7 +5654,7 @@ priv fn Engine.eval_method_on_val(
                             if m.start > pos { out.push_str(v[pos..m.start]) }
                             let cb_args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(m.groups.len() + 2u64)
                             for g in m.groups { cb_args.push(.Str { v: g.clone() }) }
-                            cb_args.push(.Int { v: m.start.to_i64() })
+                            cb_args.push(.Int { v: osmund_shell.strings.place(v, m.start).to_i64() })
                             cb_args.push(.Str { v: v.clone() })
                             let rep_val = e.call_func_val(args[1u64], cb_args)
                             out.push_str(osmund_shell.value.to_string(rep_val))
@@ -5670,57 +5705,33 @@ priv fn Engine.eval_method_on_val(
                 }
                 return .Null
             }
-            if method == "slice" || method == "substring" {
-                let len = v.len().to_i64()
+            if method == "slice" || method == "substring" || method == "substr" {
+                let len = osmund_shell.strings.units(v).to_i64()
                 let a = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]) } else { 0i64 }
-                let b = if args.len() >= 2u64 { osmund_shell.value.to_i64(args[1u64]) } else { len }
-                if method == "slice" {
-                    if a < 0i64 { a = std.num.max(len + a, 0i64) }
-                    if b < 0i64 { b = std.num.max(len + b, 0i64) }
-                } else {
-                    if a < 0i64 { a = 0i64 }
-                    if b < 0i64 { b = 0i64 }
+                let b = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { osmund_shell.value.to_i64(args[1u64]) } else { len }
+                if method != "substring" && a < 0i64 { a = std.num.max(len + a, 0i64) }
+                if method == "slice" && b < 0i64 { b = std.num.max(len + b, 0i64) }
+                if method == "substr" { b = if args.len() >= 2u64 { a + std.num.max(b, 0i64) } else { len } }
+                if method == "substring" {
+                    a = std.num.clamp(a, 0i64, len)
+                    b = std.num.clamp(b, 0i64, len)
                     if a > b { let tmp = a; a = b; b = tmp }
                 }
-                let ua = v.floor_char_boundary(std.num.clamp(a, 0i64, len).to_u64())
-                let ub = v.floor_char_boundary(std.num.clamp(b, 0i64, len).to_u64())
-                if ua >= ub { return .Str { v: "" } }
-                return .Str { v: v[ua..ub].clone() }
+                return .Str { v: osmund_shell.strings.part(v, a, b) }
             }
-            if method == "charAt" && args.len() >= 1u64 {
-                let idx = osmund_shell.value.to_i64(args[0u64])
-                if idx < 0i64 || idx.to_u64() >= v.len() { return .Str { v: "" } }
-                let u = v.floor_char_boundary(idx.to_u64())
-                let d = std.text.decode_char(v, u)
-                return .Str { v: v[u..(u + d.len)].clone() }
-            }
-            if method == "charCodeAt" && args.len() >= 1u64 {
-                let idx = osmund_shell.value.to_i64(args[0u64])
-                if idx < 0i64 || idx.to_u64() >= v.len() { return .Num { v: 0.0 / 0.0 } }
-                let bs: [u8] = v
-                return .Int { v: bs[idx.to_u64()].to_i64() }
+            if method == "charAt" || method == "charCodeAt" || method == "codePointAt" {
+                let idx = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]) } else { 0i64 }
+                if method == "charAt" { return .Str { v: osmund_shell.strings.at(v, idx) ?? "" } }
+                if osmund_shell.strings.code(v, idx, method == "codePointAt") is .Some(n) { return .Int { v: n } }
+                return if method == "charCodeAt" { .Num { v: 0.0 / 0.0 } } else { .Undefined }
             }
             if method == "lastIndexOf" && args.len() >= 1u64 {
-                let needle = osmund_shell.value.to_string(args[0u64])
-                let last: i64 = -1i64
-                let from: u64 = 0u64
-                while from <= v.len() {
-                    try {
-                        let p = v.find_from(needle, from)?
-                        last = p.to_i64()
-                        from = p + 1u64
-                    } catch { _ => { break } }
-                }
-                return .Int { v: last }
+                let from = if args.len() >= 2u64 { osmund_shell.value.to_i64(args[1u64]) } else { 9_007_199_254_740_991i64 }
+                return .Int { v: osmund_shell.strings.last_index_of(v, osmund_shell.value.to_string(args[0u64]), from) }
             }
-            if method == "padStart" && args.len() >= 1u64 {
-                let target = osmund_shell.value.to_i64(args[0u64])
-                let pad = if args.len() >= 2u64 { osmund_shell.value.to_string(args[1u64]) } else { " " }
-                if pad.is_empty() || v.len().to_i64() >= target { return .Str { v: v.clone() } }
-                let out = ""
-                while (out.len() + v.len()).to_i64() < target { out.push(pad) }
-                out.push(v)
-                return .Str { v: move out }
+            if (method == "padStart" || method == "padEnd") && args.len() >= 1u64 {
+                let with = if args.len() >= 2u64 { osmund_shell.value.to_string(args[1u64]) } else { " " }
+                return .Str { v: osmund_shell.strings.pad(v, osmund_shell.value.to_i64(args[0u64]), with, method == "padStart") }
             }
             if method == "repeat" && args.len() >= 1u64 {
                 // Bounded by the size of the result, so a slip in a config can't eat the memory
@@ -6134,24 +6145,6 @@ priv fn encode_uri_component(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-priv fn to_ascii_lower(s: str) -> str {
-    let bs: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(bs.len())
-    for b in bs {
-        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? s.clone()
-}
-
-priv fn to_ascii_upper(s: str) -> str {
-    let bs: [u8] = s
-    let out = std.bytes.Bytes.with_capacity(bs.len())
-    for b in bs {
-        if b >= 97u8 && b <= 122u8 { out.push_byte(b - 32u8) } else { out.push_byte(b) }
-    }
-    out.to_str() ?? s.clone()
-}
-
 priv fn Engine.eval_expr(
     mut e: Engine,
     doc_id: u32,
@@ -6195,6 +6188,7 @@ priv fn Engine.eval_expr(
                 }
                 .Object { id } => e.heap.obj_get(id, osmund_shell.value.to_string(iv))
                 .NodeRef { id } => e.get_prop(id, osmund_shell.value.to_string(iv))
+                .Str { v } => if osmund_shell.strings.at(v, osmund_shell.value.to_i64(iv)) is .Some(c) { .Str { v: move c } } else { .Undefined }
                 _ => .Undefined
             }
         }
@@ -6357,6 +6351,7 @@ priv fn Engine.eval_expr(
                 }
                 .Object { id } => e.heap.obj_get(id, osmund_shell.value.to_string(iv))
                 .NodeRef { id } => e.get_prop(id, osmund_shell.value.to_string(iv))
+                .Str { v } => if osmund_shell.strings.at(v, osmund_shell.value.to_i64(iv)) is .Some(c) { .Str { v: move c } } else { .Undefined }
                 _ => .Undefined
             }
         }
@@ -7532,4 +7527,15 @@ test "delete takes a field out of an object" {
     eng.flush_bindings()
     let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
     std.test.assert_eq("delete", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "[[true,true,true,true],[\"b\"],true,false,true,3,true,3,\"bcde\"]")
+}
+
+test "an object written as a property's value is made, and bindings follow it" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("value.qml", "Item { id: root; property QtObject keys: QtObject { property string clip: 'a'; property QtObject deep: QtObject { property int n: 1 } } property list<QtObject> all: [QtObject { property int v: 4 }, QtObject { property int v: 5 }] property string shown: keys.clip + root.keys.deep.n + root.all.length + root.all[1].v; function go() { root.keys.clip = 'é'; root.keys.deep.n = 7; } }")
+    eng.flush_bindings()
+    std.test.assert_eq("before", osmund_shell.value.to_string(eng.get_prop(rid, "shown")), "a125")
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    let _ = eng.invoke_method(rid, "go", none)
+    eng.flush_bindings()
+    std.test.assert_eq("after", osmund_shell.value.to_string(eng.get_prop(rid, "shown")), "é725")
 }

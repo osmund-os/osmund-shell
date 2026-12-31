@@ -6,14 +6,15 @@
 ///     0   "OSFRAME1"
 ///     8   u32 width, 12 u32 height, 16 u32 bytes in a row
 ///     20  u32 format: 0 = XRGB8888 (bytes B, G, R, unused), 1 = RGB888 (bytes R, G, B)
-///     24  u64 number of this picture: one more for each, 0 while there is none
+///     24  u64 number of this picture: one more for each, 0 while there is none or the camera is shut
 ///     32  u32 where its pixels begin, 64 or later
 ///     36  zeros
 ///
-/// The writer takes turns between at least THREE places in the file, writes the pixels first and then
-/// the 64 bytes in one `pwrite`, and never makes the file shorter. A place is written again only after
-/// the picture after next is announced, so a reader that finds the number moved by less than two has a
-/// whole picture.
+/// The writer takes turns between at least FOUR places in the file, writes the pixels first and then the
+/// 64 bytes in one `pwrite`, and never makes the file shorter. A place is written again only three
+/// pictures after it was announced: a reader that finds the number moved by less than two has a whole
+/// picture, even if it once catches a new number with an old place. The compositor may read a place
+/// straight from the file until the next picture is shown, which four places leave time for too.
 namespace osmund_shell.picture
 
 pub const STRETCH: i32 = 0i32
@@ -163,6 +164,12 @@ pub fn Pictures.draw(
             let (sw, sh) = shown_size(p.own[at].picture.width.to_f64(), p.own[at].picture.height.to_f64(), w, h, fill)
             p.own[at].picture.show_w = sw
             p.own[at].picture.show_h = sh
+            // Shown by the compositor, below this window: a hole for it
+            if p.own[at].picture.pixels.len() == 0u64 {
+                let hole = osmund_shell.layout.Rect.intersect(box, osmund_shell.layout.Rect { x: x + (w - sw) / 2i32, y: y + (h - sh) / 2i32, w: sw, h: sh })
+                osmund_shell.render.clear_rect_simd(mut fb, fb_w, fb_h, hole, 0u32)
+                return 0u64
+            }
         } else if at >= p.own.len() || p.own[at].key != key {
             let fresh = Own { node: node, source: source.clone(), key: key, picture: read_file(source, w, h, fill), seq: 0u64, came_ms: 0u64 }
             if at < p.own.len() { p.own[at] = move fresh } else { p.own.push(move fresh) }
@@ -265,11 +272,92 @@ pub fn read_head(b: [u8], file_len: u64) -> Option<FrameHead> {
     .Some(FrameHead { width: w.to_i32(), height: h.to_i32(), row: row, format: format.to_u32(), seq: seq, from: from })
 }
 
+/// A live picture's file as it is now, and its first 64 bytes.
+pub linear struct Found {
+    pub fd: std.os.Fd
+    pub inode: u64
+    pub len: u64
+    pub head: FrameHead
+}
+
+pub fn Found.apart(move f: Found) -> (std.os.Fd, u64, u64, FrameHead) {
+    let Found { fd, inode, len, head } = move f
+    (move fd, inode, len, head)
+}
+
+/// Opens a live picture's file for the compositor to read, or nothing when it can't be used that way.
+pub fn find(source: str) -> Option<Found> needs { std.sys.Fs } {
+    // Some compositors map what they are given for writing as well, though they only read
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path_of(source), std.sys.OpenHow.ReadWriteNoFollow)
+    if move opened is .Some(fd) {
+        let head: Option<(u64, u64, FrameHead)> = try {
+            let st = std.sys.Fs.stat_fd(fd)?
+            if st.kind != .File || st.len < 64u64 { .None } else {
+                match read_head(std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?, st.len) { .Some(h) => .Some((st.inode, st.len, h)), .None => .None }
+            }
+        } catch { _ => .None }
+        if head is .Some((inode, len, h)) && h.format == 0u32 && h.row % 4u64 == 0u64 { return .Some(Found { fd: move fd, inode: inode, len: len, head: h }) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    .None
+}
+
+/// The program says there is no picture, or makes one the compositor can't take. A file that is missing or
+/// just being written says neither.
+pub fn has_ended(source: str) -> bool needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path_of(source), std.sys.OpenHow.ReadNonBlockNoFollow)
+    if move opened is .Some(fd) {
+        let ended = try {
+            let b = std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?
+            le(b, 24u64, 8u64) == 0u64 || le(b, 20u64, 4u64) != 0u64
+        } catch { _ => false }
+        std.sys.Fs.close_quiet(move fd)
+        return ended
+    }
+    false
+}
+
+/// Remembers a picture the compositor shows by itself. Its pixels stay where they are. True when the hole for
+/// it has to be cut, or cut anew.
+pub fn Pictures.note(mut p: Pictures, node: u32, source: str, head: FrameHead, now_ms: u64) -> bool {
+    let at = 0u64
+    while at < p.own.len() && p.own[at].node != node { at += 1u64 }
+    if at < p.own.len() && p.own[at].source == source && p.own[at].seq == head.seq && p.own[at].picture.pixels.len() == 0u64 { return false }
+    let same = at < p.own.len() && p.own[at].source == source && p.own[at].picture.pixels.len() == 0u64
+        && p.own[at].picture.width == head.width && p.own[at].picture.height == head.height
+    let pic = Picture { width: head.width, height: head.height, show_w: head.width, show_h: head.height, solid: true, pixels: Vec.new() }
+    let fresh = Own { node: node, source: source.clone(), key: 0u64, picture: move pic, seq: head.seq, came_ms: now_ms }
+    if at < p.own.len() { p.own[at] = move fresh } else { p.own.push(move fresh) }
+    !same
+}
+
+/// Forgets an item's own picture.
+pub fn Pictures.forget(mut p: Pictures, node: u32) -> bool {
+    for i in 0..p.own.len() { if p.own[i].node == node { let _ = try p.own.remove(i); return true } }
+    false
+}
+
+/// Where a picture of `w` x `h` shows in its item, inside `clip`, and which part of it that is.
+pub fn place_in(w: i32, h: i32, box: osmund_shell.layout.Rect, clip: osmund_shell.layout.Rect, fill: i32) -> osmund_shell.wl_shm.Place {
+    let (sw, sh) = shown_size(w.to_f64(), h.to_f64(), box.w, box.h, fill)
+    let all = osmund_shell.layout.Rect { x: box.x + (box.w - sw) / 2i32, y: box.y + (box.h - sh) / 2i32, w: sw, h: sh }
+    let seen = osmund_shell.layout.Rect.intersect(all, osmund_shell.layout.Rect.intersect(box, clip))
+    let kx = w.to_f64() * 256.0 / std.num.max(sw, 1i32).to_f64()
+    let ky = h.to_f64() * 256.0 / std.num.max(sh, 1i32).to_f64()
+    let from_x = ((seen.x - all.x).to_f64() * kx).to_i32()
+    let from_y = ((seen.y - all.y).to_f64() * ky).to_i32()
+    osmund_shell.wl_shm.Place {
+        x: seen.x, y: seen.y, w: seen.w, h: seen.h, from_x: from_x, from_y: from_y
+        // Never past the edge of the picture, which would be an error
+        from_w: std.num.min((seen.w.to_f64() * kx + 0.5).to_i32(), w * 256i32 - from_x), from_h: std.num.min((seen.h.to_f64() * ky + 0.5).to_i32(), h * 256i32 - from_y)
+    }
+}
+
 /// Looks whether a live picture has changed, and takes the new one. True when it has.
 pub fn Pictures.look(mut p: Pictures, node: u32, source: str, now_ms: u64) -> bool needs { std.sys.Fs } {
     let at = 0u64
     while at < p.own.len() && p.own[at].node != node { at += 1u64 }
-    if at < p.own.len() && p.own[at].source != source {
+    if at < p.own.len() && (p.own[at].source != source || p.own[at].picture.pixels.len() == 0u64) {
         let _ = try p.own.remove(at)
         at = p.own.len()
     }
@@ -297,6 +385,8 @@ priv fn take_frame(path: str, had: u64) -> Option<(u64, Picture)> needs { std.sy
         if head.seq == had { return .None }
         let need = head.width.to_u64() * (if head.format == 0u32 { 4u64 } else { 3u64 })
         let raw = std.sys.Fs.read_exact_at(fd, head.from, head.row * (head.height.to_u64() - 1u64) + need)?
+        // The pixels are read before the number is looked at again, on every processor
+        std.sync.fence(.Acquire)
         // Two further on, the writer may have been in this place already
         let .Some(after) = read_head(std.sys.Fs.read_exact_at(fd, 0u64, 64u64)?, st.len) else { return .None }
         if after.seq < head.seq || after.seq - head.seq >= 2u64 { return .None }
@@ -452,4 +542,22 @@ test "an Image keeps its shape when asked, and with cache off holds one picture 
         assert fonts.pictures.count() == 5u64
         for i in 0..5u64 { let _ = try std.sys.Fs.remove("$base-$i.svg") }
     }
+}
+
+test "the part of a picture that shows is found for any crop and clip" {
+    let box = osmund_shell.layout.Rect { x: 10i32, y: 20i32, w: 100i32, h: 200i32 }
+    let win = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: 1000i32, h: 1000i32 }
+    // Exactly as big as it is shown: nothing is scaled
+    let a = place_in(100i32, 200i32, box, win, CROP)
+    assert (a.x, a.y) == (10i32, 20i32) && (a.w, a.h) == (100i32, 200i32) && (a.from_x, a.from_y) == (0i32, 0i32) && (a.from_w, a.from_h) == (25600i32, 51200i32)
+    // Twice as wide as high: the middle quarter of its width fills the box, or bars are left
+    let b = place_in(400i32, 200i32, box, win, CROP)
+    assert (b.w, b.h) == (100i32, 200i32) && (b.from_x, b.from_w) == (150i32 * 256i32, 100i32 * 256i32) && b.from_h == 51200i32
+    let c = place_in(400i32, 200i32, box, win, FIT)
+    assert (c.x, c.y) == (10i32, 95i32) && (c.w, c.h) == (100i32, 50i32) && (c.from_w, c.from_h) == (102400i32, 51200i32)
+    // Scrolled half out of what holds it
+    let d = place_in(100i32, 200i32, box, osmund_shell.layout.Rect { x: 0i32, y: 120i32, w: 1000i32, h: 1000i32 }, CROP)
+    assert (d.y, d.h) == (120i32, 100i32) && (d.from_y, d.from_h) == (25600i32, 25600i32)
+    let e = place_in(100i32, 200i32, box, osmund_shell.layout.Rect { x: 500i32, y: 0i32, w: 10i32, h: 10i32 }, CROP)
+    assert e.w <= 0i32 || e.h <= 0i32
 }

@@ -420,6 +420,8 @@ pub struct SceneNode {
     fill_set: bool
     pub mirror: bool
     pub no_cache: bool
+    /// The compositor shows this picture below the window
+    pub hole: bool
     /// What is in it is cut off at its round corners (`ClippingRectangle`)
     pub round_clip: bool
     /// Its contents begin inside its border, not under it (`contentInsideBorder`)
@@ -588,6 +590,7 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         fill_set: false
         mirror: false
         no_cache: false
+        hole: false
         round_clip: false
         content_inside: true
         turned_by: INVALID_NODE

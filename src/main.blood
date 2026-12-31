@@ -570,7 +570,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
     let env_path = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
     let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
 
-    provide { ui.WindowHost, ui.WaylandHost, osmund_shell.wake.Kernel, std.os.EpollSys, std.os.Libc } {
+    provide { ui.WindowHost, ui.WaylandHost, osmund_shell.wake.Kernel, osmund_shell.wl_shm.Kernel, std.os.EpollSys, std.os.Libc } {
         let direct_mode = !opts.direct_fb.is_empty()
         let hl_flag: u32 = if opts.headless || opts.eval_once || direct_mode { 1u32 } else { 0u32 }
         let ctx_opt = osmund_shell.wl_ffi.create(hl_flag, opts.width, opts.height)
@@ -579,6 +579,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             return 1u8
         }
         defer osmund_shell.wl_ffi.destroy(mut ctx)
+        // Phones: show our own pixels, so nothing depends on a graphics driver
+        if hl_flag == 0u32 && (std.sys.Env.var("OSMUND_SHELL_DISPLAY") ?? "") == "direct" {
+            let where = std.sys.Env.var("WAYLAND_DISPLAY") ?? "wayland-0"
+            let sock = if where.starts_with("/") { where } else { std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp", where) }
+            if !osmund_shell.wl_ffi.open_direct(mut ctx, sock) {
+                std.sys.Stdio.eprintln("osmund-shell: no direct display at $sock, using the graphics library")
+            }
+        }
 
         let rt = osmund_shell.runtime.ShellRuntime.new(opts.width, opts.height)
         let hypr_ev = osmund_shell.hyprland.HyprClient.new()
@@ -597,6 +605,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 }
             }
         }
+        if osmund_shell.wl_ffi.draws_text(ctx) { rt.font_eng.load_faces() }
         rt.sync_wayland_outputs(ctx)
         rt.eng.wall_off_ms = std.sys.Clock.wall().ns / 1_000_000i64 - (std.perf.now_ns() / 1_000_000u64).to_i64()
         rt.load_time_zone()
@@ -710,7 +719,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let hypr_raw = hypr_ev.raw_evt_fd()
             let touch_raw = touch.raw_fd()
             wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.fd(ctx), touch_raw])
-            let wait_ms = osmund_shell.wl_ffi.before_sleep(ctx, wake_ms)
+            let wait_ms = osmund_shell.wl_ffi.before_sleep(mut ctx, wake_ms)
             if wait_ms < 0i32 { break }
             if wait_ms > 0i32 { wake.sleep(wait_ms) }
             if osmund_shell.wl_ffi.read(mut ctx) < 0i32 { break }

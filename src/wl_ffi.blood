@@ -94,6 +94,8 @@ pub struct OssCtx {
     priv last_input_ns: u64
     /// Families and weights the QML asked for; the n-th has slot `FIRST_FACE + n`
     priv faces: Vec<NamedFace>
+    /// The direct connection (`wl_shm`), when the shell shows its own pixels
+    priv direct: Vec<osmund_shell.wl_shm.Client>
 }
 
 priv struct NamedFace {
@@ -193,10 +195,26 @@ pub fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> {
         owed_wait_ms: 8i32
         last_input_ns: 0u64
         faces: Vec.new()
+        direct: Vec.new()
     })
 }
 
-pub fn destroy(mut ctx: OssCtx) needs { ui.WindowHost } {
+/// Shows windows through `wl_shm` on the compositor at `path`, without a graphics library.
+pub fn open_direct(mut ctx: OssCtx, path: str) -> bool needs { osmund_shell.wl_shm.Kernel, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let got = osmund_shell.wl_shm.Client.open(path)
+    let .Some(c) = got else { return false }
+    ctx.outputs[0u64].width = c.width / c.scale
+    ctx.outputs[0u64].height = c.height / c.scale
+    ctx.outputs[0u64].scale = c.scale
+    ctx.direct.push(c)
+    true
+}
+
+/// Whether the shell has to draw its own text: there is no graphics library to do it.
+pub fn draws_text(ctx: OssCtx) -> bool { ctx.headless || ctx.direct.len() > 0u64 }
+
+pub fn destroy(mut ctx: OssCtx) needs { ui.WindowHost, osmund_shell.wl_shm.Kernel } {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].close(); ctx.direct.clear() }
     if !ctx.headless {
         for i in 0..ctx.surfaces.len() {
             if ctx.surfaces[i].host != 0u64 {
@@ -244,7 +262,11 @@ pub fn create_layer_surface(
     let h = std.num.max(height, 1i32)
     let host_h: u64 = 0u64
     let scale: i32 = 1i32
-    if !ctx.headless {
+    if ctx.direct.len() > 0u64 {
+        scale = ctx.direct[0u64].scale
+        ctx.direct[0u64].open_window(id, std.text.from_utf8_slice(ns) ?? "osmund-shell", layer, w, h)
+        ctx.direct[0u64].place(id, layer, anchors, w, h, exclusive_zone, [m_top, m_right, m_bottom, m_left], kb_interactivity)
+    } else if !ctx.headless {
         let title = std.text.from_utf8_slice(ns) ?? "osmund-shell"
         let opts = ui.WaylandOptions {
             layer: Option.Some(wl_layer_enum(layer))
@@ -330,7 +352,7 @@ pub fn create_toplevel_surface(
     let w = std.num.max(width, 1i32)
     let h = std.num.max(height, 1i32)
     let host_h: u64 = 0u64
-    if !ctx.headless {
+    if !ctx.headless && ctx.direct.len() == 0u64 {
         let t = std.text.from_utf8_slice(title) ?? "OSmund Shell"
         let win = ui.Window.open(w.to_f32(), h.to_f32(), t, .Dark, ui.SurfaceMode.Standard { start_hidden: false, unified_toolbar: false, tabbed: false, min_w_pt: 0.0, min_h_pt: 0.0 })
         host_h = win.detach()
@@ -352,7 +374,8 @@ pub fn create_toplevel_surface(
     id
 }
 
-pub fn destroy_surface(mut ctx: OssCtx, surface_id: u32) needs { ui.WindowHost } {
+pub fn destroy_surface(mut ctx: OssCtx, surface_id: u32) needs { ui.WindowHost, osmund_shell.wl_shm.Kernel, std.sys.Clock } {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].close_window(surface_id) }
     for i in 0..ctx.surfaces.len() {
         if ctx.surfaces[i].id == surface_id {
             if !ctx.headless && ctx.surfaces[i].host != 0u64 {
@@ -366,16 +389,19 @@ pub fn destroy_surface(mut ctx: OssCtx, surface_id: u32) needs { ui.WindowHost }
 }
 
 pub fn update_layer_props(
-    _margins_trbl: [i32],
+    margins_trbl: [i32],
     mut ctx: OssCtx,
     surface_id: u32,
-    _layer: u32,
-    _anchors: u32,
+    layer: u32,
+    anchors: u32,
     width: i32,
     height: i32,
-    _exclusive_zone: i32,
-    _kb_interactivity: u32,
+    exclusive_zone: i32,
+    kb_interactivity: u32,
 ) needs { ui.WindowHost } {
+    if ctx.direct.len() > 0u64 {
+        ctx.direct[0u64].place(surface_id, layer, anchors, std.num.max(width, 1i32), std.num.max(height, 1i32), exclusive_zone, margins_trbl, kb_interactivity)
+    }
     for i in 0..ctx.surfaces.len() {
         if ctx.surfaces[i].id == surface_id {
             let w = std.num.max(width, 1i32)
@@ -390,7 +416,8 @@ pub fn update_layer_props(
     }
 }
 
-pub fn set_input_region(rects_xywh: [i32], ctx: OssCtx, surface_id: u32, _passthrough: u32) needs { ui.WindowHost } {
+pub fn set_input_region(rects_xywh: [i32], mut ctx: OssCtx, surface_id: u32, _passthrough: u32) needs { ui.WindowHost } {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].touchable(surface_id, rects_xywh); return }
     if ctx.headless { return }
     for i in 0..ctx.surfaces.len() {
         if ctx.surfaces[i].id == surface_id && ctx.surfaces[i].host != 0u64 {
@@ -437,7 +464,15 @@ pub fn commit_frame(
     dmg_y: i32,
     dmg_w: i32,
     dmg_h: i32,
-) -> i32 needs { ui.WindowHost } {
+) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.Kernel, std.os.Libc, std.sys.Clock } {
+    if ctx.direct.len() > 0u64 {
+        for i in 0..ctx.surfaces.len() {
+            if ctx.surfaces[i].id != surface_id { continue }
+            let changed = osmund_shell.layout.Rect { x: dmg_x, y: dmg_y, w: dmg_w, h: dmg_h }
+            return if ctx.direct[0u64].show(surface_id, pixels, width, height, ctx.surfaces[i].scale, changed) { 0i32 } else { -1i32 }
+        }
+        return -1i32
+    }
     let no_runs: [ui.engine.TextRun] = []
     let no_bytes: [u8] = []
     commit_frame_with_text(pixels, no_runs, no_bytes, mut ctx, surface_id, width, height, dmg_x, dmg_y, dmg_w, dmg_h)
@@ -588,11 +623,16 @@ pub fn commit_frame_with_text(
     -1i32
 }
 
-pub fn fd(_ctx: OssCtx) -> i32 {
-    -1i32
+pub fn fd(ctx: OssCtx) -> i32 {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].fd } else { -1i32 }
 }
 
-pub fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 {
+pub fn before_sleep(mut ctx: OssCtx, timeout_ms: i32) -> i32 needs { osmund_shell.wl_shm.Kernel, std.sys.Clock } {
+    if ctx.direct.len() > 0u64 {
+        ctx.direct[0u64].flush()
+        if ctx.direct[0u64].broken { return -1i32 }
+        return if ctx.direct[0u64].input.len() > 0u64 { 0i32 } else { timeout_ms }
+    }
     if !ctx.headless && ctx.surfaces.len() > 0u64 {
         for i in 0..ctx.surfaces.len() {
             if ctx.surfaces[i].owed { return std.num.min(timeout_ms, ctx.owed_wait_ms) }
@@ -669,8 +709,21 @@ test "the host's keys, buttons and scroll reach QML as Wayland's do" {
     assert qt_modifiers(3u32) == 0x06000000i32
 }
 
-pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
+pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.Kernel, std.os.Libc, std.sys.Clock } {
     if ctx.headless { return 0i32 }
+    if ctx.direct.len() > 0u64 {
+        ctx.direct[0u64].read()
+        let heard = std.mem.replace(mut ctx.direct[0u64].input, Vec.new())
+        for e in heard {
+            let (kind, down) = if e.kind == osmund_shell.wl_shm.MOVE { (EVT_POINTER_MOTION, 0u32) }
+                else if e.kind == osmund_shell.wl_shm.DOWN { (EVT_POINTER_BUTTON, 1u32) }
+                else if e.kind == osmund_shell.wl_shm.UP { (EVT_POINTER_BUTTON, 0u32) }
+                else if e.kind == osmund_shell.wl_shm.LEAVE { (EVT_POINTER_LEAVE, 0u32) }
+                else { (EVT_CLOSED, 0u32) }
+            ctx.events.push(OssEvent { kind, surface_id: e.window, a: e.x, b: e.y, u0: 0x110u32, u1: down, time_ms: 0u64 })
+        }
+        return if ctx.direct[0u64].broken { -1i32 } else { 0i32 }
+    }
     for i in 0..ctx.surfaces.len() {
         let h = ctx.surfaces[i].host
         if h == 0u64 { continue }
@@ -752,7 +805,7 @@ pub fn poll_event(mut ctx: OssCtx, mut out_evt: OssEvent) -> i32 {
 
 pub fn set_cursor_shape(mut ctx: OssCtx, wp_shape: u32) needs { ui.WindowHost } {
     ctx.cursor_shape = wp_shape
-    if ctx.headless { return }
+    if ctx.headless || ctx.direct.len() > 0u64 { return }
     let kind: u32 = match wp_shape {
         9u32 => 1u32  // pointer / hand
         10u32 => 2u32 // text / ibeam

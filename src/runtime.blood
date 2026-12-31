@@ -1425,7 +1425,7 @@ pub fn ShellRuntime.refuse_session_lock(mut rt: ShellRuntime) {
 }
 
 test "WlSessionLock refuses instead of pretending" {
-    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, osmund_shell.wl_shm.Kernel, std.os.Libc } {
         let ctx_opt = osmund_shell.wl_ffi.create(1u32, 800i32, 600i32)
         let .Some(ctx) = move ctx_opt else { assert false; return }
         defer osmund_shell.wl_ffi.destroy(mut ctx)
@@ -1461,8 +1461,8 @@ priv fn ShellRuntime.learn_widths(mut rt: ShellRuntime, mut ctx: osmund_shell.wl
 pub fn ShellRuntime.present_wayland(
     mut rt: ShellRuntime,
     mut ctx: osmund_shell.wl_ffi.OssCtx,
-) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs } {
-    rt.font_eng.live = !osmund_shell.wl_ffi.is_headless(ctx)
+) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, osmund_shell.wl_shm.Kernel, std.os.Libc, std.sys.Clock } {
+    rt.font_eng.live = !osmund_shell.wl_ffi.draws_text(ctx)
     if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     // Eliding and wrapping try one width after another, so it takes a few rounds
     let round: u32 = 0u32
@@ -1635,7 +1635,7 @@ pub fn ShellRuntime.present_wayland(
                         }
                     }
                 }
-                osmund_shell.wl_ffi.set_input_region(rects, ctx, sid, 1u32)
+                osmund_shell.wl_ffi.set_input_region(rects, mut ctx, sid, 1u32)
             }
         }
 
@@ -1647,13 +1647,13 @@ pub fn ShellRuntime.present_wayland(
                     rt.win_paint.push(pnid)
                 }
             }
-            rt.surfaces[s_idx].renderer.skip_text = !osmund_shell.wl_ffi.is_headless(ctx)
+            rt.surfaces[s_idx].renderer.skip_text = !osmund_shell.wl_ffi.draws_text(ctx)
             let dmg = rt.surfaces[s_idx].renderer.render_frame_rich_scaled(
                 rt.eng.nodes, rt.win_paint, 0x00000000u32, false,
                 win_x, win_y, rt.surfaces[s_idx].scale, mut rt.font_eng, rt.eng.canvases,
             )
             if !dmg.is_empty() {
-                if !osmund_shell.wl_ffi.is_headless(ctx) {
+                if !osmund_shell.wl_ffi.draws_text(ctx) {
                     let (text_runs, text_bytes) = rt.text_runs(mut ctx, win_x, win_y, win_w, win_h)
                     let _ = osmund_shell.wl_ffi.commit_frame_with_text(
                         rt.surfaces[s_idx].renderer.fb, text_runs, text_bytes.view_of(), mut ctx, sid,
@@ -2623,7 +2623,7 @@ test "runtime supports signals, Connections, switch, Set, templates, GridLayout,
 }
 
 test "runtime per-window multi-surface rendering, hide/destroy lifecycle, and scene_snapshot_json" {
-    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost, osmund_shell.wl_shm.Kernel, std.os.Libc } {
         let src = "ShellRoot {\n  id: root\n  property bool showPopup: false\n  PanelWindow {\n    id: bar\n    anchors { top: true; left: true; right: true }\n    implicitHeight: 24\n    color: \"#c8102e\"\n  }\n  PanelWindow {\n    id: dock\n    anchors { bottom: true }\n    implicitWidth: 400; implicitHeight: 48\n    color: \"#012169\"\n  }\n  PopupWindow {\n    id: pop\n    visible: root.showPopup\n    x: 120; y: 40; width: 200; height: 100\n    color: \"#22c55e\"\n  }\n}"
         let ctx_opt = osmund_shell.wl_ffi.create(1u32, 1920i32, 1080i32)
         let .Some(ctx) = move ctx_opt else { assert false; return }

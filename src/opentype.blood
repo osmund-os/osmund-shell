@@ -1,0 +1,505 @@
+/// OSmund Shell — reads TrueType and OpenType font files and draws their letters.
+///
+/// Outlines come from `glyf` (JetBrains Mono, DejaVu) or `CFF ` (Inter) and are filled by `Canvas2D`,
+/// so text looks the same on every screen without a font library or a graphics driver.
+/// Anything out of range in a damaged file reads as zero.
+namespace osmund_shell.opentype
+
+/// A CFF list: `count` items, found through an array of offsets
+@derive(Copy)
+struct Index {
+    count: u64
+    size: u64
+    offsets: u64
+    /// Offsets count from the byte before the data
+    base: u64
+    end: u64
+}
+
+pub struct Face {
+    data: Vec<u8>
+    pub units: f64
+    pub ascent: f64
+    pub descent: f64
+    glyphs: u32
+    cmap: u64
+    cmap12: bool
+    hmtx: u64
+    advances: u32
+    // glyf
+    glyf: u64
+    loca: u64
+    long_loca: bool
+    // CFF
+    cff: bool
+    letters: Index
+    shared: Index
+    own: Index
+}
+
+fn u8_at(d: [u8], i: u64) -> u32 { if i < d.len() { d[i].to_u32() } else { 0u32 } }
+fn u16_at(d: [u8], i: u64) -> u32 { (u8_at(d, i) << 8u32) | u8_at(d, i + 1u64) }
+fn u32_at(d: [u8], i: u64) -> u32 { (u16_at(d, i) << 16u32) | u16_at(d, i + 2u64) }
+fn i16_at(d: [u8], i: u64) -> i32 {
+    let v = u16_at(d, i).to_i32()
+    if v >= 32768i32 { v - 65536i32 } else { v }
+}
+
+fn no_index() -> Index { Index { count: 0u64, size: 1u64, offsets: 0u64, base: 0u64, end: 0u64 } }
+
+fn read_index(d: [u8], at: u64) -> Index {
+    let count = u16_at(d, at).to_u64()
+    if count == 0u64 { return Index { count: 0u64, size: 1u64, offsets: at, base: at, end: at + 2u64 } }
+    let size = std.num.clamp(u8_at(d, at + 2u64), 1u32, 4u32).to_u64()
+    let ix = Index { count, size, offsets: at + 3u64, base: at + 2u64 + (count + 1u64) * size, end: 0u64 }
+    ix.end = item_at(d, ix, count)
+    ix
+}
+
+/// Where item `i` starts; item `count` is where the last one ends.
+fn item_at(d: [u8], ix: Index, i: u64) -> u64 {
+    let v: u64 = 0u64
+    for k in 0..ix.size { v = (v << 8u64) | u8_at(d, ix.offsets + i * ix.size + k).to_u64() }
+    ix.base + v
+}
+
+/// The numbers before operator `op` in a CFF dictionary (12 x is written 1200 + x).
+fn dict_value(d: [u8], from: u64, to: u64, op: u32) -> Vec<i64> {
+    let args: Vec<i64> = Vec.new()
+    let p = from
+    while p < to {
+        let b = u8_at(d, p)
+        p += 1u64
+        if b <= 21u32 {
+            let o = b
+            if b == 12u32 { o = 1200u32 + u8_at(d, p); p += 1u64 }
+            if o == op { return args }
+            args.clear()
+        } else if b == 28u32 { args.push(i16_at(d, p).to_i64()); p += 2u64 }
+        else if b == 29u32 {
+            let v = u32_at(d, p).to_i64()
+            args.push(if v >= 2147483648i64 { v - 4294967296i64 } else { v })
+            p += 4u64
+        } else if b == 30u32 {
+            // A decimal number; nothing here needs its value
+            while p < to && (u8_at(d, p) & 15u32) != 15u32 { p += 1u64 }
+            p += 1u64
+            args.push(0i64)
+        } else if b >= 32u32 && b <= 246u32 { args.push(b.to_i64() - 139i64) }
+        else if b >= 247u32 && b <= 250u32 { args.push((b.to_i64() - 247i64) * 256i64 + u8_at(d, p).to_i64() + 108i64); p += 1u64 }
+        else if b >= 251u32 && b <= 254u32 { args.push(-(b.to_i64() - 251i64) * 256i64 - u8_at(d, p).to_i64() - 108i64); p += 1u64 }
+    }
+    Vec.new()
+}
+
+/// Gets a font file ready. `.None` if it isn't one this can draw.
+pub fn Face.open(move data: Vec<u8>) -> Option<Face> {
+    let d: [u8] = data
+    let n = u16_at(d, 4u64).to_u64()
+    let head = 0u64; let hhea = 0u64; let hmtx = 0u64; let maxp = 0u64; let cmap = 0u64
+    let glyf = 0u64; let loca = 0u64; let cff = 0u64
+    for i in 0..n {
+        let r = 12u64 + i * 16u64
+        let tag = u32_at(d, r)
+        let at = u32_at(d, r + 8u64).to_u64()
+        if tag == 0x68656164u32 { head = at }
+        else if tag == 0x68686561u32 { hhea = at }
+        else if tag == 0x686D7478u32 { hmtx = at }
+        else if tag == 0x6D617870u32 { maxp = at }
+        else if tag == 0x636D6170u32 { cmap = at }
+        else if tag == 0x676C7966u32 { glyf = at }
+        else if tag == 0x6C6F6361u32 { loca = at }
+        else if tag == 0x43464620u32 { cff = at }
+    }
+    if head == 0u64 || hhea == 0u64 || hmtx == 0u64 || cmap == 0u64 || (cff == 0u64 && (glyf == 0u64 || loca == 0u64)) { return .None }
+
+    // The letter table: prefer the one that covers all of Unicode
+    let table = 0u64
+    let full = false
+    for i in 0..u16_at(d, cmap + 2u64).to_u64() {
+        let at = cmap + u32_at(d, cmap + 4u64 + i * 8u64 + 4u64).to_u64()
+        let format = u16_at(d, at)
+        if format == 12u32 { table = at; full = true }
+        else if format == 4u32 && !full { table = at }
+    }
+    if table == 0u64 { return .None }
+
+    let letters = no_index(); let shared = no_index(); let own = no_index()
+    if cff != 0u64 {
+        let names = read_index(d, cff + u8_at(d, cff + 2u64).to_u64())
+        let tops = read_index(d, names.end)
+        let strings = read_index(d, tops.end)
+        shared = read_index(d, strings.end)
+        let t0 = item_at(d, tops, 0u64)
+        let t1 = item_at(d, tops, 1u64)
+        let cs = dict_value(d, t0, t1, 17u32)
+        if cs.len() == 0u64 { return .None }
+        letters = read_index(d, cff + cs[0u64].to_u64())
+        let pv = dict_value(d, t0, t1, 18u32)
+        if pv.len() >= 2u64 {
+            let p0 = cff + pv[1u64].to_u64()
+            let subrs = dict_value(d, p0, p0 + pv[0u64].to_u64(), 19u32)
+            if subrs.len() > 0u64 { own = read_index(d, p0 + subrs[0u64].to_u64()) }
+        }
+    }
+    let units = std.num.max(u16_at(d, head + 18u64), 16u32).to_f64()
+    let ascent = i16_at(d, hhea + 4u64).to_f64()
+    let descent = -(i16_at(d, hhea + 6u64).to_f64())
+    let glyphs = u16_at(d, maxp + 4u64)
+    let long_loca = u16_at(d, head + 50u64) != 0u32
+    let advances = std.num.max(u16_at(d, hhea + 34u64), 1u32)
+    .Some(Face {
+        data: move data
+        units, ascent, descent, glyphs, cmap: table, cmap12: full, hmtx, advances
+        glyf, loca, long_loca
+        cff: cff != 0u64, letters, shared, own
+    })
+}
+
+/// The glyph for a character, 0 when the font doesn't have it.
+pub fn Face.glyph(f: Face, cp: u32) -> u32 {
+    let d: [u8] = f.data
+    if f.cmap12 {
+        let lo = 0u64
+        let hi = u32_at(d, f.cmap + 12u64).to_u64()
+        while lo < hi {
+            let mid = (lo + hi) / 2u64
+            let g = f.cmap + 16u64 + mid * 12u64
+            if cp < u32_at(d, g) { hi = mid }
+            else if cp > u32_at(d, g + 4u64) { lo = mid + 1u64 }
+            else { return u32_at(d, g + 8u64) + (cp - u32_at(d, g)) }
+        }
+        return 0u32
+    }
+    if cp > 0xFFFFu32 { return 0u32 }
+    let seg = u16_at(d, f.cmap + 6u64).to_u64() / 2u64
+    for i in 0..seg {
+        if cp > u16_at(d, f.cmap + 14u64 + i * 2u64) { continue }
+        let start = u16_at(d, f.cmap + 16u64 + seg * 2u64 + i * 2u64)
+        if cp < start { return 0u32 }
+        let delta = u16_at(d, f.cmap + 16u64 + seg * 4u64 + i * 2u64)
+        let ro_at = f.cmap + 16u64 + seg * 6u64 + i * 2u64
+        let ro = u16_at(d, ro_at)
+        if ro == 0u32 { return (cp + delta) & 0xFFFFu32 }
+        let g = u16_at(d, ro_at + ro.to_u64() + (cp - start).to_u64() * 2u64)
+        return if g == 0u32 { 0u32 } else { (g + delta) & 0xFFFFu32 }
+    }
+    0u32
+}
+
+/// How far the next letter starts, in font units.
+pub fn Face.advance(f: Face, g: u32) -> f64 {
+    let d: [u8] = f.data
+    u16_at(d, f.hmtx + std.num.min(g, f.advances - 1u32).to_u64() * 4u64).to_f64()
+}
+
+/// Adds glyph `g`'s outline to the canvas path, in font units.
+pub fn Face.outline(f: Face, g: u32, mut c: osmund_shell.canvas.Canvas2D) {
+    if g >= f.glyphs { return }
+    if f.cff { f.cff_outline(g, mut c) } else { f.glyf_outline(g, 0.0, 0.0, 0u32, mut c) }
+}
+
+@derive(Copy)
+struct Spot { x: f64, y: f64, on: bool }
+
+priv fn Face.glyf_outline(f: Face, g: u32, dx: f64, dy: f64, depth: u32, mut c: osmund_shell.canvas.Canvas2D) {
+    let d: [u8] = f.data
+    let (a, b) = if f.long_loca {
+        (u32_at(d, f.loca + g.to_u64() * 4u64).to_u64(), u32_at(d, f.loca + g.to_u64() * 4u64 + 4u64).to_u64())
+    } else {
+        (u16_at(d, f.loca + g.to_u64() * 2u64).to_u64() * 2u64, u16_at(d, f.loca + g.to_u64() * 2u64 + 2u64).to_u64() * 2u64)
+    }
+    if b <= a { return }
+    let at = f.glyf + a
+    let contours = i16_at(d, at)
+    let p = at + 10u64
+    if contours < 0i32 {
+        // Made of other glyphs
+        let more = true
+        while more && depth < 5u32 {
+            let flags = u16_at(d, p)
+            let part = u16_at(d, p + 2u64)
+            p += 4u64
+            let ox = 0.0; let oy = 0.0
+            if (flags & 1u32) != 0u32 { ox = i16_at(d, p).to_f64(); oy = i16_at(d, p + 2u64).to_f64(); p += 4u64 }
+            else {
+                let bx = u8_at(d, p).to_i32(); let by = u8_at(d, p + 1u64).to_i32()
+                ox = (if bx > 127i32 { bx - 256i32 } else { bx }).to_f64()
+                oy = (if by > 127i32 { by - 256i32 } else { by }).to_f64()
+                p += 2u64
+            }
+            if (flags & 8u32) != 0u32 { p += 2u64 } else if (flags & 64u32) != 0u32 { p += 4u64 } else if (flags & 128u32) != 0u32 { p += 8u64 }
+            if part != g && part < f.glyphs { f.glyf_outline(part, dx + ox, dy + oy, depth + 1u32, mut c) }
+            more = (flags & 32u32) != 0u32
+        }
+        return
+    }
+    let nc = contours.to_u64()
+    if nc == 0u64 { return }
+    let ends: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { ends.push(u16_at(d, p + i * 2u64).to_u64()) }
+    p += nc * 2u64
+    p += 2u64 + u16_at(d, p).to_u64()
+    let n = std.num.min(ends[nc - 1u64] + 1u64, 4096u64)
+    let flags: Vec<u32> = Vec.with_capacity(n)
+    while flags.len() < n {
+        if p >= d.len() { return }
+        let fl = u8_at(d, p)
+        p += 1u64
+        flags.push(fl)
+        if (fl & 8u32) != 0u32 {
+            let again = u8_at(d, p)
+            p += 1u64
+            for _r in 0..again { if flags.len() < n { flags.push(fl) } }
+        }
+    }
+    let pts: Vec<Spot> = Vec.with_capacity(n)
+    let v = 0i32
+    for i in 0..n {
+        let fl = flags[i]
+        if (fl & 2u32) != 0u32 {
+            let s = u8_at(d, p).to_i32()
+            p += 1u64
+            v += if (fl & 16u32) != 0u32 { s } else { -s }
+        } else if (fl & 16u32) == 0u32 { v += i16_at(d, p); p += 2u64 }
+        pts.push(Spot { x: v.to_f64() + dx, y: 0.0, on: (fl & 1u32) != 0u32 })
+    }
+    v = 0i32
+    for i in 0..n {
+        let fl = flags[i]
+        if (fl & 4u32) != 0u32 {
+            let s = u8_at(d, p).to_i32()
+            p += 1u64
+            v += if (fl & 32u32) != 0u32 { s } else { -s }
+        } else if (fl & 32u32) == 0u32 { v += i16_at(d, p); p += 2u64 }
+        pts[i].y = v.to_f64() + dy
+    }
+    let first = 0u64
+    for e in ends {
+        if e >= n || e < first { return }
+        let count = e - first + 1u64
+        // Start on the curve; between two points off it there is one on it, halfway
+        let s = pts[first]
+        let l = pts[e]
+        let start = if s.on { s } else if l.on { l } else { Spot { x: (s.x + l.x) / 2.0, y: (s.y + l.y) / 2.0, on: true } }
+        c.move_to(start.x, start.y)
+        let held = start
+        let holding = false
+        for k in (if s.on { 1u64 } else { 0u64 })..(count + 1u64) {
+            let q = if k == count { start } else { pts[first + k] }
+            if q.on {
+                if holding { c.quad_to(held.x, held.y, q.x, q.y) } else { c.line_to(q.x, q.y) }
+                holding = false
+            } else {
+                if holding { c.quad_to(held.x, held.y, (held.x + q.x) / 2.0, (held.y + q.y) / 2.0) }
+                held = q
+                holding = true
+            }
+        }
+        c.close_path()
+        first = e + 1u64
+    }
+}
+
+/// The pen of a CFF glyph program.
+struct Pen { x: f64, y: f64, open: bool }
+
+priv fn Pen.move_by(mut p: Pen, dx: f64, dy: f64, mut c: osmund_shell.canvas.Canvas2D) {
+    if p.open { c.close_path() }
+    p.x += dx; p.y += dy; p.open = true
+    c.move_to(p.x, p.y)
+}
+priv fn Pen.line(mut p: Pen, dx: f64, dy: f64, mut c: osmund_shell.canvas.Canvas2D) {
+    p.x += dx; p.y += dy
+    c.line_to(p.x, p.y)
+}
+priv fn Pen.curve(mut p: Pen, ax: f64, ay: f64, bx: f64, by: f64, dx: f64, dy: f64, mut c: osmund_shell.canvas.Canvas2D) {
+    let x1 = p.x + ax; let y1 = p.y + ay
+    let x2 = x1 + bx; let y2 = y1 + by
+    p.x = x2 + dx; p.y = y2 + dy
+    c.cubic_to(x1, y1, x2, y2, p.x, p.y)
+}
+
+fn bias(ix: Index) -> i64 { if ix.count < 1240u64 { 107i64 } else if ix.count < 33900u64 { 1131i64 } else { 32768i64 } }
+
+@derive(Copy)
+struct Place { at: u64, end: u64 }
+
+priv fn Face.cff_outline(f: Face, g: u32, mut c: osmund_shell.canvas.Canvas2D) {
+    let d: [u8] = f.data
+    if g.to_u64() >= f.letters.count { return }
+    let s: Vec<f64> = Vec.with_capacity(48u64)
+    let calls: Vec<Place> = Vec.new()
+    let p = item_at(d, f.letters, g.to_u64())
+    let end = item_at(d, f.letters, g.to_u64() + 1u64)
+    let hints = 0u64
+    let pen = Pen { x: 0.0, y: 0.0, open: false }
+    let budget = 100_000u32
+    while budget > 0u32 {
+        budget -= 1u32
+        if p >= end || p >= d.len() {
+            let back: Option<Place> = try calls.pop()
+            if back is .Some(q) { p = q.at; end = q.end; continue }
+            break
+        }
+        let b = u8_at(d, p)
+        p += 1u64
+        if b >= 32u32 || b == 28u32 {
+            if b == 28u32 { s.push(i16_at(d, p).to_f64()); p += 2u64 }
+            else if b <= 246u32 { s.push(b.to_f64() - 139.0) }
+            else if b <= 250u32 { s.push((b.to_f64() - 247.0) * 256.0 + u8_at(d, p).to_f64() + 108.0); p += 1u64 }
+            else if b <= 254u32 { s.push(-(b.to_f64() - 251.0) * 256.0 - u8_at(d, p).to_f64() - 108.0); p += 1u64 }
+            else { s.push(i16_at(d, p).to_f64() + u16_at(d, p + 2u64).to_f64() / 65536.0); p += 4u64 }
+            continue
+        }
+        let n = s.len()
+        if b == 10u32 || b == 29u32 {
+            if n == 0u64 { break }
+            let ix = if b == 10u32 { f.own } else { f.shared }
+            let k = s[n - 1u64].to_i64() + bias(ix)
+            s.truncate(n - 1u64)
+            if k < 0i64 || k.to_u64() >= ix.count || calls.len() >= 10u64 { break }
+            calls.push(Place { at: p, end })
+            p = item_at(d, ix, k.to_u64())
+            end = item_at(d, ix, k.to_u64() + 1u64)
+            continue
+        }
+        if b == 11u32 { p = end; continue }
+        if b == 14u32 { break }
+        if b == 1u32 || b == 3u32 || b == 18u32 || b == 23u32 { hints += n / 2u64 }
+        else if b == 19u32 || b == 20u32 { hints += n / 2u64; p += (hints + 7u64) / 8u64 }
+        else if b == 21u32 { if n >= 2u64 { pen.move_by(s[n - 2u64], s[n - 1u64], mut c) } }
+        else if b == 22u32 { if n >= 1u64 { pen.move_by(s[n - 1u64], 0.0, mut c) } }
+        else if b == 4u32 { if n >= 1u64 { pen.move_by(0.0, s[n - 1u64], mut c) } }
+        else if b == 5u32 { let i = 0u64; while i + 2u64 <= n { pen.line(s[i], s[i + 1u64], mut c); i += 2u64 } }
+        else if b == 6u32 || b == 7u32 {
+            let flat = b == 6u32
+            for i in 0..n { if flat { pen.line(s[i], 0.0, mut c) } else { pen.line(0.0, s[i], mut c) }; flat = !flat }
+        }
+        else if b == 8u32 || b == 24u32 {
+            let i = 0u64
+            while i + 6u64 <= n { pen.curve(s[i], s[i + 1u64], s[i + 2u64], s[i + 3u64], s[i + 4u64], s[i + 5u64], mut c); i += 6u64 }
+            if b == 24u32 && i + 2u64 <= n { pen.line(s[i], s[i + 1u64], mut c) }
+        }
+        else if b == 25u32 {
+            let i = 0u64
+            while i + 8u64 <= n { pen.line(s[i], s[i + 1u64], mut c); i += 2u64 }
+            if i + 6u64 <= n { pen.curve(s[i], s[i + 1u64], s[i + 2u64], s[i + 3u64], s[i + 4u64], s[i + 5u64], mut c) }
+        }
+        else if b == 26u32 || b == 27u32 {
+            let i = n % 4u64
+            let side = if i > 0u64 { s[0u64] } else { 0.0 }
+            while i + 4u64 <= n {
+                if b == 26u32 { pen.curve(side, s[i], s[i + 1u64], s[i + 2u64], 0.0, s[i + 3u64], mut c) }
+                else { pen.curve(s[i], side, s[i + 1u64], s[i + 2u64], s[i + 3u64], 0.0, mut c) }
+                side = 0.0
+                i += 4u64
+            }
+        }
+        else if b == 30u32 || b == 31u32 {
+            let flat = b == 31u32
+            let i = 0u64
+            while i + 4u64 <= n {
+                let last = if n - i == 5u64 { s[i + 4u64] } else { 0.0 }
+                if flat { pen.curve(s[i], 0.0, s[i + 1u64], s[i + 2u64], last, s[i + 3u64], mut c) }
+                else { pen.curve(0.0, s[i], s[i + 1u64], s[i + 2u64], s[i + 3u64], last, mut c) }
+                flat = !flat
+                i += 4u64
+            }
+        }
+        else if b == 12u32 {
+            let e = u8_at(d, p)
+            p += 1u64
+            if e == 35u32 && n >= 12u64 {
+                pen.curve(s[0u64], s[1u64], s[2u64], s[3u64], s[4u64], s[5u64], mut c)
+                pen.curve(s[6u64], s[7u64], s[8u64], s[9u64], s[10u64], s[11u64], mut c)
+            } else if e == 34u32 && n >= 7u64 {
+                pen.curve(s[0u64], 0.0, s[1u64], s[2u64], s[3u64], 0.0, mut c)
+                pen.curve(s[4u64], 0.0, s[5u64], -s[2u64], s[6u64], 0.0, mut c)
+            } else if e == 36u32 && n >= 9u64 {
+                pen.curve(s[0u64], s[1u64], s[2u64], s[3u64], s[4u64], 0.0, mut c)
+                pen.curve(s[5u64], 0.0, s[6u64], s[7u64], s[8u64], -(s[1u64] + s[3u64] + s[7u64]), mut c)
+            } else if e == 37u32 && n >= 11u64 {
+                let dx = s[0u64] + s[2u64] + s[4u64] + s[6u64] + s[8u64]
+                let dy = s[1u64] + s[3u64] + s[5u64] + s[7u64] + s[9u64]
+                let wide = std.f64.abs(dx) > std.f64.abs(dy)
+                pen.curve(s[0u64], s[1u64], s[2u64], s[3u64], s[4u64], s[5u64], mut c)
+                pen.curve(s[6u64], s[7u64], s[8u64], s[9u64], if wide { s[10u64] } else { -dx }, if wide { -dy } else { s[10u64] }, mut c)
+            }
+        }
+        s.clear()
+    }
+    if pen.open { c.close_path() }
+}
+
+/// One letter drawn at one size: how much of each pixel it covers.
+pub struct Drawn {
+    pub w: i32
+    pub h: i32
+    /// From the pen and the baseline to the picture's top left
+    pub left: i32
+    pub top: i32
+    pub cover: Vec<u8>
+}
+
+/// Draws glyph `g` at `px` pixels per em.
+pub fn Face.draw(f: Face, g: u32, px: i32) -> Drawn {
+    let k = px.to_f64() / f.units
+    let pad = px / 3i32 + 2i32
+    let w = (f.advance(g) * k).to_i32() + pad * 2i32
+    let up = (f.ascent * k).to_i32() + pad
+    let h = up + (f.descent * k).to_i32() + pad
+    let c = osmund_shell.canvas.Canvas2D.new(w, h)
+    c.tx = pad.to_f64()
+    c.ty = up.to_f64()
+    c.sx = k
+    c.sy = -k
+    c.begin_path()
+    f.outline(g, mut c)
+    c.fill()
+    // Keep only the part that has ink
+    let x0 = c.width; let x1 = -1i32; let y0 = c.height; let y1 = -1i32
+    for y in 0..c.height {
+        for x in 0..c.width {
+            if (c.pixels[(y * c.width + x).to_u64()] >> 24u32) == 0u32 { continue }
+            x0 = std.num.min(x0, x); x1 = std.num.max(x1, x)
+            y0 = std.num.min(y0, y); y1 = std.num.max(y1, y)
+        }
+    }
+    if x1 < x0 { return Drawn { w: 0i32, h: 0i32, left: 0i32, top: 0i32, cover: Vec.new() } }
+    let dw = x1 - x0 + 1i32
+    let dh = y1 - y0 + 1i32
+    let cover: Vec<u8> = Vec.with_capacity((dw * dh).to_u64())
+    for y in y0..(y1 + 1i32) {
+        for x in x0..(x1 + 1i32) { cover.push((c.pixels[(y * c.width + x).to_u64()] >> 24u32).to_u8()) }
+    }
+    Drawn { w: dw, h: dh, left: x0 - pad, top: y0 - up, cover: move cover }
+}
+
+test "a file that is not a font is refused, and a cut one is safe to read" {
+    assert Face.open(Vec.new()) is .None
+    assert Face.open(Vec.filled(64u64, 0u8)) is .None
+}
+
+test "Inter and JetBrains Mono letters are drawn where they belong" {
+    provide { std.sys.Host } {
+        for path in ["/usr/share/fonts/opentype/inter/Inter-Regular.otf", "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf"] {
+            let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+            let .Some(data) = move bytes else { continue }
+            let .Some(f) = Face.open(move data) else { assert false; return }
+            let h = f.glyph(72u32)
+            assert h != 0u32 && f.glyph(0x10FFFFu32) == 0u32
+            let up = f.draw(h, 48i32)
+            // A capital H is about 0.73 em tall, stands on the baseline and has two solid stems
+            assert up.h > 30i32 && up.h < 40i32 && up.top + up.h >= -1i32 && up.top + up.h <= 1i32
+            let mid = (up.h / 4i32 * up.w).to_u64()
+            let ink = 0u32
+            for x in 0..up.w.to_u64() { if up.cover[mid + x] > 200u8 { ink += 1u32 } }
+            assert ink >= 4u32 && ink < up.w.to_u32()
+            // An "o" has a hole in it
+            let o = f.draw(f.glyph(111u32), 48i32)
+            assert o.cover[(o.h / 2i32 * o.w + o.w / 2i32).to_u64()] == 0u8
+            assert o.cover[(o.h / 2i32 * o.w + 2i32).to_u64()] > 0u8
+        }
+    }
+}

@@ -1193,17 +1193,26 @@ pub fn Renderer.render_frame_rich_scaled(
                     for _c in n.text.chars() { mb.push_str("●") }
                     mb.to_str() ?? n.text.clone()
                 } else { n.text.clone() }
-                let (tw, th, _asc, _desc) = font_eng.measure_text(n.font_family, px_s, n.font_weight, disp_txt)
-                let tx = if (n.h_align & 4i32) != 0i32 { lx + (cw - tw) / 2i32 }
-                    else if (n.h_align & 2i32) != 0i32 { lx + (cw - tw) }
-                    else { lx }
+                let multi = !n.wrapped.is_empty()
+                let line_h = font_eng.measure_text(n.font_family, px_s, n.font_weight, "").1
+                let line_n = if multi { n.wrapped.split("\n").len().to_i32() } else { 1i32 }
+                let th = line_h * line_n
                 let ty = if (n.v_align & 128i32) != 0i32 { ly + (ch - th) / 2i32 }
                     else if (n.v_align & 64i32) != 0i32 { ly + (ch - th) }
                     else { ly }
                 if !r.skip_text {
-                    let aa_px = font_eng.draw_text_aa(mut r.fb, r.width, r.height, tx, ty, n.font_family, px_s, n.font_weight, disp_txt, tc, eff_clip)
-                    if aa_px > 0u64 { px_count += aa_px } else {
-                        px_count += draw_text(mut r.fb, r.width, r.height, tx, ty, disp_txt, px_s, tc, eff_clip)
+                    for li in 0..line_n {
+                        let part = if multi { n.wrapped.split("\n")[li.to_u64()].clone() } else { disp_txt.clone() }
+                        if !multi && n.elide != 3i32 && cw > 0i32 { part = font_eng.elide(n.font_family, px_s, n.font_weight, part, cw, n.elide) }
+                        let tw = font_eng.measure_text(n.font_family, px_s, n.font_weight, part).0
+                        let tx = if (n.h_align & 4i32) != 0i32 { lx + (cw - tw) / 2i32 }
+                            else if (n.h_align & 2i32) != 0i32 { lx + (cw - tw) }
+                            else { lx }
+                        let line_y = ty + li * line_h
+                        let aa_px = font_eng.draw_text_aa(mut r.fb, r.width, r.height, tx, line_y, n.font_family, px_s, n.font_weight, part, tc, eff_clip)
+                        if aa_px > 0u64 { px_count += aa_px } else {
+                            px_count += draw_text(mut r.fb, r.width, r.height, tx, line_y, part, px_s, tc, eff_clip)
+                        }
                     }
                 }
             }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A real pointer and keyboard, through a compositor nobody sees: what QML gets, as Quickshell gives it.
 
-Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver; skips without them. `--headless`
+Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver unless OSMUND_SHELL_DISPLAY=direct; skips without them. `--headless`
 has no input at all, so nothing else here notices a click that lands in the wrong place.
 """
 
@@ -32,8 +32,13 @@ ShellRoot { id: root
         onClicked: m => root.note(({ [Qt.LeftButton]: "L", [Qt.RightButton]: "R", [Qt.MiddleButton]: "M" })[m.button] + Math.round(m.x) + "," + Math.round(m.y))
         onWheel: w => root.note(w.angleDelta.y > 0 ? "up" : "down") } } }
   PanelWindow { id: dock; anchors.bottom: true; implicitWidth: 200; implicitHeight: 40; color: "#203040"; WlrLayershell.namespace: "dock"
-    Rectangle { id: tile; x: 40; y: 4; width: 32; height: 32; color: "#406080"; Accessible.role: Accessible.Button; Accessible.name: "Files" }
+    Rectangle { id: tile; x: 40; y: 4; width: 32; height: 32; color: "#406080"; Accessible.role: Accessible.Button; Accessible.name: "Files"
+      Text { text: "\\uf011 98%"; font.family: "JetBrains Mono"; font.pixelSize: 11 } }
     PopupWindow { id: tip; visible: false; implicitWidth: 60; implicitHeight: 20; color: "#22c55e"; anchor.window: dock; anchor.rect.x: 26; anchor.rect.y: -26 } }
+  PanelWindow { id: ghost; visible: false; color: "transparent"; mask: Region {}
+    anchors { top: true; bottom: true; left: true; right: true }
+    WlrLayershell.layer: WlrLayer.Overlay; exclusionMode: ExclusionMode.Ignore
+    MouseArea { anchors.fill: parent; onClicked: root.note("ghost") } }
   PanelWindow { id: o; property bool open: false; visible: open; color: "transparent"
     anchors { top: true; bottom: true; left: true; right: true }
     WlrLayershell.layer: WlrLayer.Overlay; exclusionMode: ExclusionMode.Ignore
@@ -44,20 +49,21 @@ ShellRoot { id: root
   function said(it) { return it.Accessible.role === Accessible.Button ? it.Accessible.name : "?"; }
   IpcHandler { target: "t"; function tip(on: bool): void { tip.visible = on; } function tipTo(x: int): void { tip.anchor.rect.x = x; }
     function reads(): string { return [dock.WlrLayershell.namespace, root.said(dock.contentItem.children[0]), tile.opacity, tile.enabled, dock.screen !== null, tip.anchor.rect.x, dock.contentItem.opacity, tile.mapToItem(null, 1, 2).x, tile.mapToItem(null, 1, 2).y, tile.mapFromItem(null, 50, 9).x].join(); }
+    function ghost(on: bool): void { ghost.visible = on; }
     function overlay(on: bool): void { o.open = on; }
     function take(): string { const l = root.log; root.log = ""; return l; } } }
 """
 
-KEYS = [0x1000000, *map(ord, "1234567890-="), 0x1000003, 0x1000001, *map(ord, "QWERTYUIOP[]"), 0x1000004]
 STEPS = [
     (["wlrctl", "pointer", "move", "620", "15"], "in;"),
     (["wlrctl", "pointer", "click", "left"], "L20,10;"),
     (["wlrctl", "pointer", "click", "right"], "R20,10;"),
     (["wlrctl", "pointer", "click", "middle"], "M20,10;"),
     (["wlrctl", "pointer", "move", "0", "300"], "out;"),
-    # osmund-wm keeps its own keymap, so wtype's nth new character arrives as the nth key of the keyboard:
-    # Escape, the digits, - and =, Backspace, Tab, the row from q to ], Enter
-    (["wtype", "abcdefghijklmnopqrstuvwxyzAB"], "".join(f"k{k:x}/0;" for k in KEYS)),
+    (["wtype", "-k", "Escape", "-k", "Return", "-k", "Down", "-k", "Home", "-k", "Tab", "aZ", "-k", "space"],
+     "k1000000/0;k1000004/0;k1000015/0;k1000010/0;k1000001/0;k41/0;k5a/0;k20/0;"),
+    # Shortcuts are keys like any other. Ctrl+Q once ended the shell
+    (["wtype", "-M", "ctrl", "q", "-m", "ctrl"], "k51/4000000;"),
 ]
 
 
@@ -82,6 +88,8 @@ def box(env, colour=(200, 16, 46)):
 def run(prog=OSMUND_BIN):
     missing = [t for t in ("osmund-wm", "wlrctl", "wtype", "grim") if not shutil.which(t)]
     if missing:
+        # Where it has to run (CI), a missing tool is a failure, not a pass
+        assert not os.environ.get("OSMUND_REQUIRE_INPUT"), f"real input needs {missing}"
         print("SKIP: real input needs", ", ".join(missing))
         return
     with tempfile.TemporaryDirectory(prefix="osi", dir="/tmp") as tmp:
@@ -131,6 +139,7 @@ def run(prog=OSMUND_BIN):
                 return subprocess.run([prog, "-p", qml, "ipc", "call", "t", *a], env=env, capture_output=True, text=True, timeout=20).stdout.strip()
 
             assert ipc("reads") == "dock,Files,1,true,true,26,1,41,6,10", ipc("reads")
+            direct = env.get("OSMUND_SHELL_DISPLAY") == "direct"
             for x, want in ((26, (886, 1014, 946, 1034)), (100, (960, 1014, 1020, 1034))):
                 ipc("tipTo", str(x))
                 ipc("tip", "true")
@@ -138,12 +147,37 @@ def run(prog=OSMUND_BIN):
                 while box(env, (34, 197, 94)) != want:
                     assert time.time() < end, f"the popup is at {box(env, (34, 197, 94))}, not {want}"
                     time.sleep(0.1)
+                if direct:  # an open popup follows its anchor
+                    continue
                 ipc("tip", "false")
                 while box(env, (34, 197, 94)):
                     assert time.time() < end, "the popup stayed up"
+            ipc("tip", "false")
+            # A window with an empty mask lets clicks through to what's behind it (not on the GPU path, whose host can't)
+            if direct or prog != OSMUND_BIN:
+                ipc("ghost", "true")
+                time.sleep(1)
+                subprocess.run(["wlrctl", "pointer", "move", "-5000", "-5000"], env=env, check=True)
+                time.sleep(0.5)
+                take()
+                subprocess.run(["wlrctl", "pointer", "move", "619", "15"], env=env, check=True)
+                subprocess.run(["wlrctl", "pointer", "move", "1", "0"], env=env, check=True)  # Qt hovers from the second move on
+                wait_for("in;", "the pointer over what's behind an empty mask")
+                subprocess.run(["wlrctl", "pointer", "click", "left"], env=env, check=True)
+                wait_for("L20,10;", "a click through an empty mask")
+                ipc("ghost", "false")
+            # With nothing to do it does nothing. (An icon in the text: icon fonts have once kept it redrawing for ever)
+            def cpu_ms():
+                f = open(f"/proc/{up[-1].pid}/stat").read().rsplit(")", 1)[1].split()
+                return (int(f[11]) + int(f[12])) * 1000 // os.sysconf("SC_CLK_TCK")
+
+            time.sleep(3)
+            before = cpu_ms()
+            time.sleep(5)
+            used = cpu_ms() - before
+            assert used < 150, f"{used} ms of CPU in 5 idle seconds"
             # The last frame of an animation is the one the compositor turns down most easily
-            # (Not with Quickshell: osmund-wm's stray wl_callback event ends its connection when an overlay closes)
-            for _ in range(5 if prog == OSMUND_BIN else 0):
+            for _ in range(5):
                 show_overlay(prog, qml, env, "true")
                 end = time.time() + 15
                 while box(env) != (640, 432, 1280, 532):

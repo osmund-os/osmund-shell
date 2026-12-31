@@ -723,6 +723,13 @@ pub struct Engine {
     pub shell_layout: ShellLayoutState
     pub active_focus_node: u32
     pub pressed_mouse_area: u32
+    /// The window the pointer is in, so nothing in another window can answer for it. INVALID_NODE: any
+    pub pointer_window: u32
+    /// The list under the finger since it went down, and where both were then
+    pub drag_list: u32
+    pub drag_from_y: i32
+    pub drag_from_scroll: f64
+    pub dragging: bool
     pub last_click_node: u32
     pub last_click_ms: u64
     pub pending_file_writes: Vec<PendingFileWrite>
@@ -838,6 +845,11 @@ pub fn Engine.new() -> Engine {
         shell_layout: ShellLayoutState.from_preset("osmund")
         active_focus_node: INVALID_NODE
         pressed_mouse_area: INVALID_NODE
+        pointer_window: INVALID_NODE
+        drag_list: INVALID_NODE
+        drag_from_y: 0i32
+        drag_from_scroll: 0.0
+        dragging: false
         last_click_node: INVALID_NODE
         last_click_ms: 0u64
         pending_file_writes: Vec.new()
@@ -1697,6 +1709,7 @@ pub fn Engine.remove_node(mut e: Engine, nid: u32) {
         e.dead_nodes.push(id)
         if e.active_focus_node == id { e.active_focus_node = INVALID_NODE }
         if e.pressed_mouse_area == id { e.pressed_mouse_area = INVALID_NODE }
+        if e.drag_list == id { e.drag_list = INVALID_NODE }
         if e.last_click_node == id { e.last_click_node = INVALID_NODE }
     }
     for i in 0..e.timers.len() {
@@ -2114,6 +2127,8 @@ priv fn Engine.sync_subsystem_metadata(mut e: Engine) {
         if iv > 0i64 { e.timers[i].interval_ms = iv.to_u64() }
         let tos_sym = e.intern.intern("triggeredOnStart")
         e.timers[i].triggered_on_start = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, tos_sym))
+        // Starting again counts its whole interval again
+        if run && !e.timers[i].running { e.timers[i].next_fire_ms = 0u64 }
         e.timers[i].running = run
         e.timers[i].repeat = rep
     }
@@ -2620,7 +2635,7 @@ pub fn Engine.dispatch_wheel(mut e: Engine, px: i32, py: i32, delta_y: i32) {
         if !e.nodes[i].computed_visible { continue }
         let k = e.nodes[i].kind
         if k != .Flickable && k != .ListView && k != .GridView && k != .MouseArea && k != .WheelHandler { continue }
-        let inside = e.nodes[i].hit(px, py)
+        let inside = e.under_pointer(i, px, py)
         if !inside { continue }
         let nid = e.nodes[i].id
         if k == .MouseArea || k == .WheelHandler {
@@ -3001,9 +3016,74 @@ priv fn Engine.set_out(mut e: Engine) {
     }
 }
 
+/// Whether the pointer is over node `ni`, in the window it is really in. Windows overlap on screen,
+/// and only the compositor knows which one is in front.
+priv fn Engine.under_pointer(e: Engine, ni: u64, px: i32, py: i32) -> bool {
+    if !e.nodes[ni].hit(px, py) { return false }
+    if e.pointer_window == INVALID_NODE { return true }
+    let up = e.nodes[ni].id
+    while up != INVALID_NODE {
+        if up == e.pointer_window { return true }
+        let k = e.nodes[up.to_u64()].kind
+        if k == .PanelWindow || k == .FloatingWindow || k == .PopupWindow || k == .WlSessionLockSurface { return false }
+        up = e.nodes[up.to_u64()].parent
+    }
+    false
+}
+
+/// How far a finger moves before a press becomes a scroll.
+const DRAG_START: i32 = 10i32
+
+/// Remembers the list a press lands in, so moving scrolls it. A press on something in front of the
+/// list, or on something that follows the finger itself (a slider), leaves the list alone.
+priv fn Engine.begin_drag(mut e: Engine, px: i32, py: i32, hit_ma: u32) {
+    e.drag_list = INVALID_NODE
+    e.dragging = false
+    if hit_ma != INVALID_NODE && e.nodes[hit_ma.to_u64()].handlers.contains("onPositionChanged") { return }
+    let i = e.nodes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let k = e.nodes[i].kind
+        if (k != .Flickable && k != .ListView && k != .GridView) || !e.nodes[i].computed_visible { continue }
+        if !e.under_pointer(i, px, py) { continue }
+        let nid = e.nodes[i].id
+        if hit_ma != INVALID_NODE && hit_ma > nid {
+            let up = hit_ma
+            while up != INVALID_NODE && up != nid { up = e.nodes[up.to_u64()].parent }
+            if up != nid { return }
+        }
+        e.drag_list = nid
+        e.drag_from_y = py
+        e.drag_from_scroll = osmund_shell.value.to_f64(e.get_prop(nid, "contentY"))
+        return
+    }
+}
+
+/// Scrolls the held list to follow the finger. The button under it lets go, so it isn't also tapped.
+priv fn Engine.drag_scroll(mut e: Engine, py: i32) -> bool {
+    if e.drag_list == INVALID_NODE || e.drag_list.to_u64() >= e.nodes.len() { return false }
+    let li = e.drag_list.to_u64()
+    let moved = e.drag_from_y - py
+    let limit = std.num.max(osmund_shell.value.to_f64(e.get_prop(e.drag_list, "contentHeight")) - e.nodes[li].comp_h.to_f64(), 0.0)
+    if !e.dragging {
+        if limit <= 0.0 || (moved < DRAG_START && moved > -DRAG_START) { return false }
+        e.dragging = true
+        let held = e.pressed_mouse_area
+        e.pressed_mouse_area = INVALID_NODE
+        if held != INVALID_NODE { e.set_prop(held, "pressed", .Bool { v: false }) }
+    }
+    let y = std.num.clamp(e.drag_from_scroll + moved.to_f64(), 0.0, limit)
+    e.set_prop(e.drag_list, "contentY", .Num { v: y })
+    e.layout_dirty = true
+    e.damage_dirty = true
+    e.flush_bindings()
+    true
+}
+
 /// Updates `MouseArea.containsMouse`, `onEntered`/`onExited`/`onPositionChanged`, and `HoverHandler.hovered`
 /// for pointer motion at screen coords `(px, py)`. Returns desired Wayland `wp_cursor_shape` (`1`=default, `9`=pointer, `5`=text).
 pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
+    if e.drag_scroll(py) { return 1u32 }
     let changed = false
     let hover_sym = e.intern.intern("hovered")
     let cursor_sym = e.intern.intern("cursorShape")
@@ -3013,7 +3093,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
         if k == .MouseArea {
             if !e.nodes[i].computed_visible { continue }
             let nid = e.nodes[i].id
-            let inside = e.nodes[i].hit(px, py)
+            let inside = e.under_pointer(i, px, py)
             let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE))
             if inside {
                 let cs = osmund_shell.value.to_i64(e.get_prop_by_sym(nid, cursor_sym))
@@ -3043,7 +3123,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
             if pid == INVALID_NODE || pid.to_u64() >= e.nodes.len() { continue }
             let pi = pid.to_u64()
             if !e.nodes[pi].computed_visible { continue }
-            let inside = e.nodes[pi].hit(px, py)
+            let inside = e.under_pointer(pi, px, py)
             let nid = e.nodes[i].id
             let prev = osmund_shell.value.to_bool(e.get_prop_by_sym(nid, hover_sym))
             if inside != prev {
@@ -3098,7 +3178,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         while ti > 0u64 {
             ti -= 1u64
             if e.nodes[ti].kind == .TextInput && e.nodes[ti].computed_visible {
-                let inside = e.nodes[ti].hit(px, py)
+                let inside = e.under_pointer(ti, px, py)
                 if inside {
                     let tnid = e.nodes[ti].id
                     e.give_focus(tnid)
@@ -3120,7 +3200,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         let nid = e.nodes[i].id
         let en_v = e.get_prop_by_sym(nid, en_sym)
         if en_v is .Bool { v } && !v { continue }
-        let inside = e.nodes[i].hit(px, py)
+        let inside = e.under_pointer(i, px, py)
         if !inside { continue }
         let acc_v = e.get_prop_by_sym(nid, acc_sym)
         let acc_mask: i64 = match acc_v {
@@ -3133,6 +3213,10 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         break
     }
 
+    if pressed { e.begin_drag(px, py, hit_ma) } else {
+        e.drag_list = INVALID_NODE
+        e.dragging = false
+    }
     if pressed {
         e.pressed_mouse_area = hit_ma
         if hit_ma != INVALID_NODE {
@@ -3547,6 +3631,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         for ti in 0..e.timers.len() {
             if e.timers[ti].node_id == node_id {
                 if method_name == "start" || method_name == "restart" {
+                    if method_name == "restart" || !e.timers[ti].running { e.timers[ti].next_fire_ms = 0u64 }
                     e.timers[ti].running = true
                     e.set_prop_by_sym(node_id, osmund_shell.intern.SYM_RUNNING, .Bool { v: true })
                     return .Undefined

@@ -12,17 +12,24 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 It runs OSmund's own desktop QML. It is **not** yet a general replacement for Quickshell. Measured on 31 December 2026 against Quickshell 0.3.2:
 
 - **JavaScript:** 14 of 61 dense test cases give the same result. Exceptions thrown inside a function are not caught by the caller, closures can share a loop's variable, and classes, generators, `Map`, object spread, `reduce` and `splice` are missing or wrong.
-- **Memory on a live desktop is higher than Quickshell's:** 224 MiB PSS against 199 MiB (1920x1080, OSmund's shell, idle), plus about 220 MB of graphics memory against 50 MB. Each window opens its own GPU device.
-- **Idle CPU** on a live desktop is about 2%, a little above Quickshell's.
-- **Live windows:** a layer or popup cannot be moved once open, and a `mask` does not let clicks through yet.
+- **Two ways to draw on Linux.** The default goes through the GPU. `OSMUND_SHELL_DISPLAY=direct` shares finished pixels with the compositor instead. OSmund's shell, idle, in the same hidden 1920x1080 session:
+
+  | | PSS | RSS | Graphics memory | Idle CPU |
+  |---|---:|---:|---:|---:|
+  | Default (GPU) | 234 MiB | 312 MiB | 242 MiB | about 1.8% |
+  | `direct` | **75 MiB** | **79 MiB** | **none** | 0.65% |
+  | Quickshell 0.3.2 | 200 MiB | 291 MiB | 50 MiB | **0.40%** |
+
+  `direct` is new. It has one screen, whole-number scales (no 1.25x), no ordinary windows (`FloatingWindow`) and no kerning yet.
+- **Live windows on the GPU path:** a layer or popup cannot be moved once open, and a `mask` does not let clicks through. Both work with `direct`.
 - **No lock screen:** `WlSessionLock` refuses with an error until it speaks the compositor's `ext_session_lock_v1`. Earlier versions opened an ordinary window instead, which locks nothing.
-- The mouse and keyboard test runs only on a machine with `osmund-wm` and a GPU, not in CI.
+- CI tests the mouse and keyboard with `direct` only; the GPU path needs a graphics card for that.
 
 The figures below that come from `--headless` runs do not include a window system or a GPU.
 
 ## Performance & Footprint Benchmarks (vs Upstream C++/Qt6 Quickshell `0.3.2`)
 
-> **100% Pure Bloodlang (`27 .blood` files — `0` Rust, `0` C, `0` `unsafe`):** enforced on every commit by `tools/check_safe.py`.
+> **100% Pure Bloodlang (`30 .blood` files — `0` Rust, `0` C, `0` `unsafe`):** enforced on every commit by `tools/check_safe.py`.
 > Every pull request automatically runs `bench/ci_bench.py` against `main` and posts a live **PR Performance & Footprint Benchmark comment**.
 
 | Metric | `osmund-shell` (Pure Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Advantage |
@@ -35,7 +42,7 @@ The figures below that come from `--headless` runs do not include a window syste
 | **Binary Size (`--opt z` / `--opt 3` / Linux GPU)** | **1.44 MB** (headless) · **1.70 MiB** (`--opt z` GPU) / **2.33 MiB** (`--opt 3` GPU) | **10.82 MB** (`11,077 KB`) | **4.6× – 7.5× smaller** |
 | **Dynamic Shared Libraries (`ldd`, headless / GPU)** | **10** (headless) · **~26** (live GPU via `ui` + `wgpu-native`) | **97** | **3.7× – 9.7× fewer libs** |
 | **QML Hot-Reload (`p50`)** | **0.087 ms** (`reactive.qml` CI) · **~28 ms** (full 97-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **54× faster micro reload** |
-| **Quickshell 0.3.2 Functional & Differential Parity** | **73 Bloodlang tests + functional runtime & live differential suite** | Reference | See [Status](#status-alpha) |
+| **Quickshell 0.3.2 Functional & Differential Parity** | **79 Bloodlang tests + functional runtime & live differential suite** | Reference | See [Status](#status-alpha) |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
@@ -66,7 +73,7 @@ The types below exist and load. That does not mean every property of theirs work
 
 ---
 
-## Architecture (100% Pure Bloodlang — 27 `.blood` Files)
+## Architecture (100% Pure Bloodlang — 30 `.blood` Files)
 
 | Module | Responsibility |
 |---|---|
@@ -80,6 +87,7 @@ The types below exist and load. That does not mean every property of theirs work
 | `src/hyprland.blood`, `i3.blood` | Live `osmund-wm`/Hyprland and i3/Sway IPC clients |
 | `src/runtime.blood`, `services.blood`, `services_live.blood` | Hydration, hot-reload, modular layout packages, desktop services, Unix IPC |
 | `src/text.blood` | Live text: faces, wrapping, eliding, alignment, clipping |
+| `src/wl_shm.blood`, `keyboard.blood`, `opentype.blood` | The `direct` display: Wayland client, keyboard, fonts |
 | `src/instance.blood` | Per-instance IPC sockets, finding running shells, `qs` hand-over |
 | `src/ai_mcp.blood` | Opt-in zero-vision `osmund-ui` JSON-RPC 2.0 MCP server & model-aware diagnostics |
 | `src/main.blood` | Drop-in Quickshell CLI (`-p`, `-c`, `-n`, `ipc`, `ai`, `mcp`, `--headless`, `--scene-snapshot`) |
@@ -92,7 +100,7 @@ Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 73 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 79 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

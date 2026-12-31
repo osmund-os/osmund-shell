@@ -26,7 +26,7 @@ jobs:
       - name: Install system linker & Bloodlang ui link libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libxcb1-dev
+          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libxcb1-dev fontconfig fonts-inter fonts-jetbrains-mono
 
       - name: Install Bloodlang 0.0.26
         run: |
@@ -93,6 +93,21 @@ jobs:
                   srv.terminate(); srv.wait(timeout=3)
           '
           python3 tests/parity/test_quickshell_1to1.py
+
+      # No graphics card here: the shell shows its own pixels, in a compositor nobody sees
+      - name: Real mouse and keyboard through osmund-wm
+        env:
+          OSMUND_WM_REF: 0b77af81051ce82b57f6e4632082d5745d5ba590
+          OSMUND_SHELL_DISPLAY: direct
+          OSMUND_REQUIRE_INPUT: "1"
+        run: |
+          sudo apt-get install -y --no-install-recommends wlrctl wtype grim
+          git init -q /tmp/osmund-wm
+          git -C /tmp/osmund-wm fetch -q --depth 1 https://github.com/osmund-os/osmund-wm "$OSMUND_WM_REF"
+          git -C /tmp/osmund-wm checkout -q FETCH_HEAD
+          make -C /tmp/osmund-wm build
+          sudo install -m755 "$(find /tmp/osmund-wm -name osmund-wm -type f -perm -u+x | head -1)" /usr/local/bin/osmund-wm
+          python3 tests/parity/test_input.py
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

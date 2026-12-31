@@ -22,6 +22,22 @@ pub struct FontEngine {
     pub live: bool
     priv widths: Map<u64, i32>
     pub wants: Vec<WantedWidth>
+    /// Whether this shell draws its own text (`use_faces`)
+    real: bool
+    /// Real font files, each read when a text first needs it: Light, Regular, Medium, SemiBold, Bold,
+    /// mono Regular, mono Bold, then what to fall back on
+    priv faces: Vec<Option<osmund_shell.opentype.Face>>
+    /// Other families, by name and weight, and where they are in `faces`
+    priv named: Vec<NamedFace>
+    /// The first one in `named` that still has to be found
+    priv found: u64
+    priv letters: Map<u64, osmund_shell.opentype.Drawn>
+}
+
+struct NamedFace {
+    family: str
+    step: u64
+    at: u64
 }
 
 pub struct WantedWidth {
@@ -39,6 +55,11 @@ pub fn FontEngine.new() -> FontEngine {
         live: false
         widths: Map.new()
         wants: Vec.new()
+        real: false
+        faces: Vec.new()
+        named: Vec.new()
+        found: 0u64
+        letters: Map.new()
     }
 }
 
@@ -121,6 +142,136 @@ pub fn FontEngine.open_font(mut _fe: FontEngine, _family: str, _weight: i32) -> 
     0i32
 }
 
+const FACE_FILES: [str; 8] = [
+    "opentype/inter/Inter-Light.otf", "opentype/inter/Inter-Regular.otf", "opentype/inter/Inter-Medium.otf"
+    "opentype/inter/Inter-SemiBold.otf", "opentype/inter/Inter-Bold.otf"
+    "truetype/jetbrains-mono/JetBrainsMono-Regular.ttf", "truetype/jetbrains-mono/JetBrainsMono-Bold.ttf"
+    "truetype/dejavu/DejaVuSans.ttf"
+]
+
+/// After those come an icon font and a symbol font, then families asked for by name
+const ICONS: u64 = 8u64
+const SYMBOLS: u64 = 9u64
+const ICON_FAMILY: str = "Symbols Nerd Font Mono"
+const SYMBOL_FAMILY: str = "Noto Sans Symbols2"
+
+/// For a display where the shell draws its own text: from now on in real fonts, where there are any.
+pub fn FontEngine.use_faces(mut fe: FontEngine) {
+    fe.real = true
+    fe.faces.clear()
+    for _ in 0..10u64 { fe.faces.push(.None) }
+    fe.named.clear()
+    fe.found = 0u64
+}
+
+const OWN_NAMES: [str; 8] = [
+    "Inter:light", "Inter:regular", "Inter:medium", "Inter:semibold", "Inter:bold", "monospace:regular", "monospace:bold", "DejaVu Sans"
+]
+
+priv fn read_face(path: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs } {
+    let data: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    if move data is .Some(d) { osmund_shell.opentype.Face.open(move d) } else { .None }
+}
+
+/// The font the system uses for a name.
+priv fn match_face(pattern: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("fc-match")
+    cmd.args.push("-f")
+    cmd.args.push("%{file}")
+    cmd.args.push(pattern.clone())
+    cmd.timeout_ns = 3_000_000_000u64
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if out is .Some(o) && o.stdout.starts_with("/") { return read_face(o.stdout.trim()) }
+    .None
+}
+
+/// Finds the families text was asked to be drawn in since the last time. True when there were any.
+pub fn FontEngine.find_faces(mut fe: FontEngine) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if fe.found >= fe.named.len() { return false }
+    let weights: [str; 4] = ["regular", "medium", "semibold", "bold"]
+    while fe.found < fe.named.len() {
+        let i = fe.found
+        fe.found += 1u64
+        let own = fe.named[i].at
+        if fe.named[i].family.is_empty() {
+            let face = read_face("/usr/share/fonts/${FACE_FILES[own]}")
+            // Where that isn't installed, the system says what stands in for it
+            fe.faces[own] = if face is .Some(_) { move face } else { match_face(OWN_NAMES[own]) }
+            continue
+        }
+        let face = match_face("${fe.named[i].family}:${weights[fe.named[i].step]}")
+        if face is .Some(_) {
+            let spare = if fe.named[i].family == ICON_FAMILY { ICONS } else if fe.named[i].family == SYMBOL_FAMILY { SYMBOLS } else { 0u64 }
+            fe.named[i].at = if spare != 0u64 { spare } else { fe.faces.len() }
+            if spare != 0u64 { fe.faces[spare] = move face } else { fe.faces.push(move face) }
+        }
+    }
+    true
+}
+
+fn own_face(family: str, weight: i32) -> u64 {
+    if is_mono_family(family) { return if weight >= 600i32 { 6u64 } else { 5u64 } }
+    if weight >= 650i32 { 4u64 } else if weight >= 550i32 { 3u64 } else if weight >= 480i32 { 2u64 }
+    else if weight > 0i32 && weight <= 350i32 { 0u64 } else { 1u64 }
+}
+
+priv fn FontEngine.face_for(mut fe: FontEngine, family: str, weight: i32) -> u64 {
+    let own = own_face(family, weight)
+    if family.is_empty() || family == "Inter" || family.starts_with("JetBrains") || family.starts_with("Symbols") { return fe.want_own(own) }
+    let step = osmund_shell.text.weight_step(weight)
+    for n in fe.named { if n.step == step && n.family == family { return if n.at != 0u64 { n.at } else { fe.want_own(own) } } }
+    fe.ask_face(family, step)
+    fe.want_own(own)
+}
+
+/// Which face draws `cp`, and as which glyph.
+priv fn FontEngine.find_letter(mut fe: FontEngine, want: u64, cp: u32) -> (u64, u32) {
+    // A text font may have its own idea of the private codes the icons use
+    let icon = (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32
+    if icon { fe.ask_face(ICON_FAMILY, 0u64) }
+    for f in [if icon { ICONS } else { want }, want, 1u64, 7u64, SYMBOLS, ICONS] {
+        if fe.faces[f] is .Some(face) {
+            let g = face.glyph(cp)
+            if g != 0u32 { return (f, g) }
+        }
+    }
+    // Letters Inter lacks: once it has been looked in
+    if fe.faces[fe.want_own(1u64)] is .Some(_) {
+        let _ = fe.want_own(7u64)
+        if !icon { fe.ask_face(SYMBOL_FAMILY, 0u64) }
+    }
+    (1u64, 0u32)
+}
+
+/// One of the shell's own faces: read the first time it's wanted.
+priv fn FontEngine.want_own(mut fe: FontEngine, at: u64) -> u64 {
+    if fe.faces[at] is .None {
+        for n in fe.named { if n.at == at && n.family.is_empty() { return at } }
+        fe.named.push(NamedFace { family: "", step: 0u64, at: at })
+    }
+    at
+}
+
+priv fn FontEngine.ask_face(mut fe: FontEngine, family: str, step: u64) {
+    for n in fe.named { if n.step == step && n.family == family { return } }
+    if fe.named.len() < 64u64 { fe.named.push(NamedFace { family: family.clone(), step: step, at: 0u64 }) }
+}
+
+priv fn FontEngine.real_width(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> f64 {
+    let want = fe.face_for(family, weight)
+    let bytes: [u8] = text
+    let pos: u64 = 0u64
+    let sum = 0.0
+    while pos < bytes.len() {
+        let (cp, next) = decode_utf8_at(bytes, pos)
+        pos = next
+        if cp < 32u32 { continue }
+        let (f, g) = fe.find_letter(want, cp)
+        if fe.faces[f] is .Some(face) { sum += face.advance(g) * px.to_f64() / face.units }
+    }
+    sum
+}
+
 /// Returns `(width_px, height_px, ascent_px, descent_px)` for UTF-8 text.
 priv fn FontEngine.want(mut fe: FontEngine, key: u64, family: str, px: i32, weight: i32, text: str) {
     if fe.wants.len() < 512u64 { fe.wants.push(WantedWidth { key: key, family: family.clone(), px: px, weight: weight, text: text.clone() }) }
@@ -134,7 +285,7 @@ pub fn FontEngine.learn_width(mut fe: FontEngine, key: u64, w: i32) {
 }
 
 pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str) -> (i32, i32, i32, i32) {
-    let p = std.num.clamp(if px > 0i32 { px } else { 13i32 }, 6i32, 160i32)
+    let p = std.num.clamp(if px > 0i32 { px } else { 13i32 }, 6i32, if fe.real { 480i32 } else { 160i32 })
     let line_h = std.num.max((p * 135i32 + 50i32) / 100i32, p + 2i32)
     let asc = (p * 82i32 + 50i32) / 100i32
     let desc = std.num.max(line_h - asc, 2i32)
@@ -150,6 +301,19 @@ pub fn FontEngine.measure_text(mut fe: FontEngine, family: str, px: i32, weight:
         if fe.widths.get_view(key) is .Some(w) { return (w.clone(), line_h, asc, desc) }
         fe.want(key, family, p, weight, text)
     }
+    let own = if fe.real { fe.face_for(family, weight) } else { 0u64 }
+    if fe.real && fe.faces[own] is .Some(_) {
+        if fe.faces[own] is .Some(face) {
+            // Qt's line: the font's own height, rounded up
+            line_h = std.f64.ceil((face.ascent + face.descent) * p.to_f64() / face.units - 0.01).to_i32()
+            asc = std.f64.round(face.ascent * p.to_f64() / face.units).to_i32()
+            desc = line_h - asc
+        }
+        if text.is_empty() { return (0i32, line_h, asc, desc) }
+        let w = fe.real_width(family, p, weight, text)
+        return (std.num.max((w + 0.999).to_i32(), 1i32), line_h, asc, desc)
+    }
+
     if text.is_empty() { return (0i32, line_h, asc, desc) }
 
     let mono = is_mono_family(family)
@@ -269,26 +433,74 @@ priv fn blend_aa(dst: u32, src_rgb: u32, alpha: u32) -> u32 {
     (oa << 24u32) | (or_ << 16u32) | (og << 8u32) | ob
 }
 
-/// Renders UTF-8 text cleanly into `fb` using proportional anti-aliased glyph rasterization
-/// (returns 0 so `render.blood` falls through to its fast SIMD-friendly pixel rasterizer when appropriate,
-/// or paints directly with anti-aliased coverage for smooth headings & body text).
+/// Draws a line of text with its top left at `(x, y)`. Returns 0, having drawn nothing, when the
+/// typefaces aren't loaded and the built-in letters have to do.
 pub fn FontEngine.draw_text_aa(
-    mut _fe: FontEngine,
-    mut _fb: [u32],
-    _fb_w: i32,
-    _fb_h: i32,
-    _x: i32,
-    _y: i32,
-    _family: str,
-    _px: i32,
-    _weight: i32,
-    _text: str,
-    _argb: u32,
-    _clip: osmund_shell.layout.Rect,
+    mut fe: FontEngine,
+    mut fb: [u32],
+    fb_w: i32,
+    fb_h: i32,
+    x: i32,
+    y: i32,
+    family: str,
+    px: i32,
+    weight: i32,
+    text: str,
+    argb: u32,
+    clip: osmund_shell.layout.Rect,
 ) -> u64 {
-    // Returning 0 delegates cleanly to render.blood's pure-Bloodlang built-in rasterizer
-    // while keeping measure_text / elide / break_lines proportional & crisp.
-    0u64
+    if !fe.real || px <= 0i32 { return 0u64 }
+    let want = fe.face_for(family, weight)
+    // Not a font on this machine: the built-in letters
+    if fe.faces[want] is .None { return 0u64 }
+    let (_w, line_h, _a, _d) = fe.measure_text(family, px, weight, "")
+    let base = y
+    if fe.faces[want] is .Some(face) {
+        let k = px.to_f64() / face.units
+        base = y + ((line_h.to_f64() - (face.ascent + face.descent) * k) / 2.0 + face.ascent * k + 0.5).to_i32()
+    }
+    let x_lo = std.num.max(clip.x, 0i32)
+    let y_lo = std.num.max(clip.y, 0i32)
+    let x_hi = std.num.min(clip.x + clip.w, fb_w)
+    let y_hi = std.num.min(clip.y + clip.h, fb_h)
+    let ink = argb >> 24u32
+    let pen = x.to_f64()
+    let bytes: [u8] = text
+    let pos: u64 = 0u64
+    let painted: u64 = 1u64
+    while pos < bytes.len() {
+        let (cp, next) = decode_utf8_at(bytes, pos)
+        pos = next
+        if cp < 32u32 { continue }
+        let (f, g) = fe.find_letter(want, cp)
+        let key = (f << 56u64) | (px.to_u64() << 32u64) | g.to_u64()
+        let step = 0.0
+        if fe.faces[f] is .Some(face) {
+            step = face.advance(g) * px.to_f64() / face.units
+            if !fe.letters.contains(key) {
+                // Many sizes over a long day: start again rather than grow for ever
+                if fe.letters.len() > 1500u64 { fe.letters.clear() }
+                fe.letters.insert(key, face.draw(g, px))
+            }
+        }
+        if fe.letters.get_view(key) is .Some(l) {
+            let gx = (pen + 0.5).to_i32() + l.left
+            let gy = base + l.top
+            for yy in std.num.max(gy, y_lo)..std.num.min(gy + l.h, y_hi) {
+                let row = (yy * fb_w).to_u64()
+                let src = ((yy - gy) * l.w).to_u64()
+                for xx in std.num.max(gx, x_lo)..std.num.min(gx + l.w, x_hi) {
+                    let cover = l.cover[src + (xx - gx).to_u64()].to_u32()
+                    if cover == 0u32 { continue }
+                    let at = row + xx.to_u64()
+                    fb[at] = blend_aa(fb[at], argb, if ink == 255u32 { cover } else { cover * ink / 255u32 })
+                    painted += 1u64
+                }
+            }
+        }
+        pen += step
+    }
+    painted
 }
 
 priv fn image_key(source: str, w: i32, h: i32) -> u64 {

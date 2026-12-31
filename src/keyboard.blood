@@ -1,0 +1,150 @@
+/// OSmund Shell — a keyboard for the direct Wayland client: the compositor's keymap, the modifiers held
+/// and keys that repeat. The rules of layouts are libxkbcommon's.
+namespace osmund_shell.keyboard
+
+pub extern service Xkb {
+    fn context(flags: u32) -> u64 = "xkb_context_new"
+    fn keymap(context: u64, @ptr text: [u8], format: u32, flags: u32) -> u64 = "xkb_keymap_new_from_string"
+    fn state(keymap: u64) -> u64 = "xkb_state_new"
+    fn keysym(state: u64, key: u32) -> u32 = "xkb_state_key_get_one_sym"
+    fn letter(state: u64, key: u32) -> u32 = "xkb_state_key_get_utf32"
+    fn update(state: u64, held: u32, latched: u32, locked: u32, layout_held: u32, layout_latched: u32, layout: u32) -> u32 = "xkb_state_update_mask"
+    fn is_on(state: u64, @ptr name: [u8], kind: u32) -> i32 = "xkb_state_mod_name_is_active"
+    fn repeats(keymap: u64, key: u32) -> i32 = "xkb_keymap_key_repeats"
+    fn drop_state(state: u64) = "xkb_state_unref"
+    fn drop_keymap(keymap: u64) = "xkb_keymap_unref"
+    fn drop_context(context: u64) = "xkb_context_unref"
+}
+
+/// A key as the shell takes it: X11 keysym, the character it types (0 for none), Qt's modifier flags.
+@derive(Copy)
+pub struct Press {
+    pub sym: u32
+    pub letter: u32
+    pub mods: i32
+}
+
+pub struct Keyboard {
+    context: u64
+    keymap: u64
+    state: u64
+    rate: i32
+    delay: i32
+    /// The key that repeats while it's down, and when next
+    held: u32
+    next_ms: u64
+}
+
+pub fn Keyboard.new() -> Keyboard {
+    Keyboard { context: 0u64, keymap: 0u64, state: 0u64, rate: 25i32, delay: 600i32, held: 0u32, next_ms: 0u64 }
+}
+
+/// Takes a keymap's text, which ends with a zero byte.
+pub fn Keyboard.learn(mut k: Keyboard, text: [u8]) -> bool needs { Xkb } {
+    if !(std.os.target() is .Linux) || text.len() == 0u64 || text[text.len() - 1u64] != 0u8 { return false }
+    if k.context == 0u64 { k.context = Xkb.context(0u32) }
+    if k.context == 0u64 { return false }
+    let map = Xkb.keymap(k.context, text, 1u32, 0u32)
+    if map == 0u64 { return false }
+    let state = Xkb.state(map)
+    if state == 0u64 { Xkb.drop_keymap(map); return false }
+    if k.state != 0u64 { Xkb.drop_state(k.state) }
+    if k.keymap != 0u64 { Xkb.drop_keymap(k.keymap) }
+    k.keymap = map
+    k.state = state
+    k.held = 0u32
+    true
+}
+
+pub fn Keyboard.modifiers(mut k: Keyboard, held: u32, latched: u32, locked: u32, layout: u32) needs { Xkb } {
+    if k.state != 0u64 { let _ = Xkb.update(k.state, held, latched, locked, 0u32, 0u32, layout) }
+}
+
+pub fn Keyboard.pace(mut k: Keyboard, rate: i32, delay: i32) {
+    k.rate = std.num.clamp(rate, 0i32, 200i32)
+    k.delay = std.num.clamp(delay, 1i32, 10_000i32)
+}
+
+/// What key `code` (Linux's number) means now.
+priv fn Keyboard.read(k: Keyboard, code: u32) -> Option<Press> needs { Xkb } {
+    if k.state == 0u64 { return .None }
+    let key = code + 8u32
+    let sym = Xkb.keysym(k.state, key)
+    // Shift, Ctrl and the like are told by the keys they are held with
+    if sym == 0u32 || (sym >= 0xFFE1u32 && sym <= 0xFFEEu32) || (sym >= 0xFE01u32 && sym <= 0xFE13u32) || sym == 0xFF7Fu32 { return .None }
+    let names: [(str, i32); 4] = [("Shift\0", 0x02000000i32), ("Control\0", 0x04000000i32), ("Mod1\0", 0x08000000i32), ("Mod4\0", 0x10000000i32)]
+    let mods = 0i32
+    for n in names {
+        let name: [u8] = n.0
+        if Xkb.is_on(k.state, name, 8u32) > 0i32 { mods = mods | n.1 }
+    }
+    let letter = Xkb.letter(k.state, key)
+    // Ctrl, Alt or Super with a letter is a command, not text
+    if letter < 32u32 || letter == 127u32 || (mods & 0x1C000000i32) != 0i32 { letter = 0u32 }
+    .Some(Press { sym, letter, mods })
+}
+
+pub fn Keyboard.press(mut k: Keyboard, code: u32, now_ms: u64) -> Option<Press> needs { Xkb } {
+    let p = k.read(code)
+    if p is .Some(_) && k.rate > 0i32 && Xkb.repeats(k.keymap, code + 8u32) != 0i32 {
+        k.held = code
+        k.next_ms = now_ms + k.delay.to_u64()
+    }
+    p
+}
+
+pub fn Keyboard.release(mut k: Keyboard, code: u32) { if k.held == code { k.held = 0u32 } }
+
+/// The keyboard went to another program.
+pub fn Keyboard.let_go(mut k: Keyboard) { k.held = 0u32 }
+
+/// The held key again, when its time has come.
+pub fn Keyboard.again(mut k: Keyboard, now_ms: u64) -> Option<Press> needs { Xkb } {
+    if k.held == 0u32 || k.rate <= 0i32 || now_ms < k.next_ms { return .None }
+    // One each time, however late it is: a slow moment must not end in a burst of letters
+    k.next_ms = now_ms + std.num.max(1000i32 / k.rate, 1i32).to_u64()
+    k.read(k.held)
+}
+
+/// How long until the held key repeats.
+pub fn Keyboard.wait_ms(k: Keyboard, now_ms: u64) -> Option<i32> {
+    if k.held == 0u32 || k.rate <= 0i32 { return .None }
+    .Some(if k.next_ms > now_ms { std.num.min(k.next_ms - now_ms, 10_000u64).to_i32() } else { 0i32 })
+}
+
+pub fn Keyboard.close(mut k: Keyboard) needs { Xkb } {
+    if k.state != 0u64 { Xkb.drop_state(k.state) }
+    if k.keymap != 0u64 { Xkb.drop_keymap(k.keymap) }
+    if k.context != 0u64 { Xkb.drop_context(k.context) }
+    k.state = 0u64
+    k.keymap = 0u64
+    k.context = 0u64
+}
+
+test "a keymap turns key numbers into letters, modifiers and repeats" {
+    if !(std.os.target() is .Linux) { return }
+    provide { Xkb } {
+        let text = "xkb_keymap {\nxkb_keycodes { <ESC> = 9; <AD01> = 24; <LCTL> = 37; <LFSH> = 50; };\nxkb_types { type \"TWO_LEVEL\" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = \"Base\"; level_name[Level2] = \"Shift\"; }; type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; }; };\nxkb_compatibility { interpret Any+AnyOf(all) { action = SetMods(modifiers=modMapMods); }; };\nxkb_symbols { key <ESC> { [Escape] }; key <AD01> { [q, Q] }; key <LCTL> { [Control_L] }; key <LFSH> { [Shift_L] }; modifier_map Shift { <LFSH> }; modifier_map Control { <LCTL> }; };\n};\0"
+        let bytes: [u8] = text
+        let k = Keyboard.new()
+        defer { k.close() }
+        assert !k.learn([1u8, 2u8])
+        assert k.learn(bytes)
+        let .Some(q) = k.press(16u32, 1000u64) else { assert false; return }
+        assert q.sym == 113u32 && q.letter == 113u32 && q.mods == 0i32
+        // Repeats after the delay, once at a time, until it's let go
+        assert k.again(1599u64) is .None
+        assert k.again(9000u64) is .Some(_)
+        assert k.again(9001u64) is .None
+        k.release(16u32)
+        assert k.wait_ms(9001u64) is .None
+        k.modifiers(1u32, 0u32, 0u32, 0u32)
+        let .Some(big) = k.press(16u32, 0u64) else { assert false; return }
+        assert big.letter == 81u32 && big.mods == 0x02000000i32
+        // Ctrl+Q types nothing
+        k.modifiers(4u32, 0u32, 0u32, 0u32)
+        let .Some(ctrl) = k.press(16u32, 0u64) else { assert false; return }
+        assert ctrl.sym == 113u32 && ctrl.letter == 0u32 && ctrl.mods == 0x04000000i32
+        assert k.press(29u32, 0u64) is .None
+    }
+}

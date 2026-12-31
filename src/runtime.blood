@@ -1401,6 +1401,39 @@ priv fn ShellRuntime.text_runs(
     (move runs, move bytes)
 }
 
+/// A lock screen has to be the compositor's (`ext_session_lock_v1`): that one keeps the desktop shut when
+/// the shell stops. Until it is spoken here, `WlSessionLock` says no: `locked` goes back to false, no
+/// window opens, and the log says why.
+pub fn ShellRuntime.refuse_session_lock(mut rt: ShellRuntime) {
+    let locked = rt.eng.intern.intern("locked")
+    for i in 0..rt.eng.nodes.len() {
+        if rt.eng.nodes[i].kind != .WlSessionLock || !rt.eng.nodes[i].alive { continue }
+        let id = rt.eng.nodes[i].id
+        if !osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(id, locked)) { continue }
+        rt.eng.console.push("ERROR: WlSessionLock: the screen is NOT locked. This version cannot lock a session; use a lock program such as hyprlock.")
+        rt.eng.set_prop_by_sym(id, locked, .Bool { v: false })
+        rt.eng.flush_bindings()
+    }
+}
+
+test "WlSessionLock refuses instead of pretending" {
+    provide { std.sys.Host, ui.WindowHost, ui.WaylandHost } {
+        let ctx_opt = osmund_shell.wl_ffi.create(1u32, 800i32, 600i32)
+        let .Some(ctx) = move ctx_opt else { assert false; return }
+        defer osmund_shell.wl_ffi.destroy(mut ctx)
+        let rt = ShellRuntime.new(800i32, 600i32)
+        let root = rt.eng.load_qml_source("lock.qml", "ShellRoot { property alias l: lock; WlSessionLock { id: lock; locked: true; WlSessionLockSurface { Rectangle { anchors.fill: parent } } } }")
+        rt.eng.flush_bindings()
+        rt.present_wayland(mut ctx)
+        assert rt.surfaces.len() == 0u64
+        assert rt.eng.console.len() == 1u64 && rt.eng.console[0u64].contains("NOT locked")
+        for i in 0..rt.eng.nodes.len() {
+            if rt.eng.nodes[i].kind == .WlSessionLock { assert !osmund_shell.value.to_bool(rt.eng.get_prop(rt.eng.nodes[i].id, "locked")) }
+        }
+        let _ = root
+    }
+}
+
 /// Asks the host for the text widths the layout guessed at. True when it answered any.
 priv fn ShellRuntime.learn_widths(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx) -> bool needs { ui.WindowHost } {
     let wants = std.mem.replace(mut rt.font_eng.wants, Vec.new())
@@ -1431,20 +1464,8 @@ pub fn ShellRuntime.present_wayland(
     }
     rt.eng.damage_dirty = false
 
-    // 1. Activate or release session lock if any WlSessionLock node toggled `locked`
-    let locked_sym = rt.eng.intern.intern("locked")
-    for i in 0..rt.eng.nodes.len() {
-        if rt.eng.nodes[i].kind == .WlSessionLock {
-            let want_lock = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(rt.eng.nodes[i].id, locked_sym))
-            if want_lock && !rt.eng.session_lock_requested {
-                let _ = osmund_shell.wl_ffi.session_lock(mut ctx)
-                rt.eng.session_lock_requested = true
-            } else if !want_lock && rt.eng.session_lock_requested {
-                osmund_shell.wl_ffi.session_unlock(mut ctx)
-                rt.eng.session_lock_requested = false
-            }
-        }
-    }
+    // 1. Nothing here may look like a locked screen without being one
+    rt.refuse_session_lock()
 
     // 2. Destroy surfaces & free framebuffers for windows that became hidden or dead!
     let kept: Vec<SurfaceBinding> = Vec.with_capacity(rt.surfaces.len())
@@ -1470,7 +1491,7 @@ pub fn ShellRuntime.present_wayland(
     let mask_sym = rt.eng.intern.intern("mask")
     for i in 0..rt.eng.nodes.len() {
         let kind = rt.eng.nodes[i].kind
-        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow || kind == .WlSessionLockSurface
+        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow
         if !is_win || !rt.eng.nodes[i].alive || !rt.eng.nodes[i].computed_visible { continue }
         let nid = rt.eng.nodes[i].id
         let win_x = rt.eng.nodes[i].abs_x
@@ -1514,9 +1535,7 @@ pub fn ShellRuntime.present_wayland(
         if s_idx == rt.surfaces.len() {
             let prev_vp_w = rt.vp_width
             let prev_vp_h = rt.vp_height
-            let created: u32 = if kind == .WlSessionLockSurface {
-                osmund_shell.wl_ffi.create_lock_surface(mut ctx, wl_out_id, win_w, win_h)
-            } else if kind == .PanelWindow {
+            let created: u32 = if kind == .PanelWindow {
                 let ns_bytes: [u8] = rt.eng.nodes[i].wlr_namespace
                 osmund_shell.wl_ffi.create_layer_surface(
                     ns_bytes, mut ctx, wl_out_id, wl_layer, wl_anc, win_w, win_h, wl_ez,

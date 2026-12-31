@@ -3,7 +3,7 @@
 **A Quickshell-compatible desktop shell in alpha — written 100% in Bloodlang (`0` Rust, `0` C, `0` `unsafe` in the `osmund-shell` source repo; zero Qt).**
 **Runs on Linux, Windows, macOS & Mobile** (live GPU rendering links system graphics/text libraries such as `libwgpu_native.so`, Wayland, FreeType, HarfBuzz, and Fontconfig through Bloodlang `0.0.26`'s built-in `ui` package).
 
-The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, dock, floating menus, 15-zone snap previews, MorphGlass overlays, notifications, lock screen, and zero-vision AI MCP control — running existing Quickshell `.qml` configs directly with zero Rust, zero C, zero `unsafe`, and zero Qt.
+The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, dock, floating menus, 15-zone snap previews, MorphGlass overlays, notifications, and zero-vision AI MCP control — running existing Quickshell `.qml` configs directly with zero Rust, zero C, zero `unsafe`, and zero Qt.
 
 ---
 
@@ -15,7 +15,7 @@ It runs OSmund's own desktop QML. It is **not** yet a general replacement for Qu
 - **Memory on a live desktop is higher than Quickshell's:** 224 MiB PSS against 199 MiB (1920x1080, OSmund's shell, idle), plus about 220 MB of graphics memory against 50 MB. Each window opens its own GPU device.
 - **Idle CPU** on a live desktop is about 2%, a little above Quickshell's.
 - **Live windows:** a layer or popup cannot be moved once open, and a `mask` does not let clicks through yet.
-- **Do not use `WlSessionLock` as a lock screen.** It is an ordinary overlay window, not the compositor's session lock: if the shell stops, the desktop is open.
+- **No lock screen:** `WlSessionLock` refuses with an error until it speaks the compositor's `ext_session_lock_v1`. Earlier versions opened an ordinary window instead, which locks nothing.
 - The mouse and keyboard test runs only on a machine with `osmund-wm` and a GPU, not in CI.
 
 The figures below that come from `--headless` runs do not include a window system or a GPU.
@@ -35,7 +35,7 @@ The figures below that come from `--headless` runs do not include a window syste
 | **Binary Size (`--opt z` / `--opt 3` / Linux GPU)** | **1.44 MB** (headless) · **1.70 MiB** (`--opt z` GPU) / **2.33 MiB** (`--opt 3` GPU) | **10.82 MB** (`11,077 KB`) | **4.6× – 7.5× smaller** |
 | **Dynamic Shared Libraries (`ldd`, headless / GPU)** | **10** (headless) · **~26** (live GPU via `ui` + `wgpu-native`) | **97** | **3.7× – 9.7× fewer libs** |
 | **QML Hot-Reload (`p50`)** | **0.087 ms** (`reactive.qml` CI) · **~28 ms** (full 97-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **54× faster micro reload** |
-| **Quickshell 0.3.2 Functional & Differential Parity** | **72 Bloodlang tests + functional runtime & live differential suite** | Reference | See [Status](#status-alpha) |
+| **Quickshell 0.3.2 Functional & Differential Parity** | **73 Bloodlang tests + functional runtime & live differential suite** | Reference | See [Status](#status-alpha) |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
@@ -46,7 +46,7 @@ The figures below that come from `--headless` runs do not include a window syste
 
 Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + `ui.WaylandHost`), `osmund-shell` compiles from one **100% Pure Bloodlang** codebase across:
 
-- **Linux (Wayland & `osmund-wm` / Hyprland / Sway / i3):** Native `zwlr_layer_shell_v1` (`ui.Window.open_layer`) with per-monitor `PanelWindow.screen` output targeting, HiDPI `scale > 1` rendering, transparent floating overlays (zero black backdrop), click-through `mask: Region`, `WlSessionLock`, `ScreencopyView`, and 1:1 `Quickshell.Hyprland` + `Quickshell.I3` interop.
+- **Linux (Wayland & `osmund-wm` / Hyprland / Sway / i3):** Native `zwlr_layer_shell_v1` (`ui.Window.open_layer`) with per-monitor `PanelWindow.screen` output targeting, HiDPI `scale > 1` rendering, transparent floating overlays (zero black backdrop), click-through `mask: Region`, `ScreencopyView`, and 1:1 `Quickshell.Hyprland` + `Quickshell.I3` interop.
 - **Windows:** Native Win32/D3D11 transparent layered floating panels, taskbar, Start menu, overlays, and modular `osmund-layout-windows` 1:1 layout package support — something upstream Quickshell does not offer at all.
 - **Mobile (Android, iOS & ARM64 Linux Phones):** Native `ui.DisplayMetrics.safe_insets` notch/cutout awareness merged with `~/.config/osmund/display-safe-areas.json`, touch input, and clean `aarch64` cross-compilation (`make build BLOOD_TARGET=aarch64-linux-gnu`).
 
@@ -56,7 +56,7 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 
 The types below exist and load. That does not mean every property of theirs works; see [Status](#status-alpha).
 
-- **Windowing & Multi-Monitor:** `ShellRoot`, `PanelWindow` (multi-monitor `screen` targeting, `WlrLayershell` layer/anchors/margins/exclusiveZone/keyboardFocus, window-local `mask: Region`), fit-anchored `PopupWindow`, `FloatingWindow`, `QsWindow`, `WindowManager`, `ToplevelManager`, `WlSessionLock` / `WlSessionLockSurface`, `ScreencopyView`, `BackgroundEffect`, `IdleInhibitor`, `IdleMonitor`, `ShortcutInhibitor`, and HiDPI `scale > 1` rendering.
+- **Windowing & Multi-Monitor:** `ShellRoot`, `PanelWindow` (multi-monitor `screen` targeting, `WlrLayershell` layer/anchors/margins/exclusiveZone/keyboardFocus, window-local `mask: Region`), fit-anchored `PopupWindow`, `FloatingWindow`, `QsWindow`, `WindowManager`, `ToplevelManager`, `ScreencopyView`, `BackgroundEffect`, `IdleInhibitor`, `IdleMonitor`, `ShortcutInhibitor`, and HiDPI `scale > 1` rendering.
 - **QML, ECMAScript & Animations:** QML and JavaScript parser (parses all 94 OSmund `.qml`/`.js` files with 0 errors in `32 ms`), reactive DAG bindings (`@budget(max_heap_allocs: 0)`), `PersistentProperties` (hot-reload state persistence), `ScriptModel`, `ObjectModel`, `ElapsedTimer`, `ColorQuantizer` (pure-Bloodlang PNG palette extractor), `Repeater`, `Variants`, `ListView`, `GridView`, `ListModel`, `Loader`, `LazyLoader`, `State`/`PropertyChanges`/`Transition`, `NumberAnimation`, `ColorAnimation`, `SpringAnimation`, `SmoothedAnimation`, `RotationAnimation`, `SequentialAnimation`, `ParallelAnimation`, `Behavior`, all 41 Qt `Easing` curves, `Item.scale`, and `Item.rotation` around `transformOrigin`.
 - **Pure-Bloodlang Graphics:** AVX2 `u32x8` SIMD ARGB8888 renderer, Dual-Kawase `BackdropBlur`, `Gradient`/`LinearGradient`, `clip: true` scissor clipping, `Canvas` (`CanvasRenderingContext2D`), `QtQuick.Shapes` (`PathSvg`), pure-Bloodlang SVG rasterizer, and pure-Bloodlang RFC 1951 DEFLATE/zlib PNG decoder (`src/png.blood`).
 - **Compositors & Live Desktop Services:** `Quickshell.Hyprland` (`osmund-wm` + Hyprland `.socket.sock`/`.socket2.sock`, `HyprlandFocusGrab`, `GlobalShortcut`, `HyprlandWindow`), `Quickshell.I3` (i3/Sway binary `i3-ipc`), `DesktopEntries`, `UPower` / `UPowerDeviceState`, `PowerProfiles` / `PowerProfile`, `Pipewire` / `PwObjectTracker` / `PwNodePeakMonitor`, `Bluetooth` / `BluetoothAdapterState` / `BluetoothDeviceState`, `Networking` / `NetworkConnectivity`, `Mpris` / `MprisPlaybackState`, `NotificationServer` / `NotificationUrgency`, `SystemTray` / `SystemTrayItem` / `QsMenuAnchor` / `QsMenuButtonType`, `PolkitAgent`, `PamContext` / `PamResult`, `Greetd` / `GreetdState`, `Process` (`StdioCollector`/`SplitParser`), `FileView` + `JsonAdapter`/`JsonObject`, `Socket`/`SocketServer`, and instant-wakeup Unix-socket `IpcHandler`.
@@ -92,7 +92,7 @@ Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check
-make test        # Runs all 72 pure-Bloodlang unit, integration & parity tests
+make test        # Runs all 73 pure-Bloodlang unit, integration & parity tests
 make build       # Builds build/osmund-shell (--opt 3, ~2.1 MB)
 make build-optz  # Builds build/osmund-shell-optz (--opt z, ~1.5 MB)
 make ci-bench    # Full CPU, RAM, startup, IPC & SIMD benchmark suite with budgets

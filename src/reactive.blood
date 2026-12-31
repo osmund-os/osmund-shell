@@ -714,7 +714,6 @@ pub struct Engine {
     sym_state: u32
     pub hypr_dispatch_queue: Vec<str>
     pub i3_dispatch_queue: Vec<str>
-    pub session_lock_requested: bool
     pub idle_inhibited: bool
     pub persistent_store: Map<str, Map<str, str>>
     pub services_requested: bool
@@ -830,7 +829,6 @@ pub fn Engine.new() -> Engine {
         sym_state: 0u32
         hypr_dispatch_queue: Vec.new()
         i3_dispatch_queue: Vec.new()
-        session_lock_requested: false
         idle_inhibited: false
         persistent_store: Map.new()
         services_requested: false

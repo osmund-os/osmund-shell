@@ -98,7 +98,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
             i += 1u64 // Accepted Quickshell compatibility flags with value
         } else if a == "--waitfordebug" {
             // Accepted Quickshell compatibility flag
-        } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" || a == "mcp" || a == "ai" {
+        } else if a == "ipc" || a == "msg" || a == "list" || a == "kill" || a == "log" || a == "mcp" || a == "ai" || a == "snap" {
             o.subcmd = a.clone()
             let j = i + 1u64
             while j < args.len() {
@@ -438,6 +438,16 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
         } else {
             std.sys.Stdio.eprintln("osmund-shell ai: usage: ai status|enable|disable|diagnose|stop|safe-area|tree|find|click|hover|type|key|scroll|layout ...")
             return 2u8
+        }
+    } else if subcmd == "snap" {
+        if sub_args.len() == 0u64 || sub_args[0u64] == "zones" {
+            req = "SNAP_ZONES"
+        } else if sub_args[0u64] == "hide" || sub_args[0u64] == "clear" {
+            req = "SNAP_HIDE"
+        } else if sub_args.len() >= 2u64 {
+            req = "SNAP_PREVIEW\t${sub_args[0u64]}\t${sub_args[1u64]}"
+        } else {
+            req = "SNAP_PREVIEW\t${sub_args[0u64]}"
         }
     } else if subcmd == "kill" {
         req = "KILL"

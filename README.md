@@ -3,27 +3,26 @@
 **Drop-in Quickshell replacement — written 100% in Bloodlang.**
 **Zero Rust. Zero C. Zero `unsafe`. Zero Qt. Runs on Linux, Windows, macOS & Mobile.**
 
-The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, dock, floating menus, notifications, lock screen, and zero-vision AI MCP control — running existing Quickshell `.qml` configs directly with **82/82 (100.0%) Quickshell 0.3.2 API & CLI parity**, on **1 OS thread**, in **`4.66 MB` RAM**, with **`0.00%` idle CPU**.
+The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, dock, floating menus, 15-zone snap previews, MorphGlass overlays, notifications, lock screen, and zero-vision AI MCP control — running existing Quickshell `.qml` configs directly with zero Rust, zero C, zero `unsafe`, and zero Qt.
 
 ---
 
 ## Performance & Footprint Benchmarks (vs Upstream C++/Qt6 Quickshell `0.3.2`)
 
-> **100% Pure Bloodlang (`23 .blood` files — `0` Rust, `0` C, `0` `unsafe`):** enforced on every commit by `tools/check_safe.py`.
+> **100% Pure Bloodlang (`25 .blood` files — `0` Rust, `0` C, `0` `unsafe`):** enforced on every commit by `tools/check_safe.py`.
 > Every pull request automatically runs `bench/ci_bench.py` against `main` and posts a live **PR Performance & Footprint Benchmark comment**.
 
 | Metric | `osmund-shell` (Pure Bloodlang) | Upstream `quickshell 0.3.2` (C++/Qt6) | Advantage |
 |---|---:|---:|---:|
-| **Idle RAM (Minimal / Full 94-file OSmund Shell)** | **4.66 MB** (minimal) · **67.93 MB** (full shell) | **51.21 MB** (minimal) · **172.29 MB** (full shell) | **11.0× minimal · 2.5× full shell less RAM** |
-| **Active RAM (60 Hz animation + IPC burst)** | **5.84 MB** RSS / **3.04 MB** PSS | **51.21 MB – 172.29 MB** | **8.8× – 29.5× less RAM** |
-| **Idle CPU % / Active CPU %** | **0.00%** / **0.00%** (kernel `epoll`/`wake`) | ~0.2% – 15% (Qt timers + EGL) | **0% idle CPU / 0% GPU contention** |
-| **Cold Startup (`reactive.qml` / `topbar.qml`)** | **1.71 ms** CI · **3.12 ms** local (vs live `quickshell`) | **59.54 ms** (live `/usr/bin/quickshell 0.3.2`) | **19.1× – 34.8× faster** |
-| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **1.33 ms** median (`0/100` flakes) | — | Instant kernel wakeup |
-| **Binary Size (`--opt z` / `--opt 3`)** | **1.40 MB** (`1,437 KB`) / **1.94 MB** (`1,988 KB`) | **10.82 MB** (`11,077 KB`) | **5.6× – 7.7× smaller** |
-| **Dynamic Shared Libraries (`ldd`)** | **10** | **97** | **9.7× fewer libs** |
-| **OS Threads at Runtime** | **1** | **3 – 31** | **3× – 31× fewer threads** |
-| **Quickshell 0.3.2 Type & CLI Coverage** | **82/82 (100.0%)** + differential parity verified | 82/82 (reference) | **Full 1:1 Drop-In Parity** |
-| **QML Hot-Reload (`p50`)** | **0.056 ms** (`reactive.qml` CI) · **10.3 ms** (full 94-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **84× faster micro reload** |
+| **Headless / Pure-Bloodlang Engine Idle RAM** | **4.69 MB** RSS / **2.75 MB** PSS (`1` thread, `0.00%` CPU) | **51.21 MB** (minimal, `3` threads) | **10.9× less RAM** |
+| **Live Windows 11 Desktop (`osmund-shell.exe`)** | **9.35 MB** RSS (`2.29 MiB` native `.exe`) | **69.00 MB** RSS (`quickshell.exe`) | **7.4× less RAM** |
+| **Live Linux GPU Wayland (`wgpu-native v29`, 97-file shell)** | **~247 MiB** PSS (`6` threads; includes `wgpu-native` default Vulkan slab) | **267.14 MiB** PSS (`31` threads) | **5.2× fewer threads · lighter PSS** |
+| **Cold Startup (`reactive.qml` / `topbar.qml`)** | **1.40 ms** CI (`0.34 ms` internal) · **3.12 ms** local | **59.54 ms** (live `/usr/bin/quickshell 0.3.2`) | **19.1× – 42× faster** |
+| **IPC Round-Trip (`ipc call`, incl. CLI spawn)** | **1.11 ms** median (`0/100` flakes) | — | Instant kernel wakeup |
+| **Binary Size (`--opt z` / `--opt 3` / Linux GPU)** | **1.44 MB** / **1.99 MB** / **2.33 MiB** | **10.82 MB** (`11,077 KB`) | **4.6× – 7.5× smaller** |
+| **Dynamic Shared Libraries (`ldd`, headless / GPU)** | **10** (headless) · **15** (live GPU) | **97** | **6.5× – 9.7× fewer libs** |
+| **QML Hot-Reload (`p50`)** | **0.087 ms** (`reactive.qml` CI) · **~28 ms** (full 97-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **54× faster micro reload** |
+| **Quickshell 0.3.2 Functional & Differential Parity** | **61 Bloodlang tests + functional runtime & live differential suite** | Reference | **Drop-In QML & CLI** |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |

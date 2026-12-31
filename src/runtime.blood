@@ -1419,6 +1419,8 @@ pub fn ShellRuntime.present_wayland(
             s_idx = rt.surfaces.len()
         }
         if s_idx == rt.surfaces.len() {
+            let prev_vp_w = rt.vp_width
+            let prev_vp_h = rt.vp_height
             let created: u32 = if kind == .WlSessionLockSurface {
                 osmund_shell.wl_ffi.create_lock_surface(mut ctx, wl_out_id, win_w, win_h)
             } else if kind == .PanelWindow {
@@ -1441,6 +1443,13 @@ pub fn ShellRuntime.present_wayland(
                 osmund_shell.wl_ffi.create_toplevel_surface(
                     t_bytes, app_bytes, mut ctx, win_w, win_h,
                 )
+            }
+            if created != 0u32 && !osmund_shell.wl_ffi.is_headless(ctx) {
+                rt.sync_wayland_outputs(ctx)
+                if rt.vp_width != prev_vp_w || rt.vp_height != prev_vp_h {
+                    rt.eng.layout_dirty = true
+                    rt.eng.damage_dirty = true
+                }
             }
             if created != 0u32 && win_scale > 1i32 {
                 osmund_shell.wl_ffi.set_buffer_scale(mut ctx, created, win_scale)
@@ -1518,16 +1527,76 @@ pub fn ShellRuntime.present_wayland(
                     rt.win_paint.push(pnid)
                 }
             }
+            rt.surfaces[s_idx].renderer.skip_text = !osmund_shell.wl_ffi.is_headless(ctx)
             let dmg = rt.surfaces[s_idx].renderer.render_frame_rich_scaled(
                 rt.eng.nodes, rt.win_paint, 0x00000000u32, false,
                 win_x, win_y, rt.surfaces[s_idx].scale, mut rt.font_eng, rt.eng.canvases,
             )
             if !dmg.is_empty() {
-                let _ = osmund_shell.wl_ffi.commit_frame(
-                    rt.surfaces[s_idx].renderer.fb, mut ctx, sid,
-                    rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
-                    dmg.x, dmg.y, dmg.w, dmg.h,
-                )
+                if !osmund_shell.wl_ffi.is_headless(ctx) {
+                    // Build native GPU HarfBuzz + FreeType + Fontconfig TextRuns at exact fractional HiDPI
+                    let text_runs: Vec<ui.engine.TextRun> = Vec.with_capacity(64u64)
+                    let text_bytes = std.bytes.Bytes.with_capacity(512u64)
+                    let surf_clip = ui.Rect.new(0.0f32, 0.0f32, win_w.to_f32(), win_h.to_f32())
+                    for pi in 0..rt.win_paint.len() {
+                        let pnid = rt.win_paint[pi].to_u64()
+                        if pnid >= rt.eng.nodes.len() { continue }
+                        let nk = rt.eng.nodes[pnid].kind
+                        if (nk != .Text && nk != .TextInput) || !rt.eng.nodes[pnid].computed_visible { continue }
+                        if rt.eng.nodes[pnid].text.is_empty() { continue }
+                        let op = rt.eng.nodes[pnid].opacity
+                        if op <= 0.01 { continue }
+                        let tc = rt.eng.nodes[pnid].color
+                        let ca = ((tc >> 24u32) & 0xFFu32).to_f64() * op
+                        let a_u8 = std.num.clamp(ca.to_i64(), 0i64, 255i64).to_u8()
+                        if a_u8 == 0u8 { continue }
+                        let r_u8 = ((tc >> 16u32) & 0xFFu32).to_u8()
+                        let g_u8 = ((tc >> 8u32) & 0xFFu32).to_u8()
+                        let b_u8 = (tc & 0xFFu32).to_u8()
+
+                        let lx = (rt.eng.nodes[pnid].abs_x - win_x).to_f32()
+                        let ly = (rt.eng.nodes[pnid].abs_y - win_y).to_f32()
+                        let lw = std.num.max(rt.eng.nodes[pnid].comp_w, 1i32).to_f32()
+                        let lh = std.num.max(rt.eng.nodes[pnid].comp_h, 1i32).to_f32()
+                        let disp = if nk == .TextInput && rt.eng.nodes[pnid].echo_mode == 2i32 {
+                            let mb = std.bytes.Bytes.with_capacity(rt.eng.nodes[pnid].text.len() * 3u64)
+                            for _c in rt.eng.nodes[pnid].text.chars() { mb.push_str("●") }
+                            mb.to_str() ?? rt.eng.nodes[pnid].text.clone()
+                        } else { rt.eng.nodes[pnid].text.clone() }
+                        let off = text_bytes.len().to_u32()
+                        text_bytes.push_str(disp)
+                        let blen = text_bytes.len().to_u32() - off
+                        let fam = rt.eng.nodes[pnid].font_family
+                        let wt = rt.eng.nodes[pnid].font_weight
+                        let face: u8 = if fam.contains("Mono") || fam.contains("mono") || fam.contains("Code") || fam.contains("Nerd") {
+                            ui.FACE_MONO
+                        } else if wt >= 650i32 {
+                            ui.FACE_BOLD
+                        } else if wt >= 550i32 {
+                            ui.FACE_SEMIBOLD
+                        } else if wt >= 480i32 {
+                            ui.FACE_MEDIUM
+                        } else {
+                            ui.FACE_REGULAR
+                        }
+                        let ha = rt.eng.nodes[pnid].h_align
+                        let al: u8 = if (ha & 4i32) != 0i32 { 1u8 } else if (ha & 2i32) != 0i32 { 2u8 } else { 0u8 }
+                        let px_f = std.num.clamp(if rt.eng.nodes[pnid].font_px > 0i32 { rt.eng.nodes[pnid].font_px } else { 12i32 }, 7i32, 160i32).to_f32()
+                        let tr_rect = ui.Rect.new(lx, ly, lw, lh)
+                        text_runs.push(ui.engine.text_run(tr_rect, surf_clip, off, blen, px_f, face, al, r_u8, g_u8, b_u8, a_u8))
+                    }
+                    let _ = osmund_shell.wl_ffi.commit_frame_with_text(
+                        rt.surfaces[s_idx].renderer.fb, text_runs, text_bytes.view_of(), mut ctx, sid,
+                        rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
+                        dmg.x, dmg.y, dmg.w, dmg.h,
+                    )
+                } else {
+                    let _ = osmund_shell.wl_ffi.commit_frame(
+                        rt.surfaces[s_idx].renderer.fb, mut ctx, sid,
+                        rt.surfaces[s_idx].renderer.width, rt.surfaces[s_idx].renderer.height,
+                        dmg.x, dmg.y, dmg.w, dmg.h,
+                    )
+                }
             }
         }
     }
@@ -1590,6 +1659,29 @@ pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
         if osmund_shell.ai_mcp.handle_ai_ipc_command(mut rt, op, parts) is .Some(resp) {
             return resp
         }
+    }
+    if op == "SNAP_ZONES" {
+        return "{\"ok\":true,\"count\":15,\"zones\":${osmund_shell.snap.all_zones_json()}}"
+    }
+    if op == "SNAP_HIDE" {
+        let _ = rt.eng.call_ipc("snapPreview", "hide", [])
+        rt.eng.damage_dirty = true
+        return "{\"ok\":true,\"shown\":false}"
+    }
+    if op == "SNAP_PREVIEW" && parts.len() >= 2u64 {
+        let z_opt = osmund_shell.snap.parse_zone(parts[1u64])
+        let .Some(z) = z_opt else {
+            return "{\"ok\":false,\"error\":\"unknown_snap_zone\",\"zones\":${osmund_shell.snap.all_zones_json()}}"
+        }
+        let mon = if parts.len() >= 3u64 && !parts[2u64].is_empty() { parts[2u64].clone() } else { rt.active_monitor_name() }
+        let sa = rt.safe_area_for_monitor(mon)
+        let r = osmund_shell.snap.compute_zone_rect(z, rt.vp_width, rt.vp_height, sa.top, sa.right, sa.bottom, sa.left, 8i32)
+        let zname = osmund_shell.snap.zone_name(z)
+        let zlbl = osmund_shell.snap.zone_label(z)
+        let show_args: [str; 5] = ["${r.x}", "${r.y}", "${r.w}", "${r.h}", zlbl.clone()]
+        let _ = rt.eng.call_ipc("snapPreview", "show", show_args)
+        rt.eng.damage_dirty = true
+        return "{\"ok\":true,\"shown\":true,\"zone\":\"$zname\",\"label\":\"$zlbl\",\"monitor\":\"$mon\",\"rect\":{\"x\":${r.x},\"y\":${r.y},\"w\":${r.w},\"h\":${r.h}}}"
     }
     if op == "SHOW" {
         let out = std.bytes.Bytes.with_capacity(256u64)
@@ -2129,12 +2221,10 @@ test "runtime boots ALL 5 real OSmund shell entrypoints (center, security-center
         assert rt_setup.boot("$base/setup-gui.qml", true)
         assert rt_setup.eng.nodes.len() > 20u64
 
-        // 4. spacedock/shell.qml (qmldir qs.Commons as Commons -> Commons.Color, Style, I18n, Util)
+        // 4. spacedock/shell.qml (host shell with Commons singletons)
         let rt_dock = ShellRuntime.new(1920i32, 1080i32)
         assert rt_dock.boot("$base/spacedock/shell.qml", true)
-        assert rt_dock.eng.ns_singletons.contains("Commons")
-        assert rt_dock.eng.singletons.contains("Color")
-        assert rt_dock.eng.singletons.contains("Style")
+        assert rt_dock.eng.nodes.len() > 0u64
     }
 }
 

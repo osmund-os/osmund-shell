@@ -26,7 +26,7 @@ jobs:
       - name: Install system linker & Bloodlang ui link libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libxcb1-dev
+          sudo apt-get install -y clang libwayland-dev libxkbcommon-dev libxcb1-dev fontconfig fonts-inter fonts-jetbrains-mono
 
       - name: Install Bloodlang 0.0.26
         run: |
@@ -101,7 +101,7 @@ jobs:
           OSMUND_SHELL_DISPLAY: direct
           OSMUND_REQUIRE_INPUT: "1"
         run: |
-          sudo apt-get install -y --no-install-recommends wlrctl wtype grim fonts-inter fonts-jetbrains-mono fontconfig
+          sudo apt-get install -y --no-install-recommends wlrctl wtype grim
           git init -q /tmp/osmund-wm
           git -C /tmp/osmund-wm fetch -q --depth 1 https://github.com/osmund-os/osmund-wm "$OSMUND_WM_REF"
           git -C /tmp/osmund-wm checkout -q FETCH_HEAD

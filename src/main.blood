@@ -605,7 +605,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 }
             }
         }
-        if osmund_shell.wl_ffi.draws_text(ctx) { rt.font_eng.load_faces() }
+        if osmund_shell.wl_ffi.draws_text(ctx) { rt.font_eng.use_faces() }
         rt.sync_wayland_outputs(ctx)
         rt.eng.wall_off_ms = std.sys.Clock.wall().ns / 1_000_000i64 - (std.perf.now_ns() / 1_000_000u64).to_i64()
         rt.load_time_zone()

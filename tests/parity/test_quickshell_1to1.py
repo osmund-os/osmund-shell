@@ -118,7 +118,9 @@ ShellRoot {
         px = data[hdr_end + 5:]
         colors = set(px[i:i + 3] for i in range(0, min(len(px), 60000), 3))
         # Verify background (#040b1c), scarlet rect (#c8102e), AND rendered text (#f8fafc) pixels are all present!
-        assert len(colors) >= 3 and b"\xf8\xfa\xfc" in colors, f"Expected background + rect + rendered text pixels, got {colors}"
+        # A thin font may have no pixel it covers whole, so near the text's colour (#f8fafc) is enough
+        near_text = [c for c in colors if min(c) > 0xC0]
+        assert len(colors) >= 3 and near_text, f"Expected background + rect + rendered text pixels, got {colors}"
 
         # 2. Verify --headless --max-frames 8 exits cleanly without hanging
         r_mf = subprocess.run(

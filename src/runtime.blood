@@ -290,12 +290,12 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
         rt.qml_path_cache.insert(move cache_key, c0.clone())
         return .Some(c0)
     }
-    // `import "../shell"`: a folder named by its path, looked up from the file that imports it
+    // A folder this file imports, by its path or as part of the shell (`qs.home`)
     let n_imp = if from_doc.to_u64() < rt.eng.docs.len() { rt.eng.docs[from_doc.to_u64()].imports.len() } else { 0u64 }
     for i in 0..n_imp {
-        let dir = rt.eng.docs[from_doc.to_u64()].imports[i].module_path.clone()
-        if !dir.starts_with(".") && !dir.starts_with("/") { continue }
-        let p = std.path.join(std.path.join(doc_dir, dir), fname)
+        let dir = rt.eng.import_folder(from_doc, i)
+        if dir.is_empty() { continue }
+        let p = std.path.join(dir, fname)
         if std.sys.Fs.exists(p) ?? false {
             rt.qml_path_cache.insert(move cache_key, p.clone())
             return .Some(p)
@@ -335,13 +335,13 @@ pub fn ShellRuntime.hydrate_components(mut rt: ShellRuntime, load_lazy: bool) ne
         if kind != .LazyLoader && kind != .Loader { continue }
         let nid = rt.eng.nodes[i].id
         if !load_lazy {
-            let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym))
+            let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym)) || (kind == .Loader && !rt.eng.nodes[i].props.contains(active_sym))
             let is_load = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, loading_sym))
             if !is_act && !is_load { continue }
         }
         let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
         if src_raw.is_empty() || src_raw == "undefined" { continue }
-        let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
+        let clean = rt.eng.file_from(rt.eng.nodes[i].doc_id, src_raw)
         if !(std.sys.Fs.exists(clean) ?? false) { continue }
         let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
         if existing_item is .NodeRef { .. } { continue }
@@ -393,6 +393,7 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
     let active_sym = rt.eng.intern.intern("active")
     let loading_sym = rt.eng.intern.intern("loading")
     let hydrated: u64 = 0u64
+    let loaded: Vec<u32> = Vec.new()
     for at in 0..rt.eng.makers.len() {
         let i = rt.eng.makers[at].to_u64()
         let kind = rt.eng.nodes[i].kind
@@ -400,18 +401,20 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
         let nid = rt.eng.nodes[i].id
         let existing_item = rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM)
         if existing_item is .NodeRef { .. } { continue }
-        let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym))
+        // A Loader is active unless told otherwise, a LazyLoader isn't
+        let is_act = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, active_sym)) || (kind == .Loader && !rt.eng.nodes[i].props.contains(active_sym))
         let is_load = osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(nid, loading_sym))
         if !is_act && !is_load { continue }
         let src_raw = osmund_shell.value.to_string(rt.eng.get_prop_by_sym(nid, osmund_shell.intern.SYM_SOURCE))
         if src_raw.is_empty() || src_raw == "undefined" { continue }
-        let clean = if src_raw.starts_with("file://") { src_raw[7u64..src_raw.len()].clone() } else { src_raw }
+        let clean = rt.eng.file_from(rt.eng.nodes[i].doc_id, src_raw)
         if !(std.sys.Fs.exists(clean) ?? false) { continue }
         let doc_id = rt.eng.load_document(clean)
         if doc_id != osmund_shell.reactive.INVALID_NODE {
             let child = rt.eng.instantiate_document(doc_id, nid, 1u32)
             if child != osmund_shell.reactive.INVALID_NODE {
                 rt.eng.set_prop_by_sym(nid, osmund_shell.intern.SYM_ITEM, .NodeRef { id: child })
+                loaded.push(nid)
                 hydrated += 1u64
             }
         }
@@ -424,6 +427,10 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
         rt.eng.expand_repeaters()
         rt.eng.sync_loaders()
         rt.eng.fire_completed_handlers()
+        if rt.eng.new_nodes.len() > 0u64 { rt.load_new_components() }
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        for id in loaded { rt.eng.invoke_handler(id, "onLoaded", none) }
+        rt.eng.flush_bindings()
     }
     hydrated
 }

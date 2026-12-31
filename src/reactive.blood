@@ -1535,6 +1535,22 @@ pub fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
     lib_oid
 }
 
+/// The folder an import names: `qs.controls` counts from the shell's own folder, `"../more"` from the file that
+/// says so. Nothing for Qt's and Quickshell's modules.
+pub fn Engine.import_folder(e: Engine, from_doc: u32, at: u64) -> str {
+    let named = e.docs[from_doc.to_u64()].imports[at].module_path.clone()
+    if named.starts_with("qs.") { let tail = named[3u64..named.len()].clone(); let inner = tail.replace(".", "/").clone(); return std.path.join(e.base_dir, inner) }
+    if named.starts_with(".") || named.starts_with("/") { return std.path.join(dir_of(e.docs[from_doc.to_u64()].path), named) }
+    ""
+}
+
+/// Where a file named in a property is: from the file that names it.
+pub fn Engine.file_from(e: Engine, doc_id: u32, source: str) -> str {
+    let clean = if source.starts_with("file://") { source[7u64..source.len()].clone() } else { source.clone() }
+    if clean.starts_with("/") || doc_id.to_u64() >= e.docs.len() { return clean }
+    std.path.join(dir_of(e.docs[doc_id.to_u64()].path), clean)
+}
+
 priv fn Engine.resolve_component_file(e: Engine, from_doc: u32, type_name: str) -> Option<str> needs { std.sys.Fs } {
     if type_name.is_empty() { return .None }
     let fname = "${type_name}.qml"
@@ -1542,6 +1558,14 @@ priv fn Engine.resolve_component_file(e: Engine, from_doc: u32, type_name: str) 
     let cand0 = std.path.join(doc_dir, fname)
     if std.sys.Fs.exists(cand0) ?? false { return .Some(cand0) }
 
+    if from_doc.to_u64() < e.docs.len() {
+        for i in 0..e.docs[from_doc.to_u64()].imports.len() {
+            let dir = e.import_folder(from_doc, i)
+            if dir.is_empty() { continue }
+            let p = std.path.join(dir, fname)
+            if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+        }
+    }
     // Search OSmund `qs.*` directories relative to base_dir
     let subdirs: [str; 6] = ["panels", "overlays", "controls", "theme", "installer", "Commons"]
     for sub in subdirs {

@@ -233,3 +233,7 @@ ShellRoot {
 if __name__ == "__main__":
     test_functional_qml_runtime_parity()
     test_cli_and_differential_parity()
+    import test_input
+    import test_ipc
+    test_ipc.run()
+    test_input.run()

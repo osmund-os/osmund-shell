@@ -27,6 +27,7 @@ priv struct CliOpts {
     enable_procs: bool
     enable_ai_mcp: bool
     no_duplicate: bool
+    any_display: bool
     show_help: bool
     show_version: bool
     subcmd: str
@@ -53,6 +54,7 @@ priv fn default_opts() -> CliOpts {
         enable_procs: false
         enable_ai_mcp: false
         no_duplicate: false
+        any_display: false
         show_help: false
         show_version: false
         subcmd: ""
@@ -92,7 +94,8 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "--enable-processes" { o.enable_procs = true }
         else if a == "--enable-ai-mcp" { o.enable_ai_mcp = true }
         else if a == "-n" || a == "--no-duplicate" { o.no_duplicate = true }
-        else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" || a == "--any-display" {
+        else if a == "--any-display" { o.any_display = true }
+        else if a == "-d" || a == "--daemonize" || a == "-v" || a == "--verbose" || a == "--no-color" || a == "--log-times" {
             // Accepted Quickshell compatibility flags
         } else if (a == "--log-rules" || a == "-m" || a == "--manifest" || a == "--debug") && i + 1u64 < args.len() {
             i += 1u64 // Accepted Quickshell compatibility flags with value
@@ -113,7 +116,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --direct-fb [DEV]         Present directly to Linux fbdev (default /dev/fb0) with evdev touch\n  --fb-scale N              Integer upscale factor for --direct-fb (default 1)\n  --fb-rotate DEG           Framebuffer rotation in degrees (0, 90, 180, 270)\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop TARGET PROP      Read a property from an IpcHandler target\n  mcp                       Run native zero-vision JSON-RPC 2.0 MCP stdio server\n  ai tree|find|click|hover|type|key|scroll|layout  Zero-vision AI semantic controls\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
+    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --direct-fb [DEV]         Present directly to Linux fbdev (default /dev/fb0) with evdev touch\n  --fb-scale N              Integer upscale factor for --direct-fb (default 1)\n  --fb-rotate DEG           Framebuffer rotation in degrees (0, 90, 180, 270)\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop get TARGET PROP  Read a property from an IpcHandler target\n  mcp                       Run native zero-vision JSON-RPC 2.0 MCP stdio server\n  ai tree|find|click|hover|type|key|scroll|layout  Zero-vision AI semantic controls\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
     try { std.sys.Stdio.write_out(txt)? } catch { _ => {} }
 }
 
@@ -327,16 +330,27 @@ priv fn run_bench_suite(target_path: str) -> u8 needs { std.sys.Fs, std.sys.Env,
     0u8
 }
 
-priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_name_in: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
+/// Not a real exit code: no OSmund Shell runs for a `qs` command, so Quickshell should have it.
+const NOT_OURS: u8 = 254u8
+
+priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_name_in: str, any_display_in: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio } {
     // Parse upstream Quickshell subcommand-level options (-p/-c/-i/--pid/-n/--any-display/-t/-f/-a)
     let cfg_path = cfg_path_in.clone()
     let cfg_name = cfg_name_in.clone()
     let tail_lines: u64 = 0u64
+    let any_display = any_display_in
+    let all = false
+    let bare = false
     let sub_args: Vec<str> = Vec.with_capacity(raw_sub_args.len())
     let si: u64 = 0u64
     while si < raw_sub_args.len() {
         let a = raw_sub_args[si]
-        if (a == "-p" || a == "--path") && si + 1u64 < raw_sub_args.len() {
+        // What follows the function's name is the function's, dashes and all
+        let verb = if sub_args.len() > 0u64 { sub_args[0u64].clone() } else { "" }
+        let fixed: u64 = if subcmd == "msg" && verb != "call" { 2u64 } else { 3u64 }
+        if bare || ((verb == "call" || subcmd == "msg") && (subcmd == "ipc" || subcmd == "msg") && sub_args.len() >= fixed) {
+            if a == "--" && !bare { bare = true } else { sub_args.push(a.clone()) }
+        } else if (a == "-p" || a == "--path") && si + 1u64 < raw_sub_args.len() {
             si += 1u64; cfg_path = raw_sub_args[si].clone()
         } else if (a == "-c" || a == "--config") && si + 1u64 < raw_sub_args.len() {
             si += 1u64; cfg_name = raw_sub_args[si].clone()
@@ -344,7 +358,11 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
             si += 1u64
         } else if (a == "-t" || a == "--tail") && si + 1u64 < raw_sub_args.len() {
             si += 1u64; tail_lines = std.num.parse_u64(raw_sub_args[si]) ?? 0u64
-        } else if a == "-n" || a == "--newest" || a == "--any-display" || a == "-a" || a == "--all" || a == "-f" || a == "--follow" || a == "--no-color" || a == "--log-times" || a == "-v" || a == "--verbose" {
+        } else if a == "--any-display" {
+            any_display = true
+        } else if a == "-a" || a == "--all" {
+            all = true
+        } else if a == "-n" || a == "--newest" || a == "-f" || a == "--follow" || a == "--no-color" || a == "--log-times" || a == "-v" || a == "--verbose" {
             // Accepted Quickshell subcommand flags
         } else {
             sub_args.push(a.clone())
@@ -360,7 +378,7 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
         let log_file = if sub_args.len() >= 1u64 {
             sub_args[0u64].clone()
         } else {
-            std.path.join(osmund_shell.runtime.ipc_runtime_dir(), "osmund-shell.log")
+            std.path.join(osmund_shell.instance.runtime_dir(), "osmund-shell.log")
         }
         let txt_opt: Option<str> = try std.sys.Fs.read_text(log_file)
         if txt_opt is .Some(txt) {
@@ -378,18 +396,31 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
         }
         return 0u8
     }
-    let sock = if !cfg_path.is_empty() {
-        let entry = osmund_shell.runtime.resolve_entry_path(cfg_path, cfg_name)
-        osmund_shell.runtime.ipc_socket_path_for(entry)
-    } else {
-        let ptr = osmund_shell.runtime.ipc_default_pointer_path()
-        let p_txt: Option<str> = try std.sys.Fs.read_text(ptr)
-        if p_txt is .Some(t) && !t.trim().is_empty() {
-            t.trim().clone()
-        } else {
-            osmund_shell.runtime.ipc_default_socket_path()
+    // Without a path, the default config's shell, or else the newest one here
+    let named = !cfg_path.is_empty() || cfg_name != "default"
+    let entry = osmund_shell.runtime.resolve_entry_path(cfg_path, cfg_name)
+    let disp = osmund_shell.instance.display()
+    let socks = if subcmd == "list" && (all || !named) {
+        osmund_shell.instance.find("", disp, any_display || all)
+    } else { osmund_shell.instance.find(entry, disp, any_display) }
+    if socks.len() == 0u64 && !named { socks = osmund_shell.instance.find("", disp, any_display) }
+    if socks.len() == 0u64 {
+        if osmund_shell.instance.called_as_quickshell() { return NOT_OURS }
+        let msg = "No running instances for \"$entry\""
+        if !any_display && osmund_shell.instance.find(entry, disp, true).len() > 0u64 {
+            msg = "$msg on the display \"$disp\". It runs on another one: --any-display reaches it."
         }
+        std.sys.Stdio.eprintln(msg)
+        return 255u8
     }
+    if subcmd == "list" {
+        for sk in socks {
+            let info: Option<str> = try osmund_shell.runtime.ipc_client_request(sk, "QS_INFO")
+            if info is .Some(t) { try { std.sys.Stdio.write_out(t)? } catch { _ => {} } }
+        }
+        return 0u8
+    }
+    let sock = socks[0u64].clone()
     let req = ""
     if subcmd == "mcp" {
         return osmund_shell.ai_mcp.run_mcp_stdio_server(sock)
@@ -451,50 +482,36 @@ priv fn run_ipc_subcmd(subcmd: str, raw_sub_args: [str], cfg_path_in: str, cfg_n
         }
     } else if subcmd == "kill" {
         req = "KILL"
-    } else if subcmd == "list" {
-        req = "SHOW"
-    } else if subcmd == "msg" {
-        if sub_args.len() >= 2u64 && sub_args[0u64] != "call" && sub_args[0u64] != "show" && sub_args[0u64] != "prop" {
+    } else if subcmd == "ipc" || subcmd == "msg" {
+        let verb = if sub_args.len() > 0u64 { sub_args[0u64].clone() } else { "show" }
+        let is_verb = verb == "call" || verb == "show" || verb == "prop"
+        if verb == "show" {
+            req = "QS_SHOW"
+        } else if verb == "prop" && sub_args.len() >= 3u64 {
+            // `prop get TARGET PROP`; the older `prop TARGET PROP` still works
+            let at: u64 = if sub_args[1u64] == "get" && sub_args.len() >= 4u64 { 2u64 } else { 1u64 }
+            req = "QS_PROP\t${osmund_shell.instance.escape(sub_args[at])}\t${osmund_shell.instance.escape(sub_args[at + 1u64])}"
+        } else if (verb == "call" && sub_args.len() >= 3u64) || (subcmd == "msg" && !is_verb && sub_args.len() >= 2u64) {
             let b = std.bytes.Bytes.with_capacity(128u64)
-            b.push_str("CALL")
-            for k in 0..sub_args.len() {
+            b.push_str("QS_CALL")
+            let from_i: u64 = if verb == "call" { 1u64 } else { 0u64 }
+            for k in from_i..sub_args.len() {
                 b.push_str("\t")
-                b.push_str(sub_args[k])
+                b.push_str(osmund_shell.instance.escape(sub_args[k]))
             }
-            req = b.to_str() ?? "SHOW"
-        } else if sub_args.len() >= 3u64 && sub_args[0u64] == "call" {
-            let b = std.bytes.Bytes.with_capacity(128u64)
-            b.push_str("CALL")
-            for k in 1..sub_args.len() {
-                b.push_str("\t")
-                b.push_str(sub_args[k])
-            }
-            req = b.to_str() ?? "SHOW"
+            req = b.to_str() ?? "QS_SHOW"
         } else {
-            req = "SHOW"
-        }
-    } else if subcmd == "ipc" {
-        if sub_args.len() == 0u64 || sub_args[0u64] == "show" {
-            req = "SHOW"
-        } else if sub_args[0u64] == "call" && sub_args.len() >= 3u64 {
-            let b = std.bytes.Bytes.with_capacity(128u64)
-            b.push_str("CALL")
-            for k in 1..sub_args.len() {
-                b.push_str("\t")
-                b.push_str(sub_args[k])
-            }
-            req = b.to_str() ?? "SHOW"
-        } else if sub_args[0u64] == "prop" && sub_args.len() >= 3u64 {
-            req = "PROP\t${sub_args[1u64]}\t${sub_args[2u64]}"
-        } else {
-            std.sys.Stdio.eprintln("osmund-shell ipc: usage: ipc show | ipc call <target> <fn> [args...] | ipc prop <target> <prop>")
+            std.sys.Stdio.eprintln("osmund-shell ipc: usage: ipc show | ipc call <target> <fn> [args...] | ipc prop get <target> <prop>")
             return 2u8
         }
     }
     try {
         let resp = osmund_shell.runtime.ipc_client_request(sock, req)?
+        if subcmd == "kill" {
+            std.sys.Stdio.write_out("Killed ${osmund_shell.instance.pid_of(osmund_shell.instance.leaf(sock)) ?? 0u64}\n")?
+            return 0u8
+        }
         std.sys.Stdio.write_out(resp)?
-        if !resp.ends_with("\n") { std.sys.Stdio.write_out("\n")? }
         return 0u8
     } catch {
         _ => {
@@ -519,7 +536,28 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
     }
     if !opts.subcmd.is_empty() {
         let ipc_cfg = if opts.path.is_empty() { std.sys.Env.var("QS_CONFIG_PATH") ?? "" } else { opts.path }
-        return run_ipc_subcmd(opts.subcmd, opts.sub_args, ipc_cfg, opts.config)
+        let rc = run_ipc_subcmd(opts.subcmd, opts.sub_args, ipc_cfg, opts.config, opts.any_display)
+        if rc != NOT_OURS { return rc }
+        let .Some(real) = osmund_shell.instance.real_quickshell() else {
+            std.sys.Stdio.eprintln("osmund-shell: no running instance")
+            return 255u8
+        }
+        let argv: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+        argv.push("qs")
+        for a in args { argv.push(a.clone()) }
+        provide { std.sys.ProcSys } {
+            let vars: Vec<(str, str)> = Vec.new()
+            for kv in std.sys.inherited_env() {
+                try {
+                    let p = kv.split_once("=")?
+                    vars.push((p.before.clone(), p.after.clone()))
+                } catch { _ => {} }
+            }
+            try { std.sys.exec_replace(real, argv, std.sys.EnvMap.from_in(.Exact, vars)?)? } catch {
+                _ => { std.sys.Stdio.eprintln("osmund-shell: could not run $real") }
+            }
+        }
+        return 255u8
     }
     if opts.bench_suite {
         return run_bench_suite(opts.path)
@@ -612,39 +650,30 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             return 0u8
         }
 
-        // Start non-blocking Unix-socket IPC listener keyed by config entry path
-        let ipc_dir = osmund_shell.runtime.ipc_runtime_dir()
-        let sock_path = osmund_shell.runtime.ipc_socket_path_for(entry)
-        if opts.no_duplicate && (std.sys.Fs.exists(sock_path) ?? false) {
-            let probe: Option<str> = try osmund_shell.runtime.ipc_client_request(sock_path, "SHOW")
-            if probe is .Some(_) {
-                return 0u8
-            }
-        }
+        // A socket of its own: another shell's is never touched
+        let disp = osmund_shell.instance.display()
+        if opts.no_duplicate && osmund_shell.instance.find(entry, disp, false).len() > 0u64 { return 0u8 }
+        let pid = std.sys.Process.pid()
+        let sock_path = std.path.join(osmund_shell.instance.runtime_dir(), osmund_shell.instance.socket_name(entry, disp, pid))
+        rt.instance_info = "Instance $pid:\n  Process ID: $pid\n  Config path: $entry\n  Display connection: wayland/$disp"
+        osmund_shell.instance.sweep()
         let ipc_fd_opt: Option<std.os.Fd> = try {
-            std.sys.Fs.make_dir_all(ipc_dir)?
-            if std.sys.Fs.exists(sock_path) ?? false {
-                try { std.sys.Fs.remove(sock_path)? } catch { _ => {} }
-            }
-            let lfd = std.sys.Unix.listen(sock_path, 16i32)?
+            std.sys.Fs.make_dir_all(osmund_shell.instance.runtime_dir())?
+            let lfd = std.sys.Unix.listen_with_mode(sock_path, 16i32, 0o600u32)?
             errdefer std.sys.Net.close_quiet(move lfd)
             std.sys.Net.set_nonblocking(lfd, true)?
-            let ptr_path = osmund_shell.runtime.ipc_default_pointer_path()
-            if entry.ends_with("/shell.qml") {
-                if std.sys.Fs.exists(ptr_path) ?? false {
-                    try { std.sys.Fs.remove(ptr_path)? } catch { _ => {} }
-                }
-                try { std.sys.write_text(ptr_path, sock_path)? } catch { _ => {} }
-            } else if !(std.sys.Fs.exists(ptr_path) ?? false) {
-                try { std.sys.write_text(ptr_path, sock_path)? } catch { _ => {} }
-            }
+            osmund_shell.instance.claim_default(sock_path, entry)
             Option.Some(move lfd)
         } catch {
-            _ => Option.None
+            e => {
+                std.sys.Stdio.eprintln("osmund-shell: no IPC, can't listen on $sock_path: $e")
+                Option.None
+            }
         }
         defer {
             if move ipc_fd_opt is .Some(lfd) {
                 std.sys.Net.close_quiet(move lfd)
+                try { std.sys.Fs.remove(sock_path)? } catch { _ => {} }
             }
         }
 
@@ -724,7 +753,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                     rt.sync_wayland_outputs(ctx)
                     rt.eng.layout_dirty = true
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
+                    rt.eng.key_modifiers = ev.a.to_i64()
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
+                    rt.eng.key_modifiers = 0i64
                 }
             }
             if direct_mode {
@@ -768,6 +799,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let woke = wake.take(now_ms)
             let look = now_ms >= last_watch_ms + rt.idle_ms
             let fresh = rt.has_new_work()
+            // The desktop shell that `default.path` named may have gone since
+            if look && ipc_fd_opt is .Some(_) { osmund_shell.instance.claim_default(sock_path, entry) }
             if look || fresh || (woke & osmund_shell.wake.FILES) != 0u32 {
                 let _ = rt.poll_file_views()
             }

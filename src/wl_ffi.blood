@@ -65,6 +65,10 @@ priv struct HostSurface {
     scale: i32
     img_id: u64
     rgba_buf: Vec<u8>
+    /// The host turned the last frame down; this is its text (the picture is uploaded already)
+    owed: bool
+    owed_runs: Vec<ui.engine.TextRun>
+    owed_bytes: Vec<u8>
 }
 
 pub struct OssCtx {
@@ -82,6 +86,48 @@ pub struct OssCtx {
     priv safe_right: i32
     priv safe_bottom: i32
     priv safe_left: i32
+    /// What to upload for a colour already multiplied by its alpha, at `alpha * 256 + colour`
+    priv upload_lut: Vec<u8>
+    /// How long to wait before offering turned-down frames again
+    priv owed_wait_ms: i32
+    /// When somebody last used the pointer or the keyboard here
+    priv last_input_ns: u64
+}
+
+priv fn srgb_decode(c: f64) -> f64 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn srgb_encode(l: f64) -> f64 {
+    if l <= 0.0031308 { l * 12.92 } else { 1.055 * l.pow(1.0 / 2.4) - 0.055 }
+}
+
+/// The GPU multiplies an image by its alpha in linear light, while the compositor (like Qt) blends
+/// the sRGB values. This is the colour that comes out of the GPU as the frame has it.
+priv fn build_upload_lut() -> Vec<u8> {
+    let dec: Vec<f64> = Vec.with_capacity(256u64)
+    for i in 0..256u64 { dec.push(srgb_decode(i.to_f64() / 255.0)) }
+    let enc: Vec<u8> = Vec.with_capacity(8193u64)
+    for i in 0..8193u64 { enc.push((srgb_encode(i.to_f64() / 8192.0) * 255.0 + 0.5).to_i64().to_u8()) }
+    let lut: Vec<u8> = Vec.filled(65536u64, 0u8)
+    for a in 1..256u64 {
+        let up = 8192.0 * 255.0 / a.to_f64()
+        for c in 0..256u64 {
+            lut[a * 256u64 + c] = enc[std.num.min((dec[c] * up + 0.5).to_i64(), 8192i64).to_u64()]
+        }
+    }
+    lut
+}
+
+test "upload colours survive the GPU's linear alpha" {
+    let lut = build_upload_lut()
+    for a in [40u64, 120u64, 158u64, 194u64, 255u64] {
+        for c in [0u64, 9u64, a / 2u64, a] {
+            let l = srgb_decode(lut[a * 256u64 + c].to_f64() / 255.0) * a.to_f64() / 255.0
+            let got = srgb_encode(l) * 255.0
+            assert got > c.to_f64() - 1.5 && got < c.to_f64() + 1.5
+        }
+    }
 }
 
 pub fn empty_event() -> OssEvent {
@@ -135,6 +181,9 @@ pub fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> {
         safe_right: 0i32
         safe_bottom: 0i32
         safe_left: 0i32
+        upload_lut: if headless != 0u32 { Vec.new() } else { build_upload_lut() }
+        owed_wait_ms: 8i32
+        last_input_ns: 0u64
     })
 }
 
@@ -254,6 +303,9 @@ pub fn create_layer_surface(
         scale: scale
         img_id: id.to_u64()
         rgba_buf: Vec.new()
+        owed: false
+        owed_runs: Vec.new()
+        owed_bytes: Vec.new()
     })
     id
 }
@@ -283,6 +335,9 @@ pub fn create_toplevel_surface(
         scale: 1i32
         img_id: id.to_u64()
         rgba_buf: Vec.new()
+        owed: false
+        owed_runs: Vec.new()
+        owed_bytes: Vec.new()
     })
     id
 }
@@ -378,6 +433,42 @@ pub fn commit_frame(
     commit_frame_with_text(pixels, no_runs, no_bytes, mut ctx, surface_id, width, height, dmg_x, dmg_y, dmg_w, dmg_h)
 }
 
+/// Shows a surface's uploaded picture and its text. The host turns a frame down while the compositor
+/// hasn't answered the one before, or has the surface hidden; it is not kept anywhere then.
+priv fn present_surface(text_runs: [ui.engine.TextRun], text_bytes: [u8], mut ctx: OssCtx, i: u64) -> bool needs { ui.WindowHost } {
+    let host_h = ctx.surfaces[i].host
+    // Always map the uploaded framebuffer 1:1 to the layer surface's exact logical bounds
+    // so fractional HiDPI (1.25x, 1.5x, 2x) spans 100% edge-to-edge without cutoff!
+    let log_w = std.num.max(ctx.surfaces[i].width, 1i32).to_f32()
+    let log_h = std.num.max(ctx.surfaces[i].height, 1i32).to_f32()
+    let r = ui.Rect.new(0.0f32, 0.0f32, log_w, log_h)
+    let imgs: [ui.engine.ImageInst; 1] = [ui.engine.image_inst(r, r, ui.ImageId { raw: ctx.surfaces[i].img_id.to_u32() }, 0u32, 1.0f32)]
+    let no_q: [ui.engine.QuadInst] = []
+    let no_t: [ui.engine.TriInst] = []
+    let no_ic: [ui.engine.IconRun] = []
+    let no_s: [ui.engine.StrokeInst] = []
+    let no_c: [ui.engine.ClipRect] = []
+    ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, text_runs, text_bytes, no_s, imgs, no_c, 0u64, 0u64) != 0u64
+}
+
+/// Offers turned-down frames again, less and less often while they keep being refused.
+priv fn present_owed(mut ctx: OssCtx) needs { ui.WindowHost } {
+    let any = false
+    for i in 0..ctx.surfaces.len() {
+        if !ctx.surfaces[i].owed || ctx.surfaces[i].host == 0u64 { continue }
+        let runs = std.mem.replace(mut ctx.surfaces[i].owed_runs, Vec.new())
+        let bytes = std.mem.replace(mut ctx.surfaces[i].owed_bytes, Vec.new())
+        if present_surface(runs, bytes, mut ctx, i) {
+            ctx.surfaces[i].owed = false
+        } else {
+            ctx.surfaces[i].owed_runs = move runs
+            ctx.surfaces[i].owed_bytes = move bytes
+            any = true
+        }
+    }
+    ctx.owed_wait_ms = if any { std.num.min(ctx.owed_wait_ms * 2i32, 250i32) } else { 8i32 }
+}
+
 pub fn commit_frame_with_text(
     pixels: [u32],
     text_runs: [ui.engine.TextRun],
@@ -412,6 +503,12 @@ pub fn commit_frame_with_text(
                     ctx.surfaces[i].rgba_buf[off + 1u64] = 0u8
                     ctx.surfaces[i].rgba_buf[off + 2u64] = 0u8
                     ctx.surfaces[i].rgba_buf[off + 3u64] = 0u8
+                } else if a < 255u8 {
+                    let row = a.to_u64() * 256u64
+                    ctx.surfaces[i].rgba_buf[off] = ctx.upload_lut[row + ((px >> 16u32) & 0xFFu32).to_u64()]
+                    ctx.surfaces[i].rgba_buf[off + 1u64] = ctx.upload_lut[row + ((px >> 8u32) & 0xFFu32).to_u64()]
+                    ctx.surfaces[i].rgba_buf[off + 2u64] = ctx.upload_lut[row + (px & 0xFFu32).to_u64()]
+                    ctx.surfaces[i].rgba_buf[off + 3u64] = a
                 } else {
                     ctx.surfaces[i].rgba_buf[off] = ((px >> 16u32) & 0xFFu32).to_u8()
                     ctx.surfaces[i].rgba_buf[off + 1u64] = ((px >> 8u32) & 0xFFu32).to_u8()
@@ -420,18 +517,14 @@ pub fn commit_frame_with_text(
                 }
             }
             let _ = ui.WindowHost.image(host_h, ctx.surfaces[i].img_id, ctx.surfaces[i].rgba_buf, width.to_u64(), height.to_u64())
-            // Always map the uploaded framebuffer 1:1 to the layer surface's exact logical bounds
-            // so fractional HiDPI (1.25x, 1.5x, 2x) spans 100% edge-to-edge without cutoff!
-            let log_w = std.num.max(ctx.surfaces[i].width, 1i32).to_f32()
-            let log_h = std.num.max(ctx.surfaces[i].height, 1i32).to_f32()
-            let r = ui.Rect.new(0.0f32, 0.0f32, log_w, log_h)
-            let imgs: [ui.engine.ImageInst; 1] = [ui.engine.image_inst(r, r, ui.ImageId { raw: ctx.surfaces[i].img_id.to_u32() }, 0u32, 1.0f32)]
-            let no_q: [ui.engine.QuadInst] = []
-            let no_t: [ui.engine.TriInst] = []
-            let no_ic: [ui.engine.IconRun] = []
-            let no_s: [ui.engine.StrokeInst] = []
-            let no_c: [ui.engine.ClipRect] = []
-            let _ = ui.WindowHost.present_frame(host_h, no_q, no_t, no_ic, text_runs, text_bytes, no_s, imgs, no_c, 0u64, 0u64)
+            if present_surface(text_runs, text_bytes, mut ctx, i) {
+                ctx.surfaces[i].owed = false
+            } else {
+                ctx.surfaces[i].owed = true
+                ctx.surfaces[i].owed_runs = text_runs.to_vec()
+                ctx.surfaces[i].owed_bytes = text_bytes.to_vec()
+                ctx.owed_wait_ms = 8i32
+            }
             return 0i32
         }
     }
@@ -444,9 +537,79 @@ pub fn fd(_ctx: OssCtx) -> i32 {
 
 pub fn before_sleep(ctx: OssCtx, timeout_ms: i32) -> i32 {
     if !ctx.headless && ctx.surfaces.len() > 0u64 {
-        return std.num.min(timeout_ms, 250i32)
+        for i in 0..ctx.surfaces.len() {
+            if ctx.surfaces[i].owed { return std.num.min(timeout_ms, ctx.owed_wait_ms) }
+        }
+        // The host has no descriptor to sleep on. Look often while someone is using the shell, seldom otherwise
+        let quiet = std.perf.now_ns() - ctx.last_input_ns > 2_000_000_000u64
+        return std.num.min(timeout_ms, if quiet { 250i32 } else { 16i32 })
     }
     timeout_ms
+}
+
+/// The host's button number as Linux's button code.
+priv fn evdev_button(n: u32) -> u32 {
+    match n { 1u32 => 0x111u32, 2u32 => 0x112u32, _ => 0x110u32 }
+}
+
+/// Scroll as Wayland's axis has it: down is positive and a wheel's notch is 15.
+/// The host turns the sign round and makes a wheel's step 2.4 times as long, but not a touchpad's.
+priv fn axis_from_host(b: i32) -> i32 {
+    for step in [15i32, 10i32] {
+        let notch = step * 384i32 / 10i32
+        if b != 0i32 && b % notch == 0i32 { return -(b / notch) * 15i32 }
+    }
+    let d = -(b / 16i32)
+    if d == 0i32 && b != 0i32 { if b > 0i32 { -1i32 } else { 1i32 } } else { d }
+}
+
+/// Qt's modifier flags. The host puts Ctrl where a Mac has Cmd, and Super where it has Ctrl.
+priv fn qt_modifiers(mods: u32) -> i32 {
+    let m: i32 = 0i32
+    if (mods & 1u32) != 0u32 { m = m | 0x04000000i32 }
+    if (mods & 2u32) != 0u32 { m = m | 0x02000000i32 }
+    if (mods & 4u32) != 0u32 { m = m | 0x08000000i32 }
+    if (mods & 8u32) != 0u32 { m = m | 0x10000000i32 }
+    m
+}
+
+/// A named key's X11 keysym, and the character it types (0 for none).
+priv fn keysym_from_host(code: i32, mods: u32) -> (u32, u32) {
+    if code >= ui.engine.HOST_KEY_F1 && code <= ui.engine.HOST_KEY_F12 {
+        return (0xFFBEu32 + (code - ui.engine.HOST_KEY_F1).to_u32(), 0u32)
+    }
+    let sym: u32 = match code {
+        9i32 => if (mods & 2u32) != 0u32 { 0xFE20u32 } else { 0xFF09u32 }
+        13i32 => 0xFF0Du32
+        27i32 => 0xFF1Bu32
+        127i32 => 0xFF08u32
+        63232i32 => 0xFF52u32
+        63233i32 => 0xFF54u32
+        63234i32 => 0xFF51u32
+        63235i32 => 0xFF53u32
+        63271i32 => 0xFF63u32
+        63272i32 => 0xFFFFu32
+        63273i32 => 0xFF50u32
+        63275i32 => 0xFF57u32
+        63276i32 => 0xFF55u32
+        63277i32 => 0xFF56u32
+        _ => std.num.max(code, 0i32).to_u32()
+    }
+    (sym, if code == 32i32 && (mods & 13u32) == 0u32 { 32u32 } else { 0u32 })
+}
+
+test "the host's keys, buttons and scroll reach QML as Wayland's do" {
+    assert evdev_button(0u32) == 0x110u32 && evdev_button(1u32) == 0x111u32 && evdev_button(2u32) == 0x112u32
+    assert axis_from_host(-576i32) == 15i32   // a notch down: 15 * 2.4 * 16, turned round
+    assert axis_from_host(576i32) == -15i32
+    assert axis_from_host(-384i32) == 15i32   // compositors with steps of 10
+    assert axis_from_host(-48i32) == 3i32     // a touchpad
+    assert keysym_from_host(27i32, 0u32).0 == 0xFF1Bu32
+    assert keysym_from_host(9i32, 2u32).0 == 0xFE20u32
+    assert keysym_from_host(63233i32, 0u32).0 == 0xFF54u32
+    assert keysym_from_host(32i32, 0u32).1 == 32u32
+    assert keysym_from_host(97i32, 1u32).1 == 0u32
+    assert qt_modifiers(3u32) == 0x06000000i32
 }
 
 pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
@@ -460,17 +623,20 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
         for k in 0..lim {
             let e = ctx.host_ev_buf[k]
             let t_ms = e.t_ns / 1_000_000u64
+            // The host gives points as sixteenths; this side works in whole ones
+            if e.kind >= ui.engine.EV_MOVE && e.kind <= ui.engine.EV_TEXT { ctx.last_input_ns = std.perf.now_ns() }
+            let px = e.a >> 4i32
+            let py = e.b >> 4i32
             if e.kind == ui.engine.EV_MOVE {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_MOTION, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
-            } else if e.kind == ui.engine.EV_DOWN {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x110u32, u1: 1u32, time_ms: t_ms })
-            } else if e.kind == ui.engine.EV_UP {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x110u32, u1: 0u32, time_ms: t_ms })
-            } else if e.kind == ui.engine.EV_MENU {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 1u32, time_ms: t_ms })
-                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: e.a, b: e.b, u0: 0x111u32, u1: 0u32, time_ms: t_ms })
+                // The pointer leaving is a move to -1, -1
+                let kind = if e.a < 0i32 && e.b < 0i32 { EVT_POINTER_LEAVE } else { EVT_POINTER_MOTION }
+                ctx.events.push(OssEvent { kind: kind, surface_id: sid, a: px, b: py, u0: 0u32, u1: 0u32, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_DOWN || e.kind == ui.engine.EV_UP {
+                let btn = evdev_button((e.mods & ui.engine.BUTTON_MASK) >> ui.engine.BUTTON_SHIFT)
+                let down = if e.kind == ui.engine.EV_DOWN { 1u32 } else { 0u32 }
+                ctx.events.push(OssEvent { kind: EVT_POINTER_BUTTON, surface_id: sid, a: px, b: py, u0: btn, u1: down, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_SCROLL {
-                ctx.events.push(OssEvent { kind: EVT_POINTER_AXIS, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
+                ctx.events.push(OssEvent { kind: EVT_POINTER_AXIS, surface_id: sid, a: 0i32, b: axis_from_host(e.b), u0: 0u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_RESIZE && e.a >= 16i32 && e.b >= 16i32 {
                 // ui.WindowHost encodes EV_RESIZE dimensions in 1/16th of a logical point (w * 16, h * 16)
                 let rw = e.a / 16i32
@@ -492,11 +658,10 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
                     }
                 }
             } else if e.kind == ui.engine.EV_KEY {
-                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 1i32, b: 1i32, u0: e.a.to_u32(), u1: e.b.to_u32(), time_ms: t_ms })
-            } else if e.kind == ui.engine.EV_KEY_UP {
-                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 0i32, b: 0i32, u0: e.a.to_u32(), u1: e.b.to_u32(), time_ms: t_ms })
-            } else if e.kind == ui.engine.EV_TEXT {
-                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: 1i32, b: 1i32, u0: e.a.to_u32(), u1: e.a.to_u32(), time_ms: t_ms })
+                let (sym, ch) = keysym_from_host(e.a, e.mods)
+                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: qt_modifiers(e.mods), b: 1i32, u0: sym, u1: ch, time_ms: t_ms })
+            } else if e.kind == ui.engine.EV_TEXT && e.b > 0i32 {
+                ctx.events.push(OssEvent { kind: EVT_KEY, surface_id: sid, a: qt_modifiers(e.mods), b: 1i32, u0: e.b.to_u32(), u1: e.b.to_u32(), time_ms: t_ms })
             } else if e.kind == ui.engine.EV_RESIZE {
                 ctx.events.push(OssEvent { kind: EVT_CONFIGURE, surface_id: sid, a: e.a, b: e.b, u0: 0u32, u1: 0u32, time_ms: t_ms })
             } else if e.kind == ui.engine.EV_QUIT {
@@ -504,6 +669,7 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost } {
             }
         }
     }
+    present_owed(mut ctx)
     0i32
 }
 

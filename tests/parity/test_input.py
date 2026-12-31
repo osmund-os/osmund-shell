@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""A real pointer and keyboard, through a compositor nobody sees: what QML gets, as Quickshell gives it.
+
+Needs osmund-wm (headless backend), wlrctl, wtype and grim, and a GPU driver; skips without them. `--headless`
+has no input at all, so nothing else here notices a click that lands in the wrong place.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+OSMUND_BIN = os.path.join(REPO_ROOT, "build", "osmund-shell")
+
+QML = """import Quickshell
+import Quickshell.Io
+import Quickshell.Wayland
+import QtQuick
+ShellRoot { id: root
+  property string log: ""
+  function note(t) { root.log = root.log + t + ";"; }
+  PanelWindow { anchors { top: true; left: true; right: true } implicitHeight: 40; color: "#203040"
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
+    Item { focus: true; anchors.fill: parent
+      Keys.onPressed: e => { root.note("k" + e.key.toString(16) + "/" + (e.modifiers & 0x1e000000).toString(16)); e.accepted = true; } }
+    Rectangle { x: 600; y: 5; width: 60; height: 30; color: "#406080"
+      MouseArea { anchors.fill: parent; hoverEnabled: true; acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+        onEntered: root.note("in"); onExited: root.note("out")
+        onClicked: m => root.note(({ [Qt.LeftButton]: "L", [Qt.RightButton]: "R", [Qt.MiddleButton]: "M" })[m.button] + Math.round(m.x) + "," + Math.round(m.y))
+        onWheel: w => root.note(w.angleDelta.y > 0 ? "up" : "down") } } }
+  PanelWindow { id: o; property bool open: false; visible: open; color: "transparent"
+    anchors { top: true; bottom: true; left: true; right: true }
+    WlrLayershell.layer: WlrLayer.Overlay; exclusionMode: ExclusionMode.Ignore
+    Rectangle { width: Math.min(640, o.width - 40); height: 100; x: Math.round((o.width - width) / 2); y: Math.round(o.height * 0.4); color: "#c8102e"
+      Behavior on x { NumberAnimation { duration: 120 } }
+      Behavior on y { NumberAnimation { duration: 120 } }
+      Behavior on width { NumberAnimation { duration: 120 } } } }
+  IpcHandler { target: "t"; function overlay(on: bool): void { o.open = on; }
+    function take(): string { const l = root.log; root.log = ""; return l; } } }
+"""
+
+KEYS = [0x1000000, *map(ord, "1234567890-="), 0x1000003, 0x1000001, *map(ord, "QWERTYUIOP[]"), 0x1000004]
+STEPS = [
+    (["wlrctl", "pointer", "move", "620", "15"], "in;"),
+    (["wlrctl", "pointer", "click", "left"], "L20,10;"),
+    (["wlrctl", "pointer", "click", "right"], "R20,10;"),
+    (["wlrctl", "pointer", "click", "middle"], "M20,10;"),
+    (["wlrctl", "pointer", "move", "0", "300"], "out;"),
+    # osmund-wm keeps its own keymap, so wtype's nth new character arrives as the nth key of the keyboard:
+    # Escape, the digits, - and =, Backspace, Tab, the row from q to ], Enter
+    (["wtype", "abcdefghijklmnopqrstuvwxyzAB"], "".join(f"k{k:x}/0;" for k in KEYS)),
+]
+
+
+def show_overlay(prog, qml, env, on):
+    subprocess.run([prog, "-p", qml, "ipc", "call", "t", "overlay", on], env=env, check=True, capture_output=True, timeout=20)
+
+
+def red_box(env):
+    """Where the card is on the screen: left, top, right, bottom."""
+    ppm = subprocess.run(["grim", "-t", "ppm", "-"], env=env, check=True, capture_output=True).stdout
+    size, px = ppm.split(b"\n", 3)[1], ppm.split(b"\n", 3)[3]
+    w, h = map(int, size.split())
+    red, rows = bytes((200, 16, 46)), []
+    for y in range(0, h):
+        row = px[y * w * 3:(y + 1) * w * 3]
+        first = row.find(red)
+        if first >= 0:
+            rows.append((y, first // 3, (row.rfind(red) + 3) // 3))
+    return (min(r[1] for r in rows), rows[0][0], max(r[2] for r in rows), rows[-1][0] + 1) if rows else None
+
+
+def run(prog=OSMUND_BIN):
+    missing = [t for t in ("osmund-wm", "wlrctl", "wtype", "grim") if not shutil.which(t)]
+    if missing:
+        print("SKIP: real input needs", ", ".join(missing))
+        return
+    with tempfile.TemporaryDirectory(prefix="osi", dir="/tmp") as tmp:
+        os.chmod(tmp, 0o700)
+        gone = ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
+        env = {k: v for k, v in os.environ.items() if k not in gone}
+        env.update(XDG_RUNTIME_DIR=tmp, HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CACHE_HOME=tmp, XDG_STATE_HOME=tmp, QT_QPA_PLATFORM="wayland")
+        qml = os.path.join(tmp, "input.qml")
+        with open(qml, "w") as f:
+            f.write(QML)
+        quiet = dict(stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        up = [subprocess.Popen(["osmund-wm", "--backend", "headless"], env=env, **quiet)]
+
+        def take():
+            return subprocess.run([prog, "-p", qml, "ipc", "call", "t", "take"], env=env, capture_output=True, text=True, timeout=20)
+
+        def wait_for(want, what):
+            got, end = "", time.time() + 10
+            while time.time() < end:
+                r = take()
+                got += r.stdout.strip() if r.returncode == 0 else ""
+                if got == want:
+                    return
+                time.sleep(0.1)
+            raise AssertionError(f"{what}: wanted {want!r}, got {got!r}")
+
+        try:
+            for _ in range(100):
+                if os.path.exists(os.path.join(tmp, "wayland-0")):
+                    break
+                time.sleep(0.1)
+            env["WAYLAND_DISPLAY"] = "wayland-0"
+            up.append(subprocess.Popen([prog, "-p", qml], env=env, **quiet))
+            for _ in range(200):
+                if take().returncode == 0:
+                    break
+                time.sleep(0.1)
+            time.sleep(1.5)  # the first frame maps the bar
+            subprocess.run(["wlrctl", "pointer", "move", "-5000", "-5000"], env=env, check=True)
+            time.sleep(0.5)
+            take()
+            for cmd, want in STEPS:
+                subprocess.run(cmd, env=env, check=True)
+                wait_for(want, " ".join(cmd))
+            # The last frame of an animation is the one the compositor turns down most easily
+            # (Not with Quickshell: osmund-wm's stray wl_callback event ends its connection when an overlay closes)
+            for _ in range(5 if prog == OSMUND_BIN else 0):
+                show_overlay(prog, qml, env, "true")
+                end = time.time() + 15
+                while red_box(env) != (640, 432, 1280, 532):
+                    assert time.time() < end, f"the card stayed at {red_box(env)}"
+                    time.sleep(0.1)
+                show_overlay(prog, qml, env, "false")
+                while red_box(env):
+                    assert time.time() < end + 15, "the overlay stayed up"
+        finally:
+            for p in reversed(up):
+                p.kill()
+                p.wait()
+    print(f"PASS: real pointer and keyboard input reaches QML, and animations end where they should ({len(STEPS)} steps, {os.path.basename(prog)})")
+
+
+if __name__ == "__main__":
+    run(*sys.argv[1:])

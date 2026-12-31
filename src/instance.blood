@@ -1,0 +1,186 @@
+/// OSmund Shell — finding and telling apart running shells.
+///
+/// Every shell listens on a socket of its own, `inst-<config>-<display>-<pid>.sock`, so a second one
+/// (another display, a nested compositor, a restart that overlaps) can't take over or remove the
+/// first one's. A client looks for its config on its own display, as Quickshell's `qs` does.
+namespace osmund_shell.instance
+
+priv fn hash_str(s: str) -> str {
+    let bytes: [u8] = s
+    let h: u64 = 14695981039346656037u64
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64) }
+    "$h"
+}
+
+/// The last part of a path.
+pub fn leaf(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1u64].clone()
+}
+
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp", "osmund-shell")
+}
+
+pub fn pointer_path() -> str needs { std.sys.Env } {
+    std.path.join(runtime_dir(), "default.path")
+}
+
+pub fn display() -> str needs { std.sys.Env } {
+    std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
+}
+
+/// The same file under any name (relative, through a link) is the same config.
+priv fn config_key(entry: str) -> str needs { std.sys.Fs } {
+    let full: Option<str> = try std.sys.Fs.resolve(entry)
+    hash_str(full ?? entry.clone())
+}
+
+pub fn socket_name(entry: str, disp: str, pid: u32) -> str needs { std.sys.Fs } {
+    "inst-${config_key(entry)}-${hash_str(disp)}-${pid}.sock"
+}
+
+/// The process a socket's name belongs to; none for the names older versions used.
+pub fn pid_of(name: str) -> Option<u64> {
+    if !name.starts_with("inst-") || !name.ends_with(".sock") { return .None }
+    let parts = name.split("-")
+    if parts.len() != 4u64 { return .None }
+    let tail = parts[3u64]
+    let pid: Option<u64> = try std.num.parse_u64(tail[0u64..tail.len() - 5u64])
+    pid
+}
+
+/// Whether the shell behind this socket still runs.
+pub fn is_live(sock: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if !(std.sys.Fs.exists(sock) ?? false) { return false }
+    if pid_of(osmund_shell.instance.leaf(sock)) is .Some(pid) && (std.sys.Fs.exists("/proc/self") ?? false) {
+        if !(std.sys.Fs.exists("/proc/$pid") ?? false) { return false }
+    }
+    try {
+        let fd = std.sys.Unix.connect(sock)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch { _ => false }
+}
+
+/// Sockets of running shells, newest first: of one config (any when empty) and one display (any when
+/// `any_display`, or when the caller has no display itself).
+pub fn find(entry: str, disp: str, any_display: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let dir = runtime_dir()
+    let out: Vec<str> = Vec.new()
+    let times: Vec<i64> = Vec.new()
+    let want_cfg = if entry.is_empty() { "" } else { config_key(entry) }
+    let want_disp = if any_display || disp.is_empty() { "" } else { hash_str(disp) }
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return out }
+    for ent in entries {
+        if !(pid_of(ent.name) is .Some(_)) { continue }
+        let parts = ent.name.split("-")
+        if !want_cfg.is_empty() && parts[1u64] != want_cfg { continue }
+        if !want_disp.is_empty() && parts[2u64] != want_disp { continue }
+        let sock = std.path.join(dir, ent.name)
+        if !is_live(sock) { continue }
+        let st: Option<std.sys.Stat> = try std.sys.Fs.stat(sock)
+        let when = if st is .Some(s) { s.modified.ns } else { 0i64 }
+        let at = times.len()
+        for k in 0..times.len() { if times[k] < when { at = k; break } }
+        let _ = try times.insert(at, when)
+        let _ = try out.insert(at, move sock)
+    }
+    out
+}
+
+/// Clears away sockets nobody listens on any more (a killed shell can't remove its own).
+pub fn sweep() needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let dir = runtime_dir()
+    let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let .Some(entries) = listed else { return }
+    for ent in entries {
+        if !ent.name.starts_with("inst-") || !ent.name.ends_with(".sock") { continue }
+        let sock = std.path.join(dir, ent.name)
+        if !is_live(sock) { try { std.sys.Fs.remove(sock)? } catch { _ => {} } }
+    }
+}
+
+/// `default.path` tells tools outside this repo which shell to talk to. It goes to a desktop shell
+/// (`shell.qml`), and stays with the one that has it for as long as that one runs.
+pub fn claim_default(sock: str, entry: str) needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let ptr = pointer_path()
+    let now: Option<str> = try std.sys.Fs.read_text(ptr)
+    if now is .Some(t) {
+        let cur = t.trim()
+        if cur == sock || is_live(cur) { return }
+    }
+    if !entry.ends_with("/shell.qml") && now is .Some(_) { return }
+    let tmp = "${sock}.path"
+    try {
+        std.sys.write_text(tmp, sock)?
+        std.sys.Fs.rename(tmp, ptr)?
+    } catch { _ => {} }
+}
+
+/// Arguments travel between tabs on one line, so tabs, newlines and backslashes in them are escaped.
+pub fn escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+pub fn unescape(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let src: [u8] = s
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        if src[i] == 92u8 && i + 1u64 < src.len() {
+            i += 1u64
+            b.push_byte(match src[i] { 116u8 => 9u8, 110u8 => 10u8, 114u8 => 13u8, other => other })
+        } else {
+            b.push_byte(src[i])
+        }
+        i += 1u64
+    }
+    b.to_str() ?? s.clone()
+}
+
+/// The name this program was started by: `qs` and `quickshell` are links to it.
+pub fn called_as_quickshell() -> bool needs { std.sys.Env } {
+    if std.sys.Env.arg0_bytes() is .Some(b) {
+        let base = osmund_shell.instance.leaf(b.to_str() ?? "")
+        return base == "qs" || base == "quickshell"
+    }
+    false
+}
+
+/// The Qt Quickshell to hand a `qs` command to when no OSmund Shell runs for it.
+pub fn real_quickshell() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let me: Option<str> = try std.sys.Fs.resolve("/proc/self/exe")
+    let me_s = me ?? ""
+    let asked = std.sys.Env.var("OSMUND_QS_FALLBACK") ?? ""
+    for cand in [asked, "/usr/bin/quickshell", "/usr/local/bin/quickshell"] {
+        if cand.is_empty() || !(std.sys.Fs.exists(cand) ?? false) { continue }
+        let full: Option<str> = try std.sys.Fs.resolve(cand)
+        let full_s = full ?? ""
+        if !full_s.is_empty() && full_s != me_s && osmund_shell.instance.leaf(full_s) != "osmund-shell" { return .Some(full_s) }
+    }
+    .None
+}
+
+test "each shell has its own socket name, by config, display and process" {
+    provide { std.sys.Host } {
+        let a = socket_name("/x/shell.qml", "wayland-1", 10u32)
+        assert a == socket_name("/x/shell.qml", "wayland-1", 10u32)
+        assert a != socket_name("/x/shell.qml", "wayland-2", 10u32)
+        assert a != socket_name("/x/center.qml", "wayland-1", 10u32)
+        assert a != socket_name("/x/shell.qml", "wayland-1", 11u32)
+        assert pid_of(a) is .Some(p) && p == 10u64
+        assert pid_of("inst-123.sock") is .None
+        assert pid_of("default.path") is .None
+    }
+}
+
+test "IPC arguments survive the trip" {
+    for s in ["", "plain", " spaces ", "a\tb\nc\r", "back\\slash \\t \\n", "{\"a\":\"x\\ny\"}"] {
+        assert unescape(escape(s)) == s
+        assert !escape(s).contains("\t")
+        assert !escape(s).contains("\n")
+    }
+}

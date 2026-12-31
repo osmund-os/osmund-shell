@@ -78,6 +78,10 @@ pub struct ShellRuntime {
     pub ipc_socket_path: str
     pub running: bool
     pub enable_processes: bool
+    /// The request just answered prints nothing
+    pub ipc_silent: bool
+    /// What `list` says about this shell
+    pub instance_info: str
     pub ai_mcp_enabled: bool
     pub ai_model_name: str
     pub parse_us: u64
@@ -130,6 +134,8 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         running: true
         enable_processes: false
         ai_mcp_enabled: false
+        ipc_silent: false
+        instance_info: ""
         ai_model_name: ""
         parse_us: 0u64
         bind_us: 0u64
@@ -1651,33 +1657,8 @@ pub fn ShellRuntime.present_wayland(
 // Unix-Domain Socket IPC Server & Client (`osmund-shell ipc call ...`)
 // =========================================================================
 
-pub fn ipc_runtime_dir() -> str needs { std.sys.Env } {
-    let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
-    std.path.join(xdg, "osmund-shell")
-}
-
-pub fn ipc_default_socket_path() -> str needs { std.sys.Env } {
-    std.path.join(ipc_runtime_dir(), "default.sock")
-}
-
-/// Computes a deterministic per-config IPC socket path so concurrent instances
-/// (`shell.qml`, `center.qml`, `security-center.qml`, `setup-gui.qml`, `spacedock/shell.qml`)
-/// never collide on a single socket.
-pub fn ipc_socket_path_for(entry_path: str) -> str needs { std.sys.Env } {
-    if entry_path.is_empty() {
-        return ipc_default_socket_path()
-    }
-    let bytes: [u8] = entry_path
-    let h: u64 = 14695981039346656037u64
-    for b in bytes {
-        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
-    }
-    std.path.join(ipc_runtime_dir(), "inst-${h}.sock")
-}
-
-pub fn ipc_default_pointer_path() -> str needs { std.sys.Env } {
-    std.path.join(ipc_runtime_dir(), "default.path")
-}
+/// The longest request or answer; `ui describe` and a clipboard's worth of text are long
+const IPC_MAX_BYTES: u64 = 16_777_216u64
 
 /// Sends a single IPC request line to a running `osmund-shell` instance over Unix socket.
 pub fn ipc_client_request(sock_path: str, req_line: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
@@ -1687,15 +1668,38 @@ pub fn ipc_client_request(sock_path: str, req_line: str) -> str needs { std.sys.
     let bytes: [u8] = payload
     std.sys.Net.send(fd, bytes)?
     let resp = std.bytes.Bytes.with_capacity(512u64)
-    while resp.len() < 65536u64 {
-        let got = std.sys.Net.recv_upto(fd, mut resp, 65536u64 - resp.len())?
+    while resp.len() < IPC_MAX_BYTES {
+        let got = std.sys.Net.recv_upto(fd, mut resp, std.num.min(65536u64, IPC_MAX_BYTES - resp.len()))?
         if got == 0u64 { break }
     }
     resp.to_str()?
 }
 
+/// Requests from this program's own `ipc` commands, answered the way Quickshell's `qs` prints them.
+priv fn ShellRuntime.handle_qs_line(mut rt: ShellRuntime, line: str) -> str {
+    let parts = line.split("\t")
+    let args: Vec<str> = Vec.new()
+    for k in 1..parts.len() { args.push(osmund_shell.instance.unescape(parts[k])) }
+    let op = parts[0u64]
+    if op == "QS_SHOW" { return rt.eng.qs_show() }
+    if op == "QS_PROP" && args.len() == 2u64 { return rt.eng.qs_prop(args[0u64], args[1u64]) }
+    if op == "QS_CALL" && args.len() >= 2u64 {
+        let rest: Vec<str> = Vec.new()
+        for k in 2..args.len() { rest.push(args[k].clone()) }
+        if rt.eng.qs_call(args[0u64], args[1u64], rest) is .Some(out) { return out }
+        rt.ipc_silent = true
+        return ""
+    }
+    if op == "QS_INFO" { return rt.instance_info.clone() }
+    "ERR unknown op: $op"
+}
+
 /// Handles a raw IPC command string (`SHOW`, `CALL <target> <method> [arg ...]`, `LIST`, `KILL`).
 pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
+    if line.starts_with("QS_") {
+        let bare = if line.ends_with("\n") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+        return rt.handle_qs_line(bare)
+    }
     let trimmed = line.trim()
     let parts = trimmed.split("\t")
     if parts.len() == 0u64 { return "ERR empty" }
@@ -1790,7 +1794,14 @@ pub fn ShellRuntime.poll_ipc_listener(
             defer std.sys.Net.close_quiet(move client)
             let _ = try std.sys.Net.set_nonblocking(client, false)
             let req_buf = std.bytes.Bytes.with_capacity(256u64)
-            let n = std.sys.Net.recv_upto(client, mut req_buf, 8192u64)?
+            // A request ends with its line, however many reads that takes
+            let n: u64 = 0u64
+            while n < IPC_MAX_BYTES {
+                let got = std.sys.Net.recv_upto(client, mut req_buf, 65536u64)?
+                if got == 0u64 { break }
+                n += got
+                if req_buf.view_of()[n - 1u64] == 10u8 { break }
+            }
             if n > 0u64 {
                 let line = req_buf.to_str() ?? ""
                 let tr = line.trim()
@@ -1801,9 +1812,13 @@ pub fn ShellRuntime.poll_ipc_listener(
                 } else {
                     rt.handle_ipc_line(line)
                 }
-                let out = "${resp}\n"
-                let out_bytes: [u8] = out
-                std.sys.Net.send(client, out_bytes)?
+                let silent = rt.ipc_silent
+                rt.ipc_silent = false
+                if !silent {
+                    let out = "${resp}\n"
+                    let out_bytes: [u8] = out
+                    std.sys.Net.send(client, out_bytes)?
+                }
                 handled += 1u64
             }
         } catch {
@@ -2182,15 +2197,6 @@ test "runtime boots real OSmund shell.qml, hydrates Late.qml, and handles live I
         let reloaded = rt.poll_hot_reload()
         assert reloaded
         assert rt.hot_reload_count == 1u64
-
-        // Verify per-config IPC socket isolation between shell.qml and center.qml
-        let s_shell = ipc_socket_path_for("/usr/share/obuntu/quickshell/shell.qml")
-        let s_center = ipc_socket_path_for("/usr/share/obuntu/quickshell/center.qml")
-        let s_sec = ipc_socket_path_for("/usr/share/obuntu/quickshell/security-center.qml")
-        assert s_shell != s_center
-        assert s_shell != s_sec
-        assert s_center != s_sec
-        assert s_shell == ipc_socket_path_for("/usr/share/obuntu/quickshell/shell.qml")
     }
 }
 

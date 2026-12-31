@@ -209,9 +209,18 @@ pub fn create_layer_surface(
                 min_h_pt: 0.0
             }
         }
-        let win = ui.Window.open_layer(w.to_f32(), h.to_f32(), title, .Dark, mode, opts)
-        host_h = win.detach()
+        if std.os.target() is .Linux {
+            let win = ui.Window.open_layer(w.to_f32(), h.to_f32(), title, .Dark, mode, opts)
+            host_h = win.detach()
+        }
+        if host_h == 0u64 {
+            // Non-Wayland hosts (Windows Win32/D3D12, macOS AppKit/Metal): open native FloatingPanel / OverlayHud window
+            let win = ui.Window.open(w.to_f32(), h.to_f32(), title, .Dark, mode)
+            host_h = win.detach()
+        }
         if host_h != 0u64 {
+            let nf_spec: [u8] = "Symbols Nerd Font Mono"
+            let _ = ui.WindowHost.font(host_h, ui.FACE_USER.to_u64(), nf_spec, 400u64)
             let dm: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
             if ui.WindowHost.window_display(host_h, mut dm) != 0u64 {
                 let d = dm[0u64]

@@ -176,21 +176,33 @@ pub fn resolve_icon_path(name: str, fallback: str) -> str needs { std.sys.Fs, st
         return fallback.clone()
     }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let bases: [str; 14] = [
+    let bases: [str; 26] = [
         "$home/.local/share/icons/hicolor/scalable/apps",
         "$home/.local/share/icons/hicolor/128x128/apps",
         "$home/.local/share/icons/hicolor/256x256/apps",
+        "/usr/share/osmund/icons",
+        "/usr/share/obuntu/icons",
         "/usr/share/icons/hicolor/scalable/apps",
         "/usr/share/icons/hicolor/128x128/apps",
         "/usr/share/icons/hicolor/256x256/apps",
         "/usr/share/icons/hicolor/512x512/apps",
         "/usr/share/icons/hicolor/64x64/apps",
         "/usr/share/icons/hicolor/48x48/apps",
+        "/usr/share/icons/hicolor/32x32/apps",
+        "/usr/share/icons/Yaru/48x48/apps",
+        "/usr/share/icons/Yaru/scalable/apps",
+        "/usr/share/icons/Yaru/48x48/places",
+        "/usr/share/icons/Yaru/scalable/places",
+        "/usr/share/icons/Yaru/48x48/categories",
+        "/usr/share/icons/Papirus/48x48/apps",
+        "/usr/share/icons/Papirus/48x48/places",
         "/usr/share/icons/Adwaita/scalable/apps",
-        "/usr/share/pixmaps",
-        "/usr/share/icons/AdwaitaLegacy/48x48/legacy",
-        "/usr/share/icons/Adwaita/symbolic/legacy",
+        "/usr/share/icons/Adwaita/scalable/places",
+        "/usr/share/icons/Adwaita/symbolic/apps",
+        "/usr/share/icons/Adwaita/symbolic/places",
         "/usr/share/icons/Adwaita/symbolic/status",
+        "/usr/share/icons/AdwaitaLegacy/48x48/legacy",
+        "/usr/share/pixmaps",
     ]
     let exts: [str; 2] = [".svg", ".png"]
     for base in bases {

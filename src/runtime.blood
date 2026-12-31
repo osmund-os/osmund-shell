@@ -1568,7 +1568,20 @@ pub fn ShellRuntime.present_wayland(
                         let blen = text_bytes.len().to_u32() - off
                         let fam = rt.eng.nodes[pnid].font_family
                         let wt = rt.eng.nodes[pnid].font_weight
-                        let face: u8 = if fam.contains("Mono") || fam.contains("mono") || fam.contains("Code") || fam.contains("Nerd") {
+                        let has_pua = false
+                        let dbytes: [u8] = disp
+                        let dpos: u64 = 0u64
+                        while dpos < dbytes.len() {
+                            let (cp, nxt) = osmund_shell.font.decode_utf8_at(dbytes, dpos)
+                            dpos = nxt
+                            if (cp >= 0xE000u32 && cp <= 0xF8FFu32) || cp >= 0xF0000u32 {
+                                has_pua = true
+                                break
+                            }
+                        }
+                        let face: u8 = if has_pua || fam.contains("Nerd") || fam.contains("Symbols") {
+                            ui.FACE_USER
+                        } else if fam.contains("Mono") || fam.contains("mono") || fam.contains("Code") {
                             ui.FACE_MONO
                         } else if wt >= 650i32 {
                             ui.FACE_BOLD

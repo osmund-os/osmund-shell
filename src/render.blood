@@ -1217,6 +1217,47 @@ pub fn Renderer.render_frame_rich_scaled(
                     }
                 }
             }
+            .Shape => {
+                let up = n.parent.to_u64()
+                if cw <= 0i32 || ch <= 0i32 || (up < nodes.len() && nodes[up].kind == .Shape) { continue }
+                let sw = std.num.min(cw, 2048i32)
+                let sh = std.num.min(ch, 2048i32)
+                let c2d = osmund_shell.canvas.Canvas2D.new(sw, sh)
+                c2d.sx = s.to_f64()
+                c2d.sy = s.to_f64()
+                for ci in 0..n.children.len() {
+                    let ti = n.children[ci].to_u64()
+                    if ti < nodes.len() && nodes[ti].kind == .Transform { c2d.sx *= nodes[ti].scale_x; c2d.sy *= nodes[ti].scale_y }
+                }
+                if !n.svg_path.is_empty() { draw_shape_path(mut c2d, n, n.svg_path, op_f) }
+                for ci in 0..n.children.len() {
+                    let pi = n.children[ci].to_u64()
+                    if pi >= nodes.len() || nodes[pi].kind != .Shape || !nodes[pi].alive { continue }
+                    if !nodes[pi].svg_path.is_empty() { draw_shape_path(mut c2d, nodes[pi], nodes[pi].svg_path, op_f) }
+                    for gi in 0..nodes[pi].children.len() {
+                        let g = nodes[pi].children[gi].to_u64()
+                        if g < nodes.len() && nodes[g].alive && !nodes[g].svg_path.is_empty() {
+                            draw_shape_path(mut c2d, nodes[pi], nodes[g].svg_path, op_f)
+                        }
+                    }
+                }
+                let w_u = r.width.to_u64()
+                let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
+                let y0 = std.num.max(std.num.max(ly, 0i32), eff_clip.y)
+                let x1 = std.num.min(std.num.min(lx + sw, r.width), eff_clip.x + eff_clip.w)
+                let y1 = std.num.min(std.num.min(ly + sh, r.height), eff_clip.y + eff_clip.h)
+                for py in y0..y1 {
+                    let sy = (py - ly).to_u64() * sw.to_u64()
+                    let dy = py.to_u64() * w_u
+                    for px in x0..x1 {
+                        let sp = c2d.pixels[sy + (px - lx).to_u64()]
+                        let sa = (sp >> 24u32) & 0xFFu32
+                        if sa == 0u32 { continue }
+                        r.fb[dy + px.to_u64()] = blend_pixel(r.fb[dy + px.to_u64()], sp, sa)
+                        px_count += 1u64
+                    }
+                }
+            }
             _ => {}
         }
     }

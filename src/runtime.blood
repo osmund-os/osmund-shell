@@ -2742,6 +2742,7 @@ test "modular layout package switch loads active package QML and purges uninstal
         assert rt.boot(shell_qml, false)
         rt.active_layout_pkg = "osmund-layout-windows"
         rt.active_layout_pkg_dir = win_pkg.clone()
+        rt.purge_layout_package_caches()
         assert rt.resolve_local_qml(0u32, "Taskbar") is .Some(resolved) && resolved == win_tb
 
         // 2. Uninstall `osmund-layout-windows` from disk and switch back to built-in `osmund`

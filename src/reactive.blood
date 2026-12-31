@@ -205,6 +205,8 @@ pub struct HandlerRec {
     pub doc_id: u32
     pub expr_id: u32
     pub stmt_id: u32
+    /// What the component itself does on the same signal, before this: file, expression, statement
+    pub first: Vec<(u32, u32, u32)>
 }
 
 pub struct MethodRec {
@@ -719,6 +721,9 @@ pub struct Engine {
     pub root_node: u32
     /// Made since the runtime last looked; some still need their component's file
     pub new_nodes: Vec<u32>
+    /// Somebody loads the files of new components, so `onCompleted` can wait for what is in them
+    pub loads_files: bool
+    pub completed_waits: bool
     pub dead_nodes: Vec<u32>
     /// Those that make other items (`makes_items`), looked at after everything that happens
     pub makers: Vec<u32>
@@ -742,6 +747,9 @@ pub struct Engine {
     pub singletons: Map<str, u32>
     pub ns_singletons: Map<str, Map<str, u32>> // e.g. "Commons" -> { "Color": nid, "Style": nid }
     pub js_libs: Map<str, u32> // alias -> object_id in ValueHeap
+    /// Which library each file means by a name, and the library made from each file
+    priv libs_in: Vec<Map<str, u32>>
+    priv libs_made: Map<u32, u32>
     pub deferred_calls: Vec<osmund_shell.value.QmlVal>
     pub desktop_entries: Vec<osmund_shell.services.DesktopEntry>
     pub desktop_scanned: bool
@@ -861,6 +869,8 @@ pub fn Engine.new() -> Engine {
         nodes: Vec.with_capacity(256u64)
         root_node: INVALID_NODE
         new_nodes: Vec.new()
+        loads_files: false
+        completed_waits: false
         dead_nodes: Vec.new()
         makers: Vec.new()
         kinds: osmund_shell.layout.Kinds.new()
@@ -878,6 +888,8 @@ pub fn Engine.new() -> Engine {
         singletons: Map.new()
         ns_singletons: Map.new()
         js_libs: Map.new()
+        libs_in: Vec.new()
+        libs_made: Map.new()
         deferred_calls: Vec.new()
         desktop_entries: Vec.new()
         desktop_scanned: false
@@ -1492,6 +1504,7 @@ pub fn Engine.load_qml_source(mut e: Engine, virtual_path: str, src: str) -> u32
     e.root_node
 }
 
+/// Reads the entry file. `start_entry` makes what is in it.
 pub fn Engine.load_entry_file(mut e: Engine, path: str) -> u32 needs { std.sys.Fs, std.sys.Env } {
     e.entry_path = path.clone()
     e.base_dir = dir_of(path)
@@ -1507,27 +1520,11 @@ pub fn Engine.load_entry_file(mut e: Engine, path: str) -> u32 needs { std.sys.F
         }
     }
 
-    // Auto-load known OSmund singletons if present (`theme/Theme.qml`, `controls/FocusGuard.qml`)
-    let theme_path = std.path.join(e.base_dir, "theme/Theme.qml")
-    if std.sys.Fs.exists(theme_path) ?? false {
-        let tdoc = e.load_document(theme_path)
-        if tdoc != INVALID_NODE {
-            let tnode = e.instantiate_document(tdoc, INVALID_NODE, 0u32)
-            if tnode != INVALID_NODE { e.singletons.insert("Theme", tnode) }
-        }
-    }
-    let fg_path = std.path.join(e.base_dir, "controls/FocusGuard.qml")
-    if std.sys.Fs.exists(fg_path) ?? false {
-        let fdoc = e.load_document(fg_path)
-        if fdoc != INVALID_NODE {
-            let fnode = e.instantiate_document(fdoc, INVALID_NODE, 0u32)
-            if fnode != INVALID_NODE { e.singletons.insert("FocusGuard", fnode) }
-        }
-    }
+    e.load_document(path)
+}
 
-    let doc_id = e.load_document(path)
-    if doc_id == INVALID_NODE { return INVALID_NODE }
-    e.load_imports_for_doc(doc_id)
+/// Makes what the entry file describes, once what it names has been loaded.
+pub fn Engine.start_entry(mut e: Engine, doc_id: u32) -> u32 {
     e.root_node = e.instantiate_document(doc_id, INVALID_NODE, 0u32)
     e.flush_bindings()
     e.root_node
@@ -1542,15 +1539,24 @@ pub fn Engine.load_imports_for_doc(mut e: Engine, doc_id: u32) needs { std.sys.F
         let is_js = e.docs[di].imports[i].is_js
         let mpath = e.docs[di].imports[i].module_path.clone()
         let alias = e.docs[di].imports[i].alias.clone()
-        if is_js && !alias.is_empty() && !e.js_libs.contains(alias) {
+        if is_js && !alias.is_empty() && !(e.lib_of(doc_id, alias) is .Some(_)) {
             let full = std.path.join(doc_dir, mpath)
             let jdoc = e.load_document(full)
             if jdoc != INVALID_NODE {
-                let lib_oid = e.exec_js_library(jdoc)
-                e.js_libs.insert(move alias, lib_oid)
+                let lib_oid = if e.libs_made.get_view(jdoc) is .Some(made) { made } else { e.exec_js_library(jdoc) }
+                e.libs_made.insert(jdoc, lib_oid)
+                while e.libs_in.len() <= di { e.libs_in.push(Map.new()) }
+                e.libs_in[di].insert(alias.clone(), lib_oid)
+                if !e.js_libs.contains(alias) { e.js_libs.insert(move alias, lib_oid) }
             }
         }
     }
+}
+
+/// The library a file calls by this name. Two files can use one name for different libraries.
+priv fn Engine.lib_of(e: Engine, doc_id: u32, alias: str) -> Option<u32> {
+    if doc_id.to_u64() < e.libs_in.len() && e.libs_in[doc_id.to_u64()].get_view(alias) is .Some(id) { return .Some(id) }
+    .None
 }
 
 pub fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
@@ -1565,6 +1571,21 @@ pub fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
     for sid in stmts { let _ = e.eval_stmt(doc_id, INVALID_NODE, INVALID_NODE, sid) }
     e.leave(was)
     lib_oid
+}
+
+/// Names in a file that could be singletons: they begin with a capital, and nothing else has them.
+pub fn Engine.unknown_names(e: Engine, doc_id: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for x in e.docs[doc_id.to_u64()].arena.exprs {
+        let .Ident { name } = x else { continue }
+        let b: [u8] = name
+        if b.len() == 0u64 || b[0u64] < 65u8 || b[0u64] > 90u8 || seen.contains(name) { continue }
+        let _ = seen.insert(name.clone())
+        if is_global(name) || e.singletons.contains(name) || e.ns_singletons.contains(name) || e.lib_of(doc_id, name) is .Some(_) { continue }
+        out.push(name.clone())
+    }
+    out
 }
 
 /// The folder an import names: `qs.controls` counts from the shell's own folder, `"../more"` from the file that
@@ -1730,6 +1751,7 @@ priv fn Engine.instantiate_object(
                 doc_id: doc_id
                 expr_id: bexpr
                 stmt_id: bstmt
+                first: Vec.new()
             })
         } else if bobj != osmund_shell.ast.NO_NODE {
             if bname == "delegate" {
@@ -1918,6 +1940,8 @@ pub fn Engine.collect(mut e: Engine) {
     for i in 0..e.bindings.len() { if e.bindings[i].func is .Some(f) { m.value(f) } }
     let libs = e.js_libs.values_view()
     for k in 0..libs.len() { m.object(libs[k]) }
+    let made = e.libs_made.values_view()
+    for k in 0..made.len() { m.object(made[k]) }
     for id in [e.hypr_workspaces_arr, e.hypr_toplevels_arr, e.hypr_monitors_arr, e.screen_arr_id] { m.array(id) }
     for n in e.audio_nodes { m.object(n.oid) }
     m.follow(e.heap)
@@ -2188,10 +2212,17 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         let bstmt = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].stmt
         let bobj = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].obj
         if is_h {
-            if !e.nodes[ni].handlers.contains(bname) {
-                if bname.ends_with("Changed") { e.nodes[ni].has_changed_handlers = true }
-                e.nodes[ni].handlers.insert(bname, HandlerRec { doc_id: comp_doc_id, expr_id: bexpr, stmt_id: bstmt })
+            if bname.ends_with("Changed") { e.nodes[ni].has_changed_handlers = true }
+            let rec = HandlerRec { doc_id: comp_doc_id, expr_id: bexpr, stmt_id: bstmt, first: Vec.new() }
+            // Whoever uses the component can listen too: both run, the component's own first
+            if e.nodes[ni].handlers.get_view(bname) is .Some(outer) {
+                rec = outer.to_owned()
+                let first: Vec<(u32, u32, u32)> = Vec.with_capacity(outer.first.len() + 1u64)
+                first.push((comp_doc_id, bexpr, bstmt))
+                for h in outer.first { first.push(h) }
+                rec.first = move first
             }
+            e.nodes[ni].handlers.insert(bname, move rec)
         } else if bobj != osmund_shell.ast.NO_NODE {
             let sub = e.instantiate_object(comp_doc_id, bobj, nid, nid, depth + 1u32)
             let sym = e.intern.intern(bname)
@@ -2214,6 +2245,13 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
 
 /// Fires `Component.onCompleted` once on every newly instantiated node and drains `Qt.callLater`.
 pub fn Engine.fire_completed_handlers(mut e: Engine) {
+    if e.loads_files {
+        for id in e.new_nodes {
+            let i = id.to_u64()
+            if e.nodes[i].alive && e.nodes[i].kind == .Custom && !e.nodes[i].hydrated { e.completed_waits = true; return }
+        }
+    }
+    e.completed_waits = false
     let n = e.nodes.len()
     let empty: Vec<osmund_shell.value.QmlVal> = Vec.new()
     for i in 0..n {
@@ -3995,11 +4033,18 @@ pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, arg
     if ni >= e.nodes.len() { return }
     let hrec_opt = e.nodes[ni].handlers.get_view(handler_name)
     let .Some(hr) = hrec_opt else { return }
-    let doc_id = hr.doc_id
-    let expr_id = hr.expr_id
-    let stmt_id = hr.stmt_id
-    let sroot = e.scope_for(node_id, doc_id)
+    let last = (hr.doc_id, hr.expr_id, hr.stmt_id)
+    if hr.first.len() > 0u64 {
+        let first = hr.first.clone()
+        for h in first { e.run_handler(node_id, h, args) }
+        if !e.nodes[ni].alive { return }
+    }
+    e.run_handler(node_id, last, args)
+}
 
+priv fn Engine.run_handler(mut e: Engine, node_id: u32, what: (u32, u32, u32), args: [osmund_shell.value.QmlVal]) {
+    let (doc_id, expr_id, stmt_id) = what
+    let sroot = e.scope_for(node_id, doc_id)
     let was = e.enter(osmund_shell.value.INVALID_REF, osmund_shell.value.INVALID_REF)
     e.push_scope(true)
     if stmt_id != osmund_shell.ast.NO_NODE {
@@ -4396,7 +4441,26 @@ pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, ar
     out
 }
 
-priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name: str) -> osmund_shell.value.QmlVal {
+/// Names Qt and Quickshell give every file.
+@inline
+priv fn is_global(name: str) -> bool {
+    name == "Quickshell" || name == "OSmundLayout" || name == "Hyprland" || name == "I3" || name == "Qt" || name == "JSON"
+        || name == "Math" || name == "Object" || name == "Array" || name == "String"
+        || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
+        || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
+        || name == "Easing" || name == "Item" || name == "ShapePath" || name == "Font" || name == "Text" || name == "Accessible"
+        || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "UPowerDeviceState" || name == "PowerProfiles" || name == "PowerProfile"
+        || name == "Bluetooth" || name == "BluetoothAdapterState" || name == "BluetoothDeviceState"
+        || name == "Networking" || name == "NetworkConnectivity"
+        || name == "Mpris" || name == "MprisPlaybackState" || name == "SystemTray" || name == "QsMenuButtonType"
+        || name == "Notifications" || name == "NotificationUrgency" || name == "Greetd" || name == "GreetdState"
+        || name == "Polkit" || name == "Pam" || name == "PamResult"
+        || name == "ToplevelManager" || name == "WindowManager"
+        || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock"
+        || name == "Image" || name == "Edges" || name == "PopupAdjustment"
+}
+
+priv fn Engine.resolve_ident(mut e: Engine, doc_id: u32, node_id: u32, scope_root: u32, name: str) -> osmund_shell.value.QmlVal {
     // 1. The script's own variables, then those of the library it is in
     if e.lookup_local(name) is .Some(v) { return v }
     if name == "NaN" { return .Num { v: 0.0 / 0.0 } }
@@ -4406,20 +4470,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
     if nb.len() > 0u64 {
         let b0 = nb[0u64]
         if b0 >= 65u8 && b0 <= 90u8 {
-            if name == "Quickshell" || name == "OSmundLayout" || name == "Hyprland" || name == "I3" || name == "Qt" || name == "JSON"
-                || name == "Math" || name == "Object" || name == "Array" || name == "String"
-                || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
-                || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
-                || name == "Easing" || name == "Item" || name == "ShapePath" || name == "Font" || name == "Text" || name == "Accessible"
-                || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "UPowerDeviceState" || name == "PowerProfiles" || name == "PowerProfile"
-                || name == "Bluetooth" || name == "BluetoothAdapterState" || name == "BluetoothDeviceState"
-                || name == "Networking" || name == "NetworkConnectivity"
-                || name == "Mpris" || name == "MprisPlaybackState" || name == "SystemTray" || name == "QsMenuButtonType"
-                || name == "Notifications" || name == "NotificationUrgency" || name == "Greetd" || name == "GreetdState"
-                || name == "Polkit" || name == "Pam" || name == "PamResult"
-                || name == "ToplevelManager" || name == "WindowManager"
-                || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock"
-                || name == "Image" || name == "Edges" || name == "PopupAdjustment" {
+            if is_global(name) {
                 return .Str { v: "__GLOBAL__$name" }
             }
             // Namespace-aliased imports (`import qs.Commons as Commons`)
@@ -4430,6 +4481,7 @@ priv fn Engine.resolve_ident(mut e: Engine, node_id: u32, scope_root: u32, name:
             if e.singletons.get_view(name) is .Some(snid) {
                 return .NodeRef { id: snid }
             }
+            if e.lib_of(doc_id, name) is .Some(oid) { return .Object { id: oid } }
             // Imported JS libraries (`BatteryHelper`, `RT`, `Spot`)
             if e.js_libs.get_view(name) is .Some(oid) {
                 return .Object { id: oid }
@@ -6538,7 +6590,7 @@ priv fn Engine.eval_expr(
         .This => { return if node_id != INVALID_NODE { .NodeRef { id: node_id } } else { .Undefined } }
         .Ident { name } => {
             let id_copy = name.clone()
-            return e.resolve_ident(node_id, scope_root, id_copy)
+            return e.resolve_ident(doc_id, node_id, scope_root, id_copy)
         }
         .Str { val } => { return .Str { v: val.clone() } }
         .Member { obj, prop, .. } => {
@@ -6689,7 +6741,7 @@ priv fn Engine.eval_expr(
         }
         .Regex { pattern, flags } => .RegExp { pattern: pattern, flags: flags }
         .This => if node_id != INVALID_NODE { .NodeRef { id: node_id } } else { .Undefined }
-        .Ident { name } => e.resolve_ident(node_id, scope_root, name)
+        .Ident { name } => e.resolve_ident(doc_id, node_id, scope_root, name)
         .Array { items } => {
             let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(items.len())
             for it in items {

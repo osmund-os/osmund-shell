@@ -205,7 +205,7 @@ pub fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
         .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
         | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation
         | .ListModel | .Shortcut | .WheelHandler | .TapHandler | .HoverHandler
-        | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock
+        | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock | .Component
         | .HyprlandFocusGrab | .Gradient | .GradientStop | .Repeater | .Transform => true
         _ => false
     }

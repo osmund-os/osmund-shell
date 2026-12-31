@@ -407,6 +407,9 @@ pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs
         rt.eng.expand_repeaters()
         if rt.eng.nodes.len() > MAX_NODES { break }
     }
+    // Now their items are all there
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    for id in std.mem.replace(mut rt.eng.loading, Vec.new()) { if rt.eng.nodes[id.to_u64()].alive { rt.eng.invoke_handler(id, "onLoaded", none) } }
 }
 
 /// Checks if any `LazyLoader` became `active` or `loading` (e.g. via `Timer`), hydrating its subtree on demand.

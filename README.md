@@ -23,7 +23,7 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 | **Dynamic Shared Libraries (`ldd`)** | **10** | **97** | **9.7× fewer libs** |
 | **OS Threads at Runtime** | **1** | **3 – 31** | **3× – 31× fewer threads** |
 | **Quickshell 0.3.2 Type & CLI Coverage** | **82/82 (100.0%)** + differential parity verified | 82/82 (reference) | **Full 1:1 Drop-In Parity** |
-| **Full QML Hot-Reload (`p50`)** | **0.085 ms** (`85 µs`) | — | Instant deterministic reload |
+| **QML Hot-Reload (`p50`)** | **0.056 ms** (`reactive.qml` CI) · **10.3 ms** (full 94-file `shell.qml`) | **4.72 ms** (`reactive.qml` live) | **84× faster micro reload** |
 | **AVX2 SIMD 1920×24 Render (Full / Delta)** | **8.21 µs** (`121,773 fps`) / **962 ns** (`1,039,501 fps`) | — | **121k full / 1.04M delta fps** |
 | **Platforms Supported** | **Linux, Windows, macOS, Mobile (Android/iOS/ARM64)** | Linux Wayland only | **True Cross-OS** |
 | **Rust / C / `unsafe` Code in Repo** | **0 Rust · 0 C · 0 `unsafe`** | C++ / Qt6 | **100% Pure Memory-Safe Bloodlang** |
@@ -72,7 +72,7 @@ Built directly on Bloodlang `0.0.26`'s official `ui` package (`ui.WindowHost` + 
 
 ## Build, Test, Benchmark & Install
 
-Requires only **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26/blood`). **No Cargo, no Rust, no CMake, no Qt.**
+Requires **Bloodlang `0.0.26`** (`blood` on `PATH` or `~/.local/opt/blood-0.0.26/blood`). **No Cargo, no Rust, no CMake, no Qt.** For live Linux GPU Wayland rendering via Bloodlang's `ui` package, install `wgpu-native` v29 headers/lib in `/usr/local/{include/webgpu,lib}` plus `libfreetype-dev`, `libharfbuzz-dev`, `libfontconfig1-dev`, and `libwayland-dev`.
 
 ```bash
 make check       # Enforces 0 Rust, 0 C, 0 unsafe + blood check

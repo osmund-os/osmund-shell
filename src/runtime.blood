@@ -2739,9 +2739,10 @@ test "modular layout package switch loads active package QML and purges uninstal
         std.sys.write_text(win_tb, "Item { property string pkgTag: \"win11-taskbar\" }")?
 
         let rt = ShellRuntime.new(1920i32, 1080i32)
+        assert rt.boot(shell_qml, false)
         rt.active_layout_pkg = "osmund-layout-windows"
         rt.active_layout_pkg_dir = win_pkg.clone()
-        assert rt.boot(shell_qml, false)
+        rt.purge_layout_package_caches()
         assert rt.resolve_local_qml(0u32, "Taskbar") is .Some(resolved) && resolved == win_tb
 
         // 2. Uninstall `osmund-layout-windows` from disk and switch back to built-in `osmund`

@@ -92,6 +92,7 @@ jobs:
               finally:
                   srv.terminate(); srv.wait(timeout=3)
           '
+          python3 tests/parity/test_quickshell_1to1.py
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

@@ -16,6 +16,9 @@ priv struct CliOpts {
     height: i32
     max_frames: u64
     dump_ppm: str
+    direct_fb: str
+    fb_scale: i32
+    fb_rotate: i32
     eval_once: bool
     scene_snapshot: bool
     check_qml: bool
@@ -39,6 +42,9 @@ priv fn default_opts() -> CliOpts {
         height: 1080i32
         max_frames: 0u64
         dump_ppm: ""
+        direct_fb: ""
+        fb_scale: 1i32
+        fb_rotate: 0i32
         eval_once: false
         scene_snapshot: false
         check_qml: false
@@ -68,6 +74,16 @@ priv fn parse_cli(args: [str]) -> CliOpts {
         else if a == "--height" && i + 1u64 < args.len() { i += 1u64; o.height = (std.num.parse_i64(args[i]) ?? 1080i64).to_i32() }
         else if a == "--max-frames" && i + 1u64 < args.len() { i += 1u64; o.max_frames = std.num.parse_u64(args[i]) ?? 0u64 }
         else if a == "--dump-ppm" && i + 1u64 < args.len() { i += 1u64; o.dump_ppm = args[i].clone() }
+        else if a == "--direct-fb" {
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("-") {
+                i += 1u64
+                o.direct_fb = args[i].clone()
+            } else {
+                o.direct_fb = "/dev/fb0"
+            }
+        }
+        else if a == "--fb-scale" && i + 1u64 < args.len() { i += 1u64; o.fb_scale = (std.num.parse_i64(args[i]) ?? 1i64).to_i32() }
+        else if a == "--fb-rotate" && i + 1u64 < args.len() { i += 1u64; o.fb_rotate = (std.num.parse_i64(args[i]) ?? 0i64).to_i32() }
         else if a == "--eval-once" { o.eval_once = true }
         else if a == "--scene-snapshot" { o.scene_snapshot = true; o.eval_once = true }
         else if a == "--check-qml" { o.check_qml = true }
@@ -97,7 +113,7 @@ priv fn parse_cli(args: [str]) -> CliOpts {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop TARGET PROP      Read a property from an IpcHandler target\n  mcp                       Run native zero-vision JSON-RPC 2.0 MCP stdio server\n  ai tree|find|click|hover|type|key|scroll|layout  Zero-vision AI semantic controls\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
+    let txt = "osmund-shell — Pure Bloodlang Drop-In Replacement for Quickshell\n\nUSAGE:\n  osmund-shell [OPTIONS] [SUBCOMMAND]\n\nOPTIONS:\n  -h, --help                Print help message\n  -V, --version             Print version\n  -p, --path PATH           Path to a .qml file or config directory (Env: QS_CONFIG_PATH)\n  -c, --config NAME         Named config under $$XDG_CONFIG_HOME/quickshell/<NAME>/shell.qml\n  -n, --no-duplicate        Exit if another instance for this config is running\n  -d, --daemonize           Run detached\n  --headless                Run with virtual headless Wayland output\n  --width W --height H      Virtual viewport dimensions (default 1920x1080)\n  --max-frames N            Exit cleanly after rendering N frames\n  --dump-ppm FILE           Export rendered ARGB8888 framebuffer to P6 PPM\n  --direct-fb [DEV]         Present directly to Linux fbdev (default /dev/fb0) with evdev touch\n  --fb-scale N              Integer upscale factor for --direct-fb (default 1)\n  --fb-rotate DEG           Framebuffer rotation in degrees (0, 90, 180, 270)\n  --eval-once               Cold boot, evaluate QML, render 1st frame, print JSON stats, exit\n  --check-qml               Parse and validate QML file or directory tree\n  --bench-suite             Run nanosecond microbenchmark suite (parse/bind/layout/SIMD/reload)\n  --stats-json              Emit JSON telemetry on exit\n\nSUBCOMMANDS:\n  ipc show                  List registered IpcHandler targets and functions\n  ipc call TARGET FN [ARGS] Invoke an IpcHandler function on a running instance\n  ipc prop TARGET PROP      Read a property from an IpcHandler target\n  mcp                       Run native zero-vision JSON-RPC 2.0 MCP stdio server\n  ai tree|find|click|hover|type|key|scroll|layout  Zero-vision AI semantic controls\n  list                      List running osmund-shell instances\n  kill                      Stop running osmund-shell instance\n"
     try { std.sys.Stdio.write_out(txt)? } catch { _ => {} }
 }
 
@@ -507,7 +523,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
     let entry = osmund_shell.runtime.resolve_entry_path(env_path, opts.config)
 
     provide { ui.WindowHost, ui.WaylandHost, osmund_shell.wake.Kernel, std.os.EpollSys, std.os.Libc } {
-        let hl_flag: u32 = if opts.headless || opts.eval_once { 1u32 } else { 0u32 }
+        let direct_mode = !opts.direct_fb.is_empty()
+        let hl_flag: u32 = if opts.headless || opts.eval_once || direct_mode { 1u32 } else { 0u32 }
         let ctx_opt = osmund_shell.wl_ffi.create(hl_flag, opts.width, opts.height)
         let .Some(ctx) = move ctx_opt else {
             std.sys.Stdio.eprintln("osmund-shell: failed to initialize display host")
@@ -547,6 +564,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
         }
 
         rt.present_wayland(mut ctx)
+        if direct_mode {
+            try {
+                if rt.surfaces.len() > 0u64 {
+                    rt.surfaces[0u64].renderer.write_fbdev(opts.direct_fb, opts.fb_scale, opts.fb_rotate)?
+                } else {
+                    rt.renderer.write_fbdev(opts.direct_fb, opts.fb_scale, opts.fb_rotate)?
+                }
+            } catch {
+                e => { std.sys.Stdio.eprintln("osmund-shell: direct-fb write failed: $e") }
+            }
+        }
         let first_frame_us = (std.perf.now_ns() - t_start) / 1000u64
 
         if !opts.dump_ppm.is_empty() {
@@ -612,6 +640,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
 
         let procs = osmund_shell.runtime.ProcTable.new()
         defer { procs.close() }
+        let touch = if direct_mode {
+            osmund_shell.touch.TouchInput.open(opts.fb_scale, opts.width, opts.height, opts.fb_rotate)
+        } else {
+            osmund_shell.touch.TouchInput.disabled()
+        }
+        defer { osmund_shell.touch.TouchInput.close(move touch) }
 
         // Main event loop (adaptive 0.00% idle CPU / 120-FPS active animation pacing)
         let frames: u64 = 1u64
@@ -635,7 +669,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let wake_ms = rt.next_wake_ms(pre_ms)
             let ipc_raw = if ipc_fd_opt is .Some(lfd) { lfd.borrow().raw_fd() } else { -1i32 }
             let hypr_raw = hypr_ev.raw_evt_fd()
-            wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.fd(ctx)])
+            let touch_raw = touch.raw_fd()
+            wake.also([ipc_raw, hypr_raw, osmund_shell.wl_ffi.fd(ctx), touch_raw])
             let wait_ms = osmund_shell.wl_ffi.before_sleep(ctx, wake_ms)
             if wait_ms < 0i32 { break }
             wake.sleep(wait_ms)
@@ -680,6 +715,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                     rt.eng.layout_dirty = true
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
+                }
+            }
+            if direct_mode {
+                let tevs = touch.poll()
+                for ti in 0..tevs.len() {
+                    let tev = tevs[ti]
+                    last_ptr_x = tev.x
+                    last_ptr_y = tev.y
+                    if tev.kind == osmund_shell.touch.TOUCH_PRESS {
+                        let _ = rt.eng.dispatch_pointer_motion(last_ptr_x, last_ptr_y)
+                        rt.eng.dispatch_pointer_button(last_ptr_x, last_ptr_y, 272u32, true)
+                    } else if tev.kind == osmund_shell.touch.TOUCH_MOVE {
+                        let _ = rt.eng.dispatch_pointer_motion(last_ptr_x, last_ptr_y)
+                    } else if tev.kind == osmund_shell.touch.TOUCH_RELEASE {
+                        let _ = rt.eng.dispatch_pointer_motion(last_ptr_x, last_ptr_y)
+                        rt.eng.dispatch_pointer_button(last_ptr_x, last_ptr_y, 272u32, false)
+                    }
                 }
             }
             if rt.eng.exit_requested {
@@ -728,6 +780,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
 
             if rt.eng.layout_dirty || rt.eng.damage_dirty {
                 rt.present_wayland(mut ctx)
+                if direct_mode {
+                    try {
+                        if rt.surfaces.len() > 0u64 {
+                            rt.surfaces[0u64].renderer.write_fbdev(opts.direct_fb, opts.fb_scale, opts.fb_rotate)?
+                        } else {
+                            rt.renderer.write_fbdev(opts.direct_fb, opts.fb_scale, opts.fb_rotate)?
+                        }
+                    } catch {
+                        e => { std.sys.Stdio.eprintln("osmund-shell: direct-fb write failed: $e") }
+                    }
+                }
                 frames += 1u64
             } else if rt.eng.wants_collect() {
                 rt.eng.collect()

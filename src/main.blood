@@ -826,6 +826,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let now_ms = (std.perf.now_ns() / 1_000_000u64)
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
+            rt.write_files()
             rt.poll_clocks(now_ms)
             rt.poll_frames(mut ctx, now_ms)
             for line in rt.eng.console { std.sys.Stdio.eprintln("qml: $line") }

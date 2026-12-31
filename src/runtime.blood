@@ -530,22 +530,26 @@ pub fn ShellRuntime.poll_color_quantizers(mut rt: ShellRuntime) needs { std.sys.
     }
 }
 
+/// Writes what scripts gave to `FileView.setText`. Right away: a shell that is stopped later must not lose it.
+pub fn ShellRuntime.write_files(mut rt: ShellRuntime) needs { std.sys.Fs } {
+    if rt.eng.pending_file_writes.len() == 0u64 { return }
+    let writes = std.mem.replace(mut rt.eng.pending_file_writes, Vec.new())
+    for w in move writes {
+        let path = w.path.clone()
+        try {
+            let pdir = std.path.parent(w.path) ?? ""
+            if !pdir.is_empty() && !(std.sys.Fs.exists(pdir) ?? false) {
+                std.sys.Fs.make_dir_all(pdir)?
+            }
+            std.sys.write_text(w.path, w.content)?
+        } catch { e => { rt.eng.console.push("FileView: could not write $path: $e") } }
+    }
+}
+
 /// Checks all `FileView` nodes for initial load or mtime/size changes; fires `onFileChanged` /
 /// `onLoaded` / `onLoadFailed` and flushes reactive bindings immediately.
 pub fn ShellRuntime.poll_file_views(mut rt: ShellRuntime) -> u64 needs { std.sys.Fs } {
-    // Flush any pending FileView.setText(...) writes safely to disk first
-    if rt.eng.pending_file_writes.len() > 0u64 {
-        let writes = std.mem.replace(mut rt.eng.pending_file_writes, Vec.new())
-        for w in move writes {
-            try {
-                let pdir = std.path.parent(w.path) ?? ""
-                if !pdir.is_empty() && !(std.sys.Fs.exists(pdir) ?? false) {
-                    std.sys.Fs.make_dir_all(pdir)?
-                }
-                std.sys.write_text(w.path, w.content)?
-            } catch { _ => {} }
-        }
-    }
+    rt.write_files()
     let changed: u64 = 0u64
     let n = rt.eng.file_views.len()
     for i in 0..n {
@@ -3382,5 +3386,20 @@ test "font: other.font takes all of it over and follows it" {
         rt.eng.set_prop(rid, "size", .Int { v: 30i64 })
         rt.eng.flush_bindings()
         assert rt.eng.nodes[b].font_px == 30i32
+    }
+}
+
+test "what a script saves is on the disk at once, and a write that fails is said" {
+    provide { std.sys.Host } {
+        let path = "/tmp/osmund-save-${std.perf.now_ns()}"
+        let rt = ShellRuntime.new(320i32, 200i32)
+        let rid = rt.eng.load_qml_source("save.qml", "ShellRoot { FileView { id: f; path: '$path' } FileView { id: g; path: '/proc/no/such' } function save() { f.setText('é1'); f.setText('é2'); g.setText('x'); } }")
+        rt.eng.flush_bindings()
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        let _ = rt.eng.invoke_method(rid, "save", none)
+        rt.write_files()
+        std.test.assert_eq("saved", std.sys.Fs.read_text(path)?, "é2")
+        assert rt.eng.console.len() == 1u64 && rt.eng.console[0u64].contains("could not write /proc/no/such")
+        let _ = try std.sys.Fs.remove(path)
     }
 }

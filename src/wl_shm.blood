@@ -163,6 +163,10 @@ pub struct Client {
     pub input: Vec<Input>
     finger: i32
     finger_window: u32
+    /// Where it went down, and whether it has gone far since
+    finger_x: i32
+    finger_y: i32
+    finger_moved: bool
     over: u32
     x: i32
     y: i32
@@ -239,7 +243,7 @@ fn Client.start(fd: i32, nr: Calls, note_fd: i64, note_at: i64, mail_fd: i64, ma
         out: Vec.with_capacity(1024u64), inbox: Vec.with_capacity(4096u64), next: 3u32
         compositor: 0u32, shm: 0u32, shell: 0u32, seat: 0u32, output: 0u32, touch: 0u32, pointer: 0u32, caps: 0u32
         width: 0i32, height: 0i32, scale: 1i32, logical_w: 0i32, logical_h: 0i32, asked: 0i32, asked_last: false, name: "", views: 0u32, parts: 0u32, outputs: 0u32, about: 0u32, synced: 0u32
-        windows: Vec.new(), subs: 0u32, unders: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, over: 0u32, x: 0i32, y: 0i32
+        windows: Vec.new(), subs: 0u32, unders: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, finger_x: 0i32, finger_y: 0i32, finger_moved: false, over: 0u32, x: 0i32, y: 0i32
         broken: note_at < 0i64 || mail_at < 0i64
         refused: ""
     }
@@ -497,7 +501,10 @@ fn Client.bind(mut c: Client, name: u32, kind: str, has: u32, want: u32) -> u32 
     id
 }
 
-/// One finger at a time: the first one down leads until it lifts.
+/// How far a finger strays, in points, before it counts as dragging.
+const RESTS: i32 = 16i32
+
+/// One finger at a time: the first one down leads until it lifts, or another goes down beside it.
 fn Client.hear_touch(mut c: Client, op: u32, d: [u8]) {
     // The same finger going down again means its lifting was missed: let go first, or nothing
     // would ever answer again
@@ -507,11 +514,23 @@ fn Client.hear_touch(mut c: Client, op: u32, d: [u8]) {
         c.say(UP, w)
         c.say(LEAVE, w)
     }
+    // A second finger takes over from one that only rests where it went down: two thumbs type faster than
+    // one lifts. One that drags something keeps it.
+    if op == 0u32 && c.finger >= 0i32 {
+        let w = c.window_of(get_u32(d, 8u64))
+        if w != c.finger_window || c.finger_moved { return }
+        c.finger = -1i32
+        c.say(UP, w)
+        c.say(LEAVE, w)
+    }
     if op == 0u32 && c.finger < 0i32 {
+        c.finger_moved = false
         c.finger = get_i32(d, 12u64)
         c.finger_window = c.window_of(get_u32(d, 8u64))
         c.x = get_i32(d, 16u64) / 256i32
         c.y = get_i32(d, 20u64) / 256i32
+        c.finger_x = c.x
+        c.finger_y = c.y
         let w = c.finger_window
         c.say(MOVE, w)
         c.say(DOWN, w)
@@ -519,6 +538,7 @@ fn Client.hear_touch(mut c: Client, op: u32, d: [u8]) {
         c.x = get_i32(d, 8u64) / 256i32
         c.y = get_i32(d, 12u64) / 256i32
         let w = c.finger_window
+        if (c.x - c.finger_x).abs() > RESTS || (c.y - c.finger_y).abs() > RESTS { c.finger_moved = true }
         // Only where it is now matters, so a waiting move is replaced
         let n = c.input.len()
         if n > 0u64 && c.input[n - 1u64].kind == MOVE && c.input[n - 1u64].window == w {
@@ -972,4 +992,32 @@ test "the screen's scale follows whatever was said last" {
     c.logical_h = 480i32
     c.asked = 360i32
     assert c.fraction() == 360i32 && c.points_w() == 1040i32
+}
+
+/// A touch message: `head` is what comes before the place, which is `x` across.
+priv fn touch_words(head: [u32], x: u32) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(32u64)
+    for n in head { put_u32(mut v, n) }
+    put_u32(mut v, x * 256u32)
+    put_u32(mut v, 2560u32)
+    move v
+}
+
+priv fn said_so_far(c: Client) -> str {
+    let s = std.bytes.Bytes.with_capacity(64u64)
+    for i in c.input { s.push_str("${i.kind}@${i.x} ") }
+    s.to_str() ?? ""
+}
+
+test "a second finger takes over from a resting one, not from one that drags" {
+    let c = Client.start(-1i32, calls(.X86_64), -1i64, 0i64, -1i64, 0i64)
+    c.windows.push(Window { id: 5u32, surface: 9u32, layer: 0u32, ask_w: 0i32, ask_h: 0i32, w: 0i32, h: 0i32, ready: true, solid: false, view: 0u32, part: 0u32, buffers: Vec.new() })
+    c.hear_touch(0u32, touch_words([0u32, 0u32, 9u32, 1u32], 10u32))
+    c.hear_touch(0u32, touch_words([0u32, 0u32, 9u32, 2u32], 90u32))
+    // The first is let go where it was, before the second goes down
+    assert said_so_far(c) == "$MOVE@10 $DOWN@10 $UP@10 $LEAVE@10 $MOVE@90 $DOWN@90 "
+    c.input.clear()
+    c.hear_touch(2u32, touch_words([0u32, 2u32], 150u32))
+    c.hear_touch(0u32, touch_words([0u32, 0u32, 9u32, 3u32], 20u32))
+    assert said_so_far(c) == "$MOVE@150 "
 }

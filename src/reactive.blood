@@ -207,6 +207,7 @@ pub struct HandlerRec {
     pub stmt_id: u32
     /// What the component itself does on the same signal, before this: file, expression, statement
     pub first: Vec<(u32, u32, u32)>
+    pub inside: bool
 }
 
 pub struct MethodRec {
@@ -215,6 +216,8 @@ pub struct MethodRec {
     pub param_types: Vec<str>
     pub ret_type: str
     pub body_stmt: u32
+    /// Written in the component itself, not by whoever uses it
+    pub inside: bool
 }
 
 pub struct BindingRec {
@@ -640,6 +643,10 @@ priv struct EvalFlow {
     pub thrown: bool
 }
 
+priv fn flow_thrown() -> EvalFlow {
+    EvalFlow { val: .Undefined, returned: false, broke: false, continued: false, thrown: true }
+}
+
 priv fn flow_ok(move v: osmund_shell.value.QmlVal) -> EvalFlow {
     EvalFlow { val: move v, returned: false, broke: false, continued: false, thrown: false }
 }
@@ -724,6 +731,9 @@ pub struct Engine {
     /// Somebody loads the files of new components, so `onCompleted` can wait for what is in them
     pub loads_files: bool
     pub completed_waits: bool
+    /// Changes nobody has been told of yet, because files were still being read
+    priv held: Vec<(u32, str)>
+    priv held_keys: Set<u64>
     pub dead_nodes: Vec<u32>
     /// Those that make other items (`makes_items`), looked at after everything that happens
     pub makers: Vec<u32>
@@ -856,6 +866,12 @@ pub struct Engine {
     /// The variables the running script sees first, and how many blocks and calls are open
     priv env: u32
     priv running: u32
+    /// What was thrown and not caught yet, and the file that threw it. While there is something, nothing runs
+    priv throwing: bool
+    priv thrown: osmund_shell.value.QmlVal
+    priv thrown_in: u32
+    /// Bindings that couldn't be worked out, and why. What they need may still come with a file
+    priv failed: Map<u32, str>
 }
 
 pub fn Engine.new() -> Engine {
@@ -871,6 +887,8 @@ pub fn Engine.new() -> Engine {
         new_nodes: Vec.new()
         loads_files: false
         completed_waits: false
+        held: Vec.new()
+        held_keys: Set.new()
         dead_nodes: Vec.new()
         makers: Vec.new()
         kinds: osmund_shell.layout.Kinds.new()
@@ -987,6 +1005,10 @@ pub fn Engine.new() -> Engine {
         reload_requested: false
         env: osmund_shell.value.INVALID_REF
         running: 0u32
+        throwing: false
+        thrown: .Undefined
+        thrown_in: INVALID_NODE
+        failed: Map.new()
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
@@ -1348,6 +1370,13 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
         let pname = e.intern.resolve(sym).to_owned()
         if pname.len() > 0u64 {
             let hname = make_changed_handler_name(pname)
+            // What it calls may be in a component whose file is still to be read
+            if e.loads_files && e.new_nodes.len() > 0u64 {
+                if e.nodes[ni].handlers.contains(hname) || e.is_listened_to(node_id, hname) {
+                    if e.held_keys.insert(dep_key(node_id, sym)) { e.held.push((node_id, move hname)) }
+                }
+                return
+            }
             if e.nodes[ni].has_changed_handlers && e.nodes[ni].handlers.contains(hname) {
                 let empty_args: Vec<osmund_shell.value.QmlVal> = Vec.new()
                 e.invoke_handler(node_id, hname, empty_args)
@@ -1567,8 +1596,9 @@ pub fn Engine.exec_js_library(mut e: Engine, doc_id: u32) -> u32 {
     // read and change the same variables
     let was = e.enter(osmund_shell.value.INVALID_REF, lib_oid)
     let stmts = e.docs[di].js_stmts.clone()
-    e.hoist(doc_id, INVALID_NODE, stmts)
+    e.hoist(doc_id, INVALID_NODE, INVALID_NODE, stmts)
     for sid in stmts { let _ = e.eval_stmt(doc_id, INVALID_NODE, INVALID_NODE, sid) }
+    if e.throwing { e.report_thrown() }
     e.leave(was)
     lib_oid
 }
@@ -1708,6 +1738,7 @@ priv fn Engine.instantiate_object(
             param_types: move ftypes
             ret_type: move fret
             body_stmt: fbody
+            inside: false
         })
     }
 
@@ -1752,6 +1783,7 @@ priv fn Engine.instantiate_object(
                 expr_id: bexpr
                 stmt_id: bstmt
                 first: Vec.new()
+                inside: false
             })
         } else if bobj != osmund_shell.ast.NO_NODE {
             if bname == "delegate" {
@@ -2175,7 +2207,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
             let ftypes = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].param_types.clone()
             let fret = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].ret_type.clone()
             let fbody = e.docs[di].arena.objects[obj_id.to_u64()].funcs[fi].body
-            e.nodes[ni].methods.insert(move fname, MethodRec { doc_id: comp_doc_id, params: move fparams, param_types: move ftypes, ret_type: move fret, body_stmt: fbody })
+            e.nodes[ni].methods.insert(move fname, MethodRec { doc_id: comp_doc_id, params: move fparams, param_types: move ftypes, ret_type: move fret, body_stmt: fbody, inside: true })
         }
     }
 
@@ -2213,7 +2245,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         let bobj = e.docs[di].arena.objects[obj_id.to_u64()].bindings[bi].obj
         if is_h {
             if bname.ends_with("Changed") { e.nodes[ni].has_changed_handlers = true }
-            let rec = HandlerRec { doc_id: comp_doc_id, expr_id: bexpr, stmt_id: bstmt, first: Vec.new() }
+            let rec = HandlerRec { doc_id: comp_doc_id, expr_id: bexpr, stmt_id: bstmt, first: Vec.new(), inside: true }
             // Whoever uses the component can listen too: both run, the component's own first
             if e.nodes[ni].handlers.get_view(bname) is .Some(outer) {
                 rec = outer.to_owned()
@@ -2243,6 +2275,18 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     }
 }
 
+/// Tells of the changes that waited for files.
+pub fn Engine.run_held(mut e: Engine) {
+    if e.held.len() == 0u64 || e.new_nodes.len() > 0u64 { return }
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    e.held_keys.clear()
+    for (n, h) in std.mem.replace(mut e.held, Vec.new()) {
+        if !e.nodes[n.to_u64()].alive { continue }
+        if e.nodes[n.to_u64()].handlers.contains(h) { e.invoke_handler(n, h, none) }
+        if e.connections.len() > 0u64 { e.dispatch_connections(n, h, none) }
+    }
+}
+
 /// Fires `Component.onCompleted` once on every newly instantiated node and drains `Qt.callLater`.
 pub fn Engine.fire_completed_handlers(mut e: Engine) {
     if e.loads_files {
@@ -2252,6 +2296,7 @@ pub fn Engine.fire_completed_handlers(mut e: Engine) {
         }
     }
     e.completed_waits = false
+    e.run_held()
     let n = e.nodes.len()
     let empty: Vec<osmund_shell.value.QmlVal> = Vec.new()
     for i in 0..n {
@@ -2277,6 +2322,18 @@ priv fn make_signal_handler_name(sig: str) -> str {
     b.push_byte(up)
     if bytes.len() > 1u64 { b.push_bytes(bytes[1u64..bytes.len()]) }
     b.to_str() ?? ""
+}
+
+/// Whether a `Connections` waits for this from this item.
+priv fn Engine.is_listened_to(e: Engine, node_id: u32, handler_name: str) -> bool {
+    for c in e.connections {
+        let i = c.to_u64()
+        if !e.nodes[i].alive { continue }
+        let .Some(v) = e.nodes[i].props.get_view(osmund_shell.intern.SYM_TARGET) else { continue }
+        let .NodeRef { id: target } = v else { continue }
+        if target == node_id && (e.nodes[i].handlers.contains(handler_name) || e.nodes[i].methods.contains(handler_name)) { return true }
+    }
+    false
 }
 
 priv fn Engine.dispatch_connections(mut e: Engine, target_node: u32, handler_name: str, args: [osmund_shell.value.QmlVal]) {
@@ -2430,9 +2487,14 @@ priv fn Engine.settle_bindings(mut e: Engine) {
                 e.call_func_val(func, none)
             } else { e.eval_expr(doc_id, nid, sroot, expr_id) }
             e.active_binding = prev_active
+            let failed = e.throwing
+            if failed { let said = e.take_thrown(); e.failed.insert(bid, "$said (in `${e.bindings[bi].prop_name}` of a ${e.nodes[nid.to_u64()].type_name})") }
+            else if e.failed.len() > 0u64 { let _ = e.failed.remove(bid) }
             // It may have ended itself
             if e.bindings[bi].node_id != nid { continue }
             e.bindings_evaluated += 1u64
+            // It keeps what it had
+            if failed { continue }
 
             e.set_prop_by_sym(nid, sym, move val)
         }
@@ -3599,10 +3661,26 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
                 e.set_prop_by_sym(nid, hover_sym, .Bool { v: inside })
                 changed = true
             }
+            // Where it is, for whoever follows it
+            let point_sym = e.intern.lookup("point")
+            if inside && point_sym != osmund_shell.intern.SYM_INVALID && e.dep_edges.contains(dep_key(nid, point_sym)) {
+                let at = e.hover_point((px - e.nodes[i].abs_x).to_f64(), (py - e.nodes[i].abs_y).to_f64())
+                e.set_prop_by_sym(nid, point_sym, at)
+                changed = true
+            }
         }
     }
     if changed { e.flush_bindings() }
     desired_cursor
+}
+
+priv fn Engine.hover_point(mut e: Engine, x: f64, y: f64) -> osmund_shell.value.QmlVal {
+    let pos = e.heap.alloc_object()
+    e.heap.obj_set(pos, "x", .Num { v: x })
+    e.heap.obj_set(pos, "y", .Num { v: y })
+    let point = e.heap.alloc_object()
+    e.heap.obj_set(point, "position", .Object { id: pos })
+    .Object { id: point }
 }
 
 /// Clears all hover state when the pointer leaves our Wayland surface.
@@ -3935,6 +4013,118 @@ priv fn Engine.leave(mut e: Engine, was: Left) {
     e.env = was.env
     e.cur_module_oid = was.module
     if e.running > 0u32 { e.running -= 1u32 }
+    // A binding that called it says so itself
+    if e.throwing && e.running == 0u32 && e.active_binding == INVALID_NODE { e.report_thrown() }
+}
+
+/// Throws an error of the script's own language.
+priv fn Engine.throw_error(mut e: Engine, doc_id: u32, kind: str, message: str) {
+    if e.throwing { return }
+    e.thrown = e.new_error(kind, message)
+    e.thrown_in = doc_id
+    e.throwing = true
+}
+
+priv fn Engine.new_error(mut e: Engine, kind: str, message: str) -> osmund_shell.value.QmlVal {
+    let id = e.heap.alloc_object()
+    e.heap.obj_set(id, "name", .Str { v: kind.clone() })
+    e.heap.obj_set(id, "message", .Str { v: message.clone() })
+    e.heap.obj_set(id, "stack", .Str { v: "" })
+    .Object { id: id }
+}
+
+/// What was thrown, as a text, and it is over.
+priv fn Engine.take_thrown(mut e: Engine) -> str {
+    let what = std.mem.replace(mut e.thrown, osmund_shell.value.QmlVal.Undefined)
+    e.throwing = false
+    let text = e.text(what)
+    if e.thrown_in.to_u64() < e.docs.len() { "${e.docs[e.thrown_in.to_u64()].path}: $text" } else { text }
+}
+
+/// Nobody caught it: says so, once for each message, and goes on.
+priv fn Engine.report_thrown(mut e: Engine) { let said = e.take_thrown(); e.say_once(said) }
+
+priv fn Engine.say_once(mut e: Engine, said: str) {
+    if e.missing.contains(said) || e.missing.len() > 200u64 { return }
+    let _ = e.missing.insert(said.clone())
+    e.console.push(said.clone())
+}
+
+/// Tells of the bindings that still can't be worked out. For when nothing is being loaded.
+pub fn Engine.tell_failed(mut e: Engine) {
+    if e.failed.len() == 0u64 || (e.loads_files && e.new_nodes.len() > 0u64) || e.dirty_queue.len() > 0u64 { return }
+    let all = std.mem.replace(mut e.failed, Map.new())
+    let who = all.keys_view()
+    let why = all.values_view()
+    for k in 0..who.len() {
+        let n = e.bindings[who[k].to_u64()].node_id
+        if n != INVALID_NODE && e.nodes[n.to_u64()].alive { e.say_once(why[k]) }
+    }
+}
+
+/// A value as a script reads it when it joins it to a text.
+pub fn Engine.text(e: Engine, v: osmund_shell.value.QmlVal) -> str { e.text_within(v, 0u32) }
+
+priv fn Engine.text_within(e: Engine, v: osmund_shell.value.QmlVal, depth: u32) -> str {
+    match v {
+        .Array { id } => {
+            if depth > 8u32 { return "" }
+            let parts: Vec<str> = Vec.with_capacity(e.heap.arr_len(id))
+            for k in 0..e.heap.arr_len(id) {
+                let one = e.heap.arr_get(id, k)
+                if one is .Undefined | .Null { parts.push("") } else { parts.push(e.text_within(one, depth + 1u32)) }
+            }
+            std.text.join(parts, ",")
+        }
+        .Object { id } => {
+            if !e.is_error(v) { return "[object Object]" }
+            let message = osmund_shell.value.to_string(e.heap.obj_get(id, "message"))
+            let name = osmund_shell.value.to_string(e.heap.obj_get(id, "name"))
+            if message.is_empty() { name } else { "$name: $message" }
+        }
+        _ => osmund_shell.value.to_string(v)
+    }
+}
+
+priv fn Engine.is_error(e: Engine, v: osmund_shell.value.QmlVal) -> bool {
+    if v is .Object { id } { e.heap.obj_has(id, "stack") && e.heap.obj_has(id, "message") } else { false }
+}
+
+/// `ListView.view` and `ListView.isCurrentItem`, as an item in a list sees them.
+priv fn Engine.of_its_view(mut e: Engine, node_id: u32, prop: str) -> osmund_shell.value.QmlVal {
+    let at = node_id
+    let hops: u32 = 0u32
+    while at.to_u64() < e.nodes.len() && hops < 24u32 {
+        let up = e.nodes[at.to_u64()].parent
+        if up.to_u64() < e.nodes.len() && (e.nodes[up.to_u64()].kind == .ListView || e.nodes[up.to_u64()].kind == .GridView) {
+            if prop == "view" { return .NodeRef { id: up } }
+            let current = e.get_prop(up, "currentIndex")
+            let mine = e.get_prop_by_sym(at, osmund_shell.intern.SYM_INDEX)
+            return .Bool { v: osmund_shell.value.strict_eq(current, mine) }
+        }
+        at = up
+        hops += 1u32
+    }
+    if prop == "view" { .Null } else { .Bool { v: false } }
+}
+
+/// Nothing has no fields and no methods, unless the script allowed for that with `?.` somewhere before.
+priv fn Engine.of_nothing(mut e: Engine, doc_id: u32, base: osmund_shell.value.QmlVal, from: u32, what: str, method: bool) -> bool {
+    if !(base is .Undefined | .Null) { return false }
+    if e.throwing { return true }
+    let di = doc_id.to_u64()
+    let at = from
+    while at.to_u64() < e.docs[di].arena.exprs.len() {
+        match e.docs[di].arena.exprs[at.to_u64()] {
+            .Member { obj, optional, .. } => { if optional { return true }; at = obj }
+            .Index { obj, optional, .. } => { if optional { return true }; at = obj }
+            .Call { callee, .. } => { at = callee }
+            _ => { break }
+        }
+    }
+    let nothing = osmund_shell.value.to_string(base)
+    e.throw_error(doc_id, "TypeError", if method { "Cannot call method '$what' of $nothing" } else { "Cannot read property '$what' of $nothing" })
+    true
 }
 
 priv fn Engine.push_scope(mut e: Engine, of_call: bool) {
@@ -3959,11 +4149,11 @@ priv fn Engine.next_turn(mut e: Engine) {
 }
 
 /// Functions can be called above the line that writes them.
-priv fn Engine.hoist(mut e: Engine, doc_id: u32, node_id: u32, stmts: [u32]) {
+priv fn Engine.hoist(mut e: Engine, doc_id: u32, node_id: u32, scope_root: u32, stmts: [u32]) {
     let di = doc_id.to_u64()
     for sid in stmts {
         if sid.to_u64() < e.docs[di].arena.stmts.len() && (e.docs[di].arena.stmts[sid.to_u64()] is .FuncStmt { .. }) {
-            let _ = e.eval_stmt(doc_id, node_id, INVALID_NODE, sid)
+            let _ = e.eval_stmt(doc_id, node_id, scope_root, sid)
         }
     }
 }
@@ -4019,13 +4209,12 @@ priv fn Engine.has_callable(e: Engine, node_id: u32, name: str) -> bool {
     false
 }
 
-/// Where names are looked up for code written in `doc_id` and attached to `node_id`. Code from a
-/// component's own file sees that component's ids; code the user of the component added sees theirs.
-priv fn Engine.scope_for(e: Engine, node_id: u32, doc_id: u32) -> u32 {
+/// Where names are looked up for code of an item. What a component's own file says about it sees that
+/// component's ids; what the user of the component added sees theirs.
+priv fn Engine.scope_of(e: Engine, node_id: u32, inside: bool) -> u32 {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return INVALID_NODE }
-    if e.nodes[ni].own_scope || (e.nodes[ni].hydrated && e.nodes[ni].doc_id != doc_id) { return node_id }
-    e.nodes[ni].scope_root
+    if inside || e.nodes[ni].own_scope { node_id } else { e.nodes[ni].scope_root }
 }
 
 pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, args: [osmund_shell.value.QmlVal]) {
@@ -4034,17 +4223,18 @@ pub fn Engine.invoke_handler(mut e: Engine, node_id: u32, handler_name: str, arg
     let hrec_opt = e.nodes[ni].handlers.get_view(handler_name)
     let .Some(hr) = hrec_opt else { return }
     let last = (hr.doc_id, hr.expr_id, hr.stmt_id)
+    let inside = hr.inside
     if hr.first.len() > 0u64 {
         let first = hr.first.clone()
-        for h in first { e.run_handler(node_id, h, args) }
+        for h in first { e.run_handler(node_id, handler_name, h, true, args) }
         if !e.nodes[ni].alive { return }
     }
-    e.run_handler(node_id, last, args)
+    e.run_handler(node_id, handler_name, last, inside, args)
 }
 
-priv fn Engine.run_handler(mut e: Engine, node_id: u32, what: (u32, u32, u32), args: [osmund_shell.value.QmlVal]) {
+priv fn Engine.run_handler(mut e: Engine, node_id: u32, name: str, what: (u32, u32, u32), inside: bool, args: [osmund_shell.value.QmlVal]) {
     let (doc_id, expr_id, stmt_id) = what
-    let sroot = e.scope_for(node_id, doc_id)
+    let sroot = e.scope_of(node_id, inside)
     let was = e.enter(osmund_shell.value.INVALID_REF, osmund_shell.value.INVALID_REF)
     e.push_scope(true)
     if stmt_id != osmund_shell.ast.NO_NODE {
@@ -4056,6 +4246,8 @@ priv fn Engine.run_handler(mut e: Engine, node_id: u32, what: (u32, u32, u32), a
             let _ = e.call_func_val(v, args)
         }
     }
+    // It doesn't stop whoever caused the signal
+    if e.throwing { let said = e.take_thrown(); e.say_once("$said (in `$name` of a ${e.nodes[node_id.to_u64()].type_name})") }
     e.pop_scope()
     e.leave(was)
 }
@@ -4397,7 +4589,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
     let doc_id = mrec.doc_id
     let params = mrec.params.clone()
     let body = mrec.body_stmt
-    let sroot = e.scope_for(node_id, doc_id)
+    let sroot = e.scope_of(node_id, mrec.inside)
 
     let was = e.enter(osmund_shell.value.INVALID_REF, osmund_shell.value.INVALID_REF)
     e.push_scope(true)
@@ -4424,8 +4616,8 @@ priv fn Engine.bind_params(mut e: Engine, params: [str], args: [osmund_shell.val
 }
 
 pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
-    let .Func { doc_id, body_expr, body_stmt, params, owner_node, module_oid, env } = fn_val else { return .Undefined }
-    let sroot = e.scope_for(owner_node, doc_id)
+    let .Func { doc_id, body_expr, body_stmt, params, owner_node, module_oid, scope: sroot, env } = fn_val else { return .Undefined }
+    if e.throwing { return .Undefined }
     let was = e.enter(env, module_oid)
     e.push_scope(true)
     e.bind_params(params, args)
@@ -4441,12 +4633,46 @@ pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, ar
     out
 }
 
+/// Qt's types that a script names only for their constants.
+priv fn is_named_type(name: str) -> bool {
+    name == "Flickable" || name == "ListView" || name == "GridView" || name == "Shape" || name == "Gradient" || name == "TextEdit"
+        || name == "Loader" || name == "Component" || name == "FontLoader" || name == "Flow" || name == "Grid" || name == "ScrollBar" || name == "PointerDevice"
+}
+
+priv fn type_constant(name: str, prop: str) -> Option<i64> {
+    let lists: [(str, str, i64); 41] = [
+        ("Flickable", "StopAtBounds", 0i64), ("Flickable", "DragOverBounds", 1i64), ("Flickable", "OvershootBounds", 2i64), ("Flickable", "DragAndOvershootBounds", 3i64),
+        ("Flickable", "AutoFlickDirection", 0i64), ("Flickable", "HorizontalFlick", 1i64), ("Flickable", "VerticalFlick", 2i64), ("Flickable", "HorizontalAndVerticalFlick", 3i64), ("Flickable", "AutoFlickIfNeeded", 12i64),
+        ("View", "Beginning", 0i64), ("View", "Center", 1i64), ("View", "End", 2i64), ("View", "Visible", 3i64), ("View", "Contain", 4i64), ("View", "SnapPosition", 5i64),
+        ("View", "NoSnap", 0i64), ("View", "SnapOneItem", 2i64), ("View", "NoHighlightRange", 0i64), ("View", "ApplyRange", 1i64), ("View", "StrictlyEnforceRange", 2i64),
+        ("ListView", "SnapToItem", 1i64), ("ListView", "Horizontal", 1i64), ("ListView", "Vertical", 2i64), ("ListView", "TopToBottom", 0i64), ("ListView", "BottomToTop", 1i64),
+        ("GridView", "SnapToRow", 1i64), ("GridView", "FlowLeftToRight", 0i64), ("GridView", "FlowTopToBottom", 1i64),
+        ("Shape", "UnknownRenderer", 0i64), ("Shape", "GeometryRenderer", 1i64), ("Shape", "SoftwareRenderer", 3i64), ("Shape", "CurveRenderer", 4i64),
+        ("Gradient", "Horizontal", 1i64), ("Gradient", "Vertical", 2i64),
+        ("Status", "Null", 0i64), ("Status", "Ready", 1i64), ("Status", "Loading", 2i64), ("Status", "Error", 3i64),
+        ("Lines", "LeftToRight", 0i64), ("Lines", "TopToBottom", 1i64),
+        ("ScrollBar", "AlwaysOn", 2i64),
+    ]
+    let shared = if name == "ListView" || name == "GridView" { "View" } else if name == "Loader" || name == "Component" || name == "FontLoader" { "Status" } else if name == "Flow" || name == "Grid" { "Lines" } else { name }
+    for (t, p, v) in lists { if p == prop && (t == name || t == shared) { return .Some(v) } }
+    if name == "ScrollBar" { return if prop == "AsNeeded" { .Some(0i64) } else if prop == "AlwaysOff" { .Some(1i64) } else { .None } }
+    if name == "PointerDevice" {
+        let kinds: [(str, i64); 5] = [("Unknown", 0i64), ("Mouse", 1i64), ("TouchScreen", 2i64), ("TouchPad", 4i64), ("Stylus", 16i64)]
+        for (p, v) in kinds { if p == prop { return .Some(v) } }
+    }
+    .None
+}
+
+priv fn is_error_name(name: str) -> bool {
+    name.ends_with("Error") && (name == "Error" || name == "TypeError" || name == "RangeError" || name == "SyntaxError" || name == "ReferenceError" || name == "EvalError" || name == "URIError")
+}
+
 /// Names Qt and Quickshell give every file.
 @inline
 priv fn is_global(name: str) -> bool {
     name == "Quickshell" || name == "OSmundLayout" || name == "Hyprland" || name == "I3" || name == "Qt" || name == "JSON"
         || name == "Math" || name == "Object" || name == "Array" || name == "String"
-        || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || name == "Error"
+        || name == "Number" || name == "Date" || name == "Set" || name == "RegExp" || is_error_name(name)
         || name == "WlrLayer" || name == "WlrKeyboardFocus" || name == "ExclusionMode"
         || name == "Easing" || name == "Item" || name == "ShapePath" || name == "Font" || name == "Text" || name == "Accessible"
         || name == "DesktopEntries" || name == "Pipewire" || name == "UPower" || name == "UPowerDeviceState" || name == "PowerProfiles" || name == "PowerProfile"
@@ -4457,7 +4683,7 @@ priv fn is_global(name: str) -> bool {
         || name == "Polkit" || name == "Pam" || name == "PamResult"
         || name == "ToplevelManager" || name == "WindowManager"
         || name == "Window" || name == "Animation" || name == "TextInput" || name == "SystemClock"
-        || name == "Image" || name == "Edges" || name == "PopupAdjustment"
+        || name == "Image" || name == "Edges" || name == "PopupAdjustment" || is_named_type(name)
 }
 
 priv fn Engine.resolve_ident(mut e: Engine, doc_id: u32, node_id: u32, scope_root: u32, name: str) -> osmund_shell.value.QmlVal {
@@ -4528,7 +4754,7 @@ priv fn Engine.resolve_ident(mut e: Engine, doc_id: u32, node_id: u32, scope_roo
         }
         if e.nodes[node_id.to_u64()].methods.len() > 0u64 {
             if e.nodes[node_id.to_u64()].methods.get_view(name) is .Some(m) {
-                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
+                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: node_id, module_oid: osmund_shell.value.INVALID_REF, scope: e.scope_of(node_id, m.inside), env: osmund_shell.value.INVALID_REF }
             }
         }
     }
@@ -4540,7 +4766,7 @@ priv fn Engine.resolve_ident(mut e: Engine, doc_id: u32, node_id: u32, scope_roo
         }
         if e.nodes[scope_root.to_u64()].methods.len() > 0u64 {
             if e.nodes[scope_root.to_u64()].methods.get_view(name) is .Some(m) {
-                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
+                return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: scope_root, module_oid: osmund_shell.value.INVALID_REF, scope: e.scope_of(scope_root, m.inside), env: osmund_shell.value.INVALID_REF }
             }
         }
     }
@@ -4558,7 +4784,7 @@ priv fn Engine.resolve_ident(mut e: Engine, doc_id: u32, node_id: u32, scope_roo
             return e.get_prop_by_sym(outer, sym)
         }
         if e.nodes[outer.to_u64()].methods.get_view(name) is .Some(m) {
-            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: outer, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
+            return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: outer, module_oid: osmund_shell.value.INVALID_REF, scope: e.scope_of(outer, m.inside), env: osmund_shell.value.INVALID_REF }
         }
     }
     // 5c. A list row's own names, and the row itself as `model`
@@ -4779,6 +5005,10 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
                 return .Array { id: e.heap.alloc_array(move out) }
             }
             if prop == "contentItem" { return .NodeRef { id: id } }
+            if prop == "point" && id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].kind == .HoverHandler {
+                let had = e.get_prop(id, "point")
+                return if had is .Object { .. } { had } else { e.hover_point(0.0, 0.0) }
+            }
             if prop == "Window" { return .Str { v: "__GLOBAL__Window" } }
             if prop == "count" && id.to_u64() < e.nodes.len() {
                 let k = e.nodes[id.to_u64()].kind
@@ -4790,7 +5020,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
             }
             if id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].methods.len() > 0u64 {
                 if e.nodes[id.to_u64()].methods.get_view(prop) is .Some(m) {
-                    return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id, module_oid: osmund_shell.value.INVALID_REF, env: osmund_shell.value.INVALID_REF }
+                    return .Func { doc_id: m.doc_id, body_expr: osmund_shell.ast.NO_NODE, body_stmt: m.body_stmt, params: m.params.clone(), owner_node: id, module_oid: osmund_shell.value.INVALID_REF, scope: e.scope_of(id, m.inside), env: osmund_shell.value.INVALID_REF }
                 }
             }
             // A binding also waits for a property that comes with a file still to be read
@@ -4876,6 +5106,7 @@ pub fn Engine.service_used(e: Engine, gname: str) -> bool {
 
 priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_shell.value.QmlVal {
     e.record_service(gname)
+    if is_named_type(gname) && type_constant(gname, prop) is .Some(v) { return .Int { v: v } }
     if gname == "Quickshell" {
         if prop == "screens" { return .Array { id: e.screen_arr_id } }
         if prop == "layout" {
@@ -5250,7 +5481,12 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "TileHorizontally" { return .Int { v: 5i64 } }
         if prop == "Pad" { return .Int { v: 6i64 } }
     }
-    if gname == "Text" {
+    if gname == "Text" || gname == "TextEdit" || gname == "TextInput" {
+        if prop == "PlainText" { return .Int { v: 0i64 } }
+        if prop == "RichText" { return .Int { v: 1i64 } }
+        if prop == "AutoText" { return .Int { v: 2i64 } }
+        if prop == "MarkdownText" { return .Int { v: 3i64 } }
+        if prop == "StyledText" { return .Int { v: 4i64 } }
         if prop == "ElideLeft" { return .Int { v: 0i64 } }
         if prop == "ElideRight" { return .Int { v: 1i64 } }
         if prop == "ElideMiddle" { return .Int { v: 2i64 } }
@@ -5582,13 +5818,19 @@ priv fn Engine.eval_builtin_call(
     }
     if gname == "console" {
         let line = ""
-        for a in args { line = if line.is_empty() { osmund_shell.value.to_string(a) } else { "$line ${osmund_shell.value.to_string(a)}" } }
+        for a in args {
+            // Quickshell shows a list in brackets
+            let shown = if a is .Array { .. } { "[${e.text(a)}]" } else { e.text(a) }
+            line = if line.is_empty() { shown } else { "$line $shown" }
+        }
         e.console.push(line)
         return .Undefined
     }
     if gname == "JSON" {
         if method == "parse" && args.len() >= 1u64 {
-            return osmund_shell.value.parse_json_val(mut e.heap, osmund_shell.value.to_string(args[0u64]))
+            if osmund_shell.value.try_json_val(mut e.heap, osmund_shell.value.to_string(args[0u64])) is .Some(got) { return got }
+            e.throw_error(INVALID_NODE, "SyntaxError", "JSON.parse: Parse error")
+            return .Undefined
         }
         if method == "stringify" && args.len() >= 1u64 {
             return .Str { v: osmund_shell.value.val_to_json(e.heap, args[0u64]) }
@@ -6217,7 +6459,7 @@ priv fn Engine.eval_method_on_val(
                 let sep = if args.len() >= 1u64 { osmund_shell.value.to_string(args[0u64]) } else { "," }
                 let n = e.heap.arr_len(id)
                 let parts: Vec<str> = Vec.with_capacity(n)
-                for k in 0..n { parts.push(osmund_shell.value.to_string(e.heap.arr_get(id, k))) }
+                for k in 0..n { let one = e.heap.arr_get(id, k); parts.push(if one is .Undefined | .Null { "" } else { e.text(one) }) }
                 return .Str { v: std.text.join(parts, sep) }
             }
             if method == "filter" && args.len() >= 1u64 {
@@ -6575,7 +6817,8 @@ priv fn Engine.eval_expr(
     scope_root: u32,
     expr_id: u32,
 ) -> osmund_shell.value.QmlVal {
-    if expr_id == osmund_shell.ast.NO_NODE || e.eval_depth > MAX_EVAL_DEPTH { return .Undefined }
+    if expr_id == osmund_shell.ast.NO_NODE || e.throwing { return .Undefined }
+    if e.eval_depth > MAX_EVAL_DEPTH { e.throw_error(doc_id, "RangeError", "Maximum call stack size exceeded."); return .Undefined }
     let di = doc_id.to_u64()
     if di >= e.docs.len() || expr_id.to_u64() >= e.docs[di].arena.exprs.len() { return .Undefined }
     e.eval_depth += 1u32
@@ -6596,7 +6839,13 @@ priv fn Engine.eval_expr(
         .Member { obj, prop, .. } => {
             let obj_id = obj
             let prop_name = prop.clone()
+            if prop_name == "view" || prop_name == "isCurrentItem" {
+                if e.docs[di].arena.exprs[obj_id.to_u64()] is .Ident { name } {
+                    if name == "ListView" || name == "GridView" { return e.of_its_view(node_id, prop_name) }
+                }
+            }
             let base = e.eval_expr(doc_id, node_id, scope_root, obj_id)
+            if e.of_nothing(doc_id, base, expr_id, prop_name, false) { return .Undefined }
             return e.eval_member(base, prop_name)
         }
         .Index { obj, idx, .. } => {
@@ -6604,6 +6853,7 @@ priv fn Engine.eval_expr(
             let idx_id = idx
             let base = e.eval_expr(doc_id, node_id, scope_root, obj_id)
             let iv = e.eval_expr(doc_id, node_id, scope_root, idx_id)
+            if e.of_nothing(doc_id, base, expr_id, osmund_shell.value.to_string(iv), false) { return .Undefined }
             return match base {
                 .Array { id } => {
                     let k = osmund_shell.value.to_i64(iv)
@@ -6690,6 +6940,13 @@ priv fn Engine.eval_expr(
             }
             let lv = e.eval_expr(doc_id, node_id, scope_root, l_id)
             let rv = e.eval_expr(doc_id, node_id, scope_root, r_id)
+            if e.throwing { return .Undefined }
+            if b_op == .InstanceOf { return .Bool { v: e.made_by(lv, rv) } }
+            // Lists and errors have a text of their own
+            if b_op == .Add || b_op == .AddAssign {
+                if lv is .Array { .. } | .Object { .. } { lv = .Str { v: e.text(lv) } }
+                if rv is .Array { .. } | .Object { .. } { rv = .Str { v: e.text(rv) } }
+            }
             let out = eval_binop_values(b_op, lv, rv)
             if b_op == .AddAssign || b_op == .SubAssign || b_op == .MulAssign || b_op == .DivAssign || b_op == .ModAssign || b_op == .BitOrAssign || b_op == .BitAndAssign {
                 e.eval_assign_target(doc_id, node_id, scope_root, l_id, out.clone())
@@ -6706,38 +6963,10 @@ priv fn Engine.eval_expr(
         .Bool { val } => .Bool { v: val }
         .Number { val, is_int, int_val } => if is_int { .Int { v: int_val } } else { .Num { v: val } }
         .Str { val } => .Str { v: val }
-        .Template { raw } => {
-            if !raw.contains("$${") { return .Str { v: raw } }
-            let bs: [u8] = raw
-            let out = std.bytes.Bytes.with_capacity(bs.len() + 16u64)
-            let i: u64 = 0u64
-            while i < bs.len() {
-                if bs[i] == 36u8 && i + 1u64 < bs.len() && bs[i + 1u64] == 123u8 {
-                    let start = i + 2u64
-                    let j = start
-                    let depth: u32 = 1u32
-                    while j < bs.len() && depth > 0u32 {
-                        if bs[j] == 123u8 { depth += 1u32 }
-                        else if bs[j] == 125u8 { depth -= 1u32; if depth == 0u32 { break } }
-                        j += 1u64
-                    }
-                    let expr_txt = raw[start..j].trim()
-                    // Evaluate simple identifier / member chain or parsed sub-expression
-                    let sub_doc = osmund_shell.parser.parse_js_library("__tpl__", "return (${expr_txt});")
-                    let sub_id = e.docs.len().to_u32()
-                    e.docs.push(move sub_doc)
-                    if e.docs[sub_id.to_u64()].js_stmts.len() > 0u64 {
-                        let sid = e.docs[sub_id.to_u64()].js_stmts[0u64]
-                        let sv = e.eval_stmt(sub_id, node_id, scope_root, sid).val
-                        out.push_str(osmund_shell.value.to_string(sv))
-                    }
-                    i = if j < bs.len() { j + 1u64 } else { j }
-                    continue
-                }
-                out.push_byte(bs[i])
-                i += 1u64
-            }
-            .Str { v: out.to_str() ?? raw }
+        .Template { parts } => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            for part in parts { let v = e.eval_expr(doc_id, node_id, scope_root, part); out.push_str(e.text(v)) }
+            .Str { v: out.to_str() ?? "" }
         }
         .Regex { pattern, flags } => .RegExp { pattern: pattern, flags: flags }
         .This => if node_id != INVALID_NODE { .NodeRef { id: node_id } } else { .Undefined }
@@ -6783,15 +7012,15 @@ priv fn Engine.eval_expr(
                 // Reference first statement or wrap block: find existing stmt if 1
                 if body_stmts.len() == 1u64 { body_stmts[0u64] } else { body_stmts[0u64] }
             } else { osmund_shell.ast.NO_NODE }
-            .Func { doc_id: doc_id, body_expr: body_expr, body_stmt: bstmt, params: params, owner_node: node_id, module_oid: e.cur_module_oid, env: e.heap.hold_frame(e.env) }
+            .Func { doc_id: doc_id, body_expr: body_expr, body_stmt: bstmt, params: params, owner_node: node_id, module_oid: e.cur_module_oid, scope: scope_root, env: e.heap.hold_frame(e.env) }
         }
         .BlockExpr { stmts } => {
             e.push_scope(true)
-            e.hoist(doc_id, node_id, stmts)
+            e.hoist(doc_id, node_id, scope_root, stmts)
             let res = osmund_shell.value.QmlVal.Undefined
             for sid in stmts {
                 let f = e.eval_stmt(doc_id, node_id, scope_root, sid)
-                if f.returned { res = f.val; break }
+                if f.returned || f.thrown { res = f.val; break }
                 res = f.val
             }
             e.pop_scope()
@@ -6882,6 +7111,7 @@ priv fn Engine.eval_expr(
                 eval_args.push(move av)
             }
 
+            if e.throwing { return .Undefined }
             let cexpr = e.docs[di].arena.exprs[callee.to_u64()].clone()
             if is_new {
                 if cexpr is .Ident { name } {
@@ -6906,12 +7136,7 @@ priv fn Engine.eval_expr(
                         let flg = if eval_args.len() >= 2u64 { osmund_shell.value.to_string(eval_args[1u64]) } else { "" }
                         return .RegExp { pattern: move pat, flags: move flg }
                     }
-                    if name == "Error" {
-                        let oid = e.heap.alloc_object()
-                        let msg = if eval_args.len() >= 1u64 { osmund_shell.value.to_string(eval_args[0u64]) } else { "" }
-                        e.heap.obj_set(oid, "message", .Str { v: move msg })
-                        return .Object { id: oid }
-                    }
+                    if is_error_name(name) { return e.new_error(name, if eval_args.len() >= 1u64 { e.text(eval_args[0u64]) } else { "" }) }
                 }
                 return .Object { id: e.heap.alloc_object() }
             }
@@ -6925,6 +7150,7 @@ priv fn Engine.eval_expr(
                     if oexpr is .Ident { name } { let _ = e.assign_local(name, .Date { ms: to }) }
                     return .Int { v: to }
                 }
+                if e.of_nothing(doc_id, base, callee, prop, true) { return .Undefined }
                 return e.eval_method_on_val(base, prop, eval_args)
             }
             // Direct function call `foo(args)`
@@ -6946,8 +7172,9 @@ priv fn Engine.eval_expr(
                     return .Bool { v: f == f && f != inf && f != -inf }
                 }
                 if name == "String" && eval_args.len() >= 1u64 {
-                    return .Str { v: osmund_shell.value.to_string(eval_args[0u64]) }
+                    return .Str { v: e.text(eval_args[0u64]) }
                 }
+                if is_error_name(name) { return e.new_error(name, if eval_args.len() >= 1u64 { e.text(eval_args[0u64]) } else { "" }) }
                 if name == "Number" && eval_args.len() >= 1u64 {
                     return .Num { v: osmund_shell.value.to_f64(eval_args[0u64]) }
                 }
@@ -7139,6 +7366,24 @@ priv fn str_order(a: str, b: str) -> i32 {
     if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
 }
 
+/// `v instanceof Error` and the like.
+priv fn Engine.made_by(e: Engine, v: osmund_shell.value.QmlVal, by: osmund_shell.value.QmlVal) -> bool {
+    let .Str { v: named } = by else { return false }
+    if !named.starts_with("__GLOBAL__") { return false }
+    let name = named[10u64..named.len()].clone()
+    match v {
+        .Array { .. } => name == "Array" || name == "Object"
+        .Date { .. } => name == "Date" || name == "Object"
+        .RegExp { .. } => name == "RegExp" || name == "Object"
+        .Object { id } => {
+            if name == "Object" { return true }
+            if name == "Set" { return e.heap.obj_has(id, "__is_set") }
+            e.is_error(v) && (name == "Error" || osmund_shell.value.to_string(e.heap.obj_get(id, "name")) == name)
+        }
+        _ => false
+    }
+}
+
 priv fn eval_binop_values(
     op: osmund_shell.ast.BinOp,
     lv: osmund_shell.value.QmlVal,
@@ -7327,7 +7572,7 @@ priv fn Engine.eval_assign_target(
     move val: osmund_shell.value.QmlVal,
 ) {
     let di = doc_id.to_u64()
-    if di >= e.docs.len() || target_expr.to_u64() >= e.docs[di].arena.exprs.len() { return }
+    if di >= e.docs.len() || target_expr.to_u64() >= e.docs[di].arena.exprs.len() || e.throwing { return }
     let t = e.docs[di].arena.exprs[target_expr.to_u64()].clone()
     match t {
         .Ident { name } => {
@@ -7340,6 +7585,7 @@ priv fn Engine.eval_assign_target(
         }
         .Member { obj, prop, .. } => {
             let base = e.eval_expr(doc_id, node_id, scope_root, obj)
+            if e.of_nothing(doc_id, base, target_expr, prop, false) { return }
             match base {
                 .NodeRef { id } => e.assign(id, prop, move val)
                 .Object { id } => {
@@ -7404,7 +7650,20 @@ priv fn Engine.eval_stmt(
     scope_root: u32,
     stmt_id: u32,
 ) -> EvalFlow {
-    if stmt_id == osmund_shell.ast.NO_NODE || e.eval_depth > MAX_EVAL_DEPTH { return flow_ok(.Undefined) }
+    if stmt_id == osmund_shell.ast.NO_NODE { return flow_ok(.Undefined) }
+    if e.throwing { return flow_thrown() }
+    let f = e.eval_stmt_in(doc_id, node_id, scope_root, stmt_id)
+    // Whatever threw, in it or in what it called, ends it here
+    if e.throwing { flow_thrown() } else { f }
+}
+
+priv fn Engine.eval_stmt_in(
+    mut e: Engine,
+    doc_id: u32,
+    node_id: u32,
+    scope_root: u32,
+    stmt_id: u32,
+) -> EvalFlow {
     let di = doc_id.to_u64()
     if di >= e.docs.len() || stmt_id.to_u64() >= e.docs[di].arena.stmts.len() { return flow_ok(.Undefined) }
 
@@ -7414,7 +7673,7 @@ priv fn Engine.eval_stmt(
         .Expr { expr } => flow_ok(e.eval_expr(doc_id, node_id, scope_root, expr))
         .Block { stmts } => {
             e.push_scope(false)
-            e.hoist(doc_id, node_id, stmts)
+            e.hoist(doc_id, node_id, scope_root, stmts)
             let last = flow_ok(.Undefined)
             for sid in stmts {
                 let f = e.eval_stmt(doc_id, node_id, scope_root, sid)
@@ -7541,13 +7800,24 @@ priv fn Engine.eval_stmt(
             }
             flow_ok(.Undefined)
         }
-        .Try { body, catch_body, finally_body, .. } => {
+        .Try { body, catch_var, catch_body, finally_body } => {
             let f = e.eval_stmt(doc_id, node_id, scope_root, body)
             if f.thrown && catch_body != osmund_shell.ast.NO_NODE {
+                let what = std.mem.replace(mut e.thrown, osmund_shell.value.QmlVal.Undefined)
+                e.throwing = false
+                e.push_scope(false)
+                if !catch_var.is_empty() { e.define_var(catch_var, move what) }
                 f = e.eval_stmt(doc_id, node_id, scope_root, catch_body)
+                e.pop_scope()
             }
             if finally_body != osmund_shell.ast.NO_NODE {
-                let _ = e.eval_stmt(doc_id, node_id, scope_root, finally_body)
+                // It runs whatever happened, and what happened goes on after it, unless it leaves by itself
+                let was = std.mem.replace(mut e.throwing, false)
+                let what = std.mem.replace(mut e.thrown, osmund_shell.value.QmlVal.Undefined)
+                let last = e.eval_stmt(doc_id, node_id, scope_root, finally_body)
+                if last.returned || last.broke || last.continued || last.thrown { return last }
+                e.throwing = was
+                e.thrown = what
             }
             f
         }
@@ -7561,7 +7831,12 @@ priv fn Engine.eval_stmt(
         .Continue => EvalFlow { val: .Undefined, returned: false, broke: false, continued: true, thrown: false }
         .Throw { expr } => {
             let v = e.eval_expr(doc_id, node_id, scope_root, expr)
-            EvalFlow { val: move v, returned: false, broke: false, continued: false, thrown: true }
+            if !e.throwing {
+                e.thrown = move v
+                e.thrown_in = doc_id
+                e.throwing = true
+            }
+            flow_thrown()
         }
         .FuncStmt { name, params, body } => {
             let fv = osmund_shell.value.QmlVal.Func {
@@ -7571,6 +7846,7 @@ priv fn Engine.eval_stmt(
                 params: params
                 owner_node: node_id
                 module_oid: e.cur_module_oid
+                scope: scope_root
                 env: e.heap.hold_frame(e.env)
             }
             e.define_var(name, move fv)
@@ -8073,4 +8349,33 @@ test "a library's functions and whoever imports it share its variables, and code
         std.sys.Fs.remove_tree(dir)?
         std.test.assert_eq("library", got, "30,3,3,item,item,12000")
     }
+}
+
+test "code in an inline component sees the component's own ids, and its user's code the user's" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("inline.qml", "Item { id: root; property string got: ''; property string word: 'outer'; component Chip: Item { id: chip; property string word: 'chip'; property int n: 0; signal hit(); function mine() { return chip.word; } property var held: () => chip.word + n; onHit: root.got += chip.word + ' '; onNChanged: root.got += 'n' + chip.n + ' ' } Chip { id: a; word: 'a'; onHit: root.got += root.word + ' ' } Chip { id: b; word: 'b' } function go() { a.hit(); b.hit(); b.n = 2; const later = [a.mine, b.mine]; return [a.mine(), b.mine(), b.held(), later[0](), later[1]()].join(); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    std.test.assert_eq("called", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "a,b,b2,a,b")
+    std.test.assert_eq("heard", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "a outer b n2 ")
+}
+
+test "what is thrown reaches whoever catches it, and a failed binding keeps its value" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("throw.qml", "Item { id: root; property var thing: ({ w: 4 }); property int w: thing.w; property string got: ''; onWChanged: { got += 'w' + w + ' '; null.x; got += 'never'; } function deep() { throw new TypeError('no'); } function go() { const out = []; try { deep(); out.push('never'); } catch (e) { out.push(`$${e}`); } finally { out.push('end'); } try { JSON.parse('{'); } catch (e) { out.push(e.name); } root.w; return out.join(); } function lose() { thing = null; } function fail() { deep(); } }")
+    eng.flush_bindings()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    std.test.assert_eq("caught", osmund_shell.value.to_string(eng.invoke_method(rid, "go", none)), "TypeError: no,end,SyntaxError")
+    std.test.assert_eq("a handler ends where it fails", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "w4 ")
+    let _ = eng.invoke_method(rid, "lose", none)
+    eng.flush_bindings()
+    std.test.assert_eq("kept", osmund_shell.value.to_i64(eng.get_prop(rid, "w")), 4i64)
+    let _ = eng.invoke_method(rid, "fail", none)
+    eng.tell_failed()
+    let said = std.text.join(eng.console, "\n")
+    assert said.contains("Cannot read property 'x' of null") && said.contains("Cannot read property 'w' of null (in `w` of a Item)") && said.contains("TypeError: no")
+    // Said once, however often it happens
+    let before = eng.console.len()
+    let _ = eng.invoke_method(rid, "fail", none)
+    assert eng.console.len() == before
 }

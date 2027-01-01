@@ -419,6 +419,7 @@ pub fn ShellRuntime.load_new_components(mut rt: ShellRuntime) needs { std.sys.Fs
         if rt.eng.nodes.len() > MAX_NODES { break }
     }
     // Now their items are all there
+    rt.eng.run_held()
     if rt.eng.completed_waits { rt.eng.flush_bindings(); rt.eng.fire_completed_handlers() }
     let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
     for id in std.mem.replace(mut rt.eng.loading, Vec.new()) { if rt.eng.nodes[id.to_u64()].alive { rt.eng.invoke_handler(id, "onLoaded", none) } }
@@ -2438,12 +2439,20 @@ test "runtime executes Process + StdioCollector and propagates stdout reactively
 
 test "runtime loads real OSmund TopBar.qml with BatteryHelper.js library import" {
     provide { std.sys.Host } {
-        let bar_qml = "/home/jordan/osmund/core/ui/quickshell/panels/TopBar.qml"
-        if !(std.sys.Fs.exists(bar_qml) ?? false) { return }
+        let ui = "/home/jordan/osmund/core/ui/quickshell"
+        if !(std.sys.Fs.exists(std.path.join(ui, "panels/TopBar.qml")) ?? false) { return }
+        // In a shell of its own, with the folders it takes its theme and controls from
+        let d = "build/bar-test"
+        std.sys.Fs.make_dir_all(d)?
+        // The links go one by one: what they point to is somebody's work
+        for part in ["panels", "theme", "controls", "overlays"] { let _ = try { std.sys.Fs.remove(std.path.join(d, part))? } catch { _ => {} } }
+        for part in ["panels", "theme", "controls", "overlays"] { std.sys.Fs.symlink(std.path.join(ui, part), std.path.join(d, part))? }
+        std.sys.write_text(std.path.join(d, "shell.qml"), "import Quickshell\nimport 'panels'\nShellRoot { TopBar { } }")?
         let rt = ShellRuntime.new(1920i32, 1080i32)
-        let ok = rt.boot(bar_qml, false)
+        let ok = rt.boot(std.path.join(d, "shell.qml"), false)
+        for part in ["panels", "theme", "controls", "overlays"] { std.sys.Fs.remove(std.path.join(d, part))? }
         assert ok
-        let rid = rt.eng.root_node
+        let rid = rt.eng.nodes[rt.eng.root_node.to_u64()].children[0u64]
         assert rt.eng.nodes[rid.to_u64()].comp_w == 1920i32
         assert rt.eng.nodes[rid.to_u64()].comp_h == 24i32
         assert rt.eng.js_libs.contains("BatteryHelper")

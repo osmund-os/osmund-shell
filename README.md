@@ -11,7 +11,7 @@ The desktop and mobile shell of [OSmund](https://osmund.uk): top bar, panels, do
 
 It runs OSmund's own desktop QML. It is **not** yet a general replacement for Quickshell. Measured on 31 December 2026 against Quickshell 0.3.2:
 
-- **JavaScript:** 100 of our 108 test cases give the answer Node gives (`tests/parity/js_cases.txt`; the other eight are marked `not_yet` in `js_answers.json`). Missing: classes, `new` on your own functions, generators, getters and setters, and `Symbol`. `Object.freeze` doesn't stop changes. This is our own set of cases, not test262.
+- **JavaScript:** 115 of our 123 test cases give the answer Node gives (`tests/parity/js_cases.txt`; the other eight are marked `not_yet` in `js_answers.json`). Missing: classes, `new` on your own functions, generators, getters and setters, and `Symbol`. `Object.freeze` doesn't stop changes. This is our own set of cases, not test262.
 - **Two ways to draw on Linux.** The default goes through the GPU. `OSMUND_SHELL_DISPLAY=direct` shares finished pixels with the compositor instead. OSmund's shell, idle, in the same hidden 1920x1080 session:
 
   | | PSS | RSS | Graphics memory | Idle CPU |

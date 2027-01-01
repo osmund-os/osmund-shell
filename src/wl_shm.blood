@@ -483,7 +483,7 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
             c.windows[i].w = if w > 0i32 { w } else { c.windows[i].ask_w }
             c.windows[i].h = if h > 0i32 { h } else { c.windows[i].ask_h }
             // What was shown meanwhile was cut to the old size
-            if c.windows[i].ready && (was_w != c.windows[i].w || was_h != c.windows[i].h) { let id = c.windows[i].id; c.say(SIZED, id) }
+            if was_w != c.windows[i].w || was_h != c.windows[i].h { c.input.push(Input { kind: SIZED, window: c.windows[i].id, x: c.windows[i].w, y: c.windows[i].h, what: 1u32, letter: 0u32, mods: 0i32 }) }
             c.windows[i].ready = true
             return
         }

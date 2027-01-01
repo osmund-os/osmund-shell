@@ -750,6 +750,20 @@ pub fn LayoutEngine.compute(
     le.own = move kinds
 }
 
+/// The edge a bar keeps for itself: 0 left, 1 right, 2 top, 3 bottom. Nothing for one in a corner or in the middle.
+priv fn kept_side(a: u32) -> u64 {
+    let l = (a & osmund_shell.reactive.ANC_LEFT) != 0u32
+    let r = (a & osmund_shell.reactive.ANC_RIGHT) != 0u32
+    let t = (a & osmund_shell.reactive.ANC_TOP) != 0u32
+    let b = (a & osmund_shell.reactive.ANC_BOTTOM) != 0u32
+    if l == r { if t && !b { 2u64 } else if b && !t { 3u64 } else { 9u64 } }
+    else if t == b { if l { 0u64 } else { 1u64 } } else { 9u64 }
+}
+
+priv fn edge_margin(n: osmund_shell.reactive.SceneNode, bit: u32, own: f64) -> i32 {
+    if (n.margins_set & bit) != 0u32 { own.to_i32() } else { n.anchor_margin.to_i32() }
+}
+
 /// The same for a tree whose items are already sorted. While `shape` stays what it was, only what was
 /// showing can stop doing so.
 pub fn LayoutEngine.compute_with(
@@ -778,24 +792,19 @@ pub fn LayoutEngine.compute_with(
     let sv_w = std.num.max(vp_w - sv_x - std.num.max(le.safe_right, 0i32), 1i32)
     let sv_h = std.num.max(vp_h - sv_y - std.num.max(le.safe_bottom, 0i32), 1i32)
 
-    // The edges that bars keep for themselves; other panels go inside them
-    let bar_l: i32 = 0i32
-    let bar_r: i32 = 0i32
-    let bar_t: i32 = 0i32
-    let bar_b: i32 = 0i32
-    for wid in kinds.windows {
-        let i = wid.to_u64()
-        if nodes[i].kind != .PanelWindow || nodes[i].exclusive_zone <= 0i32 || !nodes[i].visible || !nodes[i].alive { continue }
-        let z = nodes[i].exclusive_zone
-        let a = nodes[i].anchors_mask
-        let across = (a & osmund_shell.reactive.ANC_LEFT) != 0u32 && (a & osmund_shell.reactive.ANC_RIGHT) != 0u32
-        let along = (a & osmund_shell.reactive.ANC_TOP) != 0u32 && (a & osmund_shell.reactive.ANC_BOTTOM) != 0u32
-        if along && !across {
-            if (a & osmund_shell.reactive.ANC_LEFT) != 0u32 { bar_l = std.num.max(bar_l, z) }
-            else if (a & osmund_shell.reactive.ANC_RIGHT) != 0u32 { bar_r = std.num.max(bar_r, z) }
-        } else if !along {
-            if (a & osmund_shell.reactive.ANC_TOP) != 0u32 { bar_t = std.num.max(bar_t, z) }
-            else if (a & osmund_shell.reactive.ANC_BOTTOM) != 0u32 { bar_b = std.num.max(bar_b, z) }
+    // The edges that bars keep for themselves: left, right, top, bottom. They add up: each bar goes inside those
+    // before it, from the front layer to the back, and all other panels go inside them all
+    let kept: [i32; 4] = [0i32, 0i32, 0i32, 0i32]
+    for layer in [3u32, 2u32, 1u32, 0u32] {
+        for wid in kinds.windows {
+            let i = wid.to_u64()
+            if nodes[i].kind != .PanelWindow || nodes[i].wlr_layer != layer { continue }
+            nodes[i].kept_before = kept
+            if nodes[i].exclusive_zone <= 0i32 || !nodes[i].visible || !nodes[i].alive { continue }
+            let side = kept_side(nodes[i].anchors_mask)
+            if side > 3u64 { continue }
+            let out = match side { 0u64 => edge_margin(nodes[i], 1u32, nodes[i].anchor_left_m), 1u64 => edge_margin(nodes[i], 2u32, nodes[i].anchor_right_m), 2u64 => edge_margin(nodes[i], 4u32, nodes[i].anchor_top_m), _ => edge_margin(nodes[i], 8u32, nodes[i].anchor_bottom_m) }
+            kept[side] += nodes[i].exclusive_zone + out
         }
     }
 
@@ -862,11 +871,12 @@ pub fn LayoutEngine.compute_with(
                 w = entry.parent_w
                 h = entry.parent_h
             } else if kind == .PanelWindow {
-                let inside = nodes[ni].exclusive_zone == 0i32
-                let px = sv_x + (if inside { bar_l } else { 0i32 })
-                let py = sv_y + (if inside { bar_t } else { 0i32 })
-                let pw = if inside { std.num.max(sv_w - bar_l - bar_r, 1i32) } else { sv_w }
-                let ph = if inside { std.num.max(sv_h - bar_t - bar_b, 1i32) } else { sv_h }
+                // A negative zone lies over everything, bars included
+                let off: [i32; 4] = if nodes[ni].exclusive_zone == 0i32 { kept } else if nodes[ni].exclusive_zone > 0i32 { nodes[ni].kept_before } else { [0i32, 0i32, 0i32, 0i32] }
+                let px = sv_x + off[0u64]
+                let py = sv_y + off[2u64]
+                let pw = std.num.max(sv_w - off[0u64] - off[1u64], 1i32)
+                let ph = std.num.max(sv_h - off[2u64] - off[3u64], 1i32)
                 let has_l = (anc & osmund_shell.reactive.ANC_LEFT) != 0u32
                 let has_r = (anc & osmund_shell.reactive.ANC_RIGHT) != 0u32
                 let has_t = (anc & osmund_shell.reactive.ANC_TOP) != 0u32
@@ -874,6 +884,8 @@ pub fn LayoutEngine.compute_with(
                 if has_l && has_r {
                     x = px + m_l
                     w = std.num.max(pw - m_l - m_r, 1i32)
+                    // Another program's bars count too, and only the compositor knows them. They only take room
+                    if nodes[ni].given_w > 0i32 { w = std.num.min(w, nodes[ni].given_w) }
                 } else if has_r {
                     if w <= 0i32 { w = 340i32 }
                     x = px + pw - w - m_r
@@ -887,6 +899,7 @@ pub fn LayoutEngine.compute_with(
                 if has_t && has_b {
                     y = py + m_t
                     h = std.num.max(ph - m_t - m_b, 1i32)
+                    if nodes[ni].given_h > 0i32 { h = std.num.min(h, nodes[ni].given_h) }
                 } else if has_b {
                     if h <= 0i32 { h = 48i32 }
                     y = py + ph - h - m_b
@@ -1252,5 +1265,22 @@ test "what is in a ClippingRectangle begins inside its border" {
                 std.test.assert_eq("$name with an edge of $edge", (eng.nodes[i].abs_x, eng.nodes[i].abs_y, eng.nodes[i].comp_w), (x, y, w))
             }
         }
+    }
+}
+
+test "bars on one edge go one inside the other, and the rest inside them all" {
+    let eng = osmund_shell.reactive.Engine.new()
+    let rid = eng.load_qml_source("edges.qml", "ShellRoot { PanelWindow { id: back; WlrLayershell.layer: WlrLayer.Bottom; anchors { top: true; left: true; right: true } implicitHeight: 20; exclusiveZone: 20 } PanelWindow { id: front; anchors { top: true; left: true; right: true } implicitHeight: 30; exclusiveZone: 30; margins.top: 4 } PanelWindow { id: side; anchors { left: true; top: true; bottom: true } implicitWidth: 50; exclusiveZone: 50 } PanelWindow { id: corner; anchors { right: true; bottom: true } implicitWidth: 60; implicitHeight: 60; exclusiveZone: 60 } PanelWindow { id: page; anchors { top: true; bottom: true; left: true; right: true } } PanelWindow { id: over; exclusionMode: ExclusionMode.Ignore; anchors { top: true; bottom: true; left: true; right: true } } }")
+    eng.flush_bindings()
+    let le = LayoutEngine.new()
+    le.compute(mut eng.nodes, rid, 400i32, 300i32)
+    let want: [(str, [i32; 4]); 5] = [
+        ("front", [0i32, 4i32, 400i32, 30i32]), ("side", [0i32, 34i32, 50i32, 266i32]), ("back", [50i32, 34i32, 350i32, 20i32]),
+        ("page", [50i32, 54i32, 350i32, 246i32]), ("over", [0i32, 0i32, 400i32, 300i32]),
+    ]
+    for (name, box) in want {
+        let n = (eng.nodes[rid.to_u64()].id_map.get_view(name) ?? 0u32).to_u64()
+        let got = [eng.nodes[n].abs_x, eng.nodes[n].abs_y, eng.nodes[n].comp_w, eng.nodes[n].comp_h]
+        for k in 0..4u64 { std.test.assert_eq("$name $k", got[k], box[k]) }
     }
 }

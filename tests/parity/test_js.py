@@ -115,6 +115,14 @@ def main():
     for c in want:
         if want[c].get("not_yet") and c not in wrong:
             print(f"now works, take its not_yet away: {c}")
+    # Text nobody expects, through every method and into text items: an exception at most, never a stop
+    with tempfile.TemporaryDirectory(prefix="osmund-js-") as d:
+        os.chmod(d, 0o700)
+        env = {k: v for k, v in os.environ.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY")} | {"HOME": d, "XDG_RUNTIME_DIR": d, "XDG_CONFIG_HOME": d}
+        r = subprocess.run([binary, "--headless", "--max-frames", "5", "-p", str(HERE / "odd_text.qml")], capture_output=True, text=True, timeout=60, env=env)
+    if r.returncode or "odd text done" not in r.stdout + r.stderr:
+        print("FAIL odd text stopped the shell\n" + (r.stdout + r.stderr)[-800:])
+        broken.append("odd text")
     print(f"{'FAIL' if broken else 'PASS'}: {len(want) - len(wrong)} of {len(want)} JavaScript cases answer as Node does")
     sys.exit(bool(broken))
 

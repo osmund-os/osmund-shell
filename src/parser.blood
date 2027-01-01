@@ -126,19 +126,19 @@ priv fn unquote_string(raw: str) -> str {
             else if nxt == 118u8 { out.push_byte(11u8); i += 2u64 }  // \v
             else if nxt == 10u8 { i += 2u64 }                        // goes on on the next line
             else if nxt == 120u8 && i + 3u64 < end {                 // \xXX
-                push_utf8_cp(mut out, parse_hex_u32(raw[(i + 2u64)..(i + 4u64)]))
+                push_utf8_cp(mut out, parse_hex_u32(raw[raw.floor_char_boundary((i + 2u64))..raw.floor_char_boundary((i + 4u64))]))
                 i += 4u64
             } else if nxt == 117u8 && i + 2u64 < end && bytes[i + 2u64] == 123u8 { // \u{XXXXX}
                 let j = i + 3u64
                 while j < end && bytes[j] != 125u8 { j += 1u64 }
-                push_utf8_cp(mut out, parse_hex_u32(raw[(i + 3u64)..j]))
+                push_utf8_cp(mut out, parse_hex_u32(raw[raw.floor_char_boundary((i + 3u64))..raw.floor_char_boundary(j)]))
                 i = j + 1u64
             } else if nxt == 117u8 && i + 5u64 < end {               // \uXXXX
-                let cp = parse_hex_u32(raw[(i + 2u64)..(i + 6u64)])
+                let cp = parse_hex_u32(raw[raw.floor_char_boundary((i + 2u64))..raw.floor_char_boundary((i + 6u64))])
                 i += 6u64
                 // Two halves of one character
                 if cp >= 0xD800u32 && cp < 0xDC00u32 && i + 5u64 < end && bytes[i] == 92u8 && bytes[i + 1u64] == 117u8 {
-                    let low = parse_hex_u32(raw[(i + 2u64)..(i + 6u64)])
+                    let low = parse_hex_u32(raw[raw.floor_char_boundary((i + 2u64))..raw.floor_char_boundary((i + 6u64))])
                     if low >= 0xDC00u32 && low < 0xE000u32 { cp = 0x10000u32 + ((cp - 0xD800u32) << 10u32) + (low - 0xDC00u32); i += 6u64 }
                 }
                 push_utf8_cp(mut out, cp)

@@ -828,6 +828,9 @@ pub struct Engine {
     heading: Vec<(u32, u32, osmund_shell.value.QmlVal)>
     /// An animation is writing, so no `Behavior` steps in
     playing: bool
+    /// Patterns made ready, by their flags and text
+    programs: Vec<osmund_shell.regex.Program>
+    program_at: Map<str, u32>
     sym_scale: u32
     sym_gradient: u32
     sym_fill_gradient: u32
@@ -995,6 +998,8 @@ pub fn Engine.new() -> Engine {
         behaviors: Map.new()
         heading: Vec.new()
         playing: false
+        programs: Vec.new()
+        program_at: Map.new()
         sym_scale: 0u32
         sym_gradient: 0u32
         sym_fill_gradient: 0u32
@@ -4449,15 +4454,48 @@ priv fn Engine.num(e: Engine, v: osmund_shell.value.QmlVal) -> f64 {
     if v is .Array { .. } | .Object { .. } { osmund_shell.value.js_num(.Str { v: e.text(v) }) } else { osmund_shell.value.js_num(v) }
 }
 
+priv fn caught(g: Option<str>) -> osmund_shell.value.QmlVal { if g is .Some(s) { .Str { v: s.clone() } } else { .Undefined } }
+
+/// The pattern made ready, as its place in `programs`. One that isn't a pattern is an exception.
+priv fn Engine.program(mut e: Engine, pattern: str, flags: str) -> Option<u64> {
+    let key = "$flags/$pattern"
+    if e.program_at.get_view(key) is .Some(at) { return .Some(at.to_u64()) }
+    let p = osmund_shell.regex.compile(pattern, flags)
+    if !p.error.is_empty() { e.throw_error(INVALID_NODE, "SyntaxError", p.error); return .None }
+    // A script that makes new ones all the time doesn't fill the memory
+    if e.programs.len() >= 500u64 { e.programs.clear(); e.program_at.clear() }
+    e.program_at.insert(move key, e.programs.len().to_u32())
+    e.programs.push(move p)
+    .Some(e.programs.len() - 1u64)
+}
+
+/// The pattern a method of a text was given, and its flags: itself, or a text that is made into one.
+priv fn pattern_of(v: osmund_shell.value.QmlVal, flags: str) -> (str, str) {
+    if v is .RegExp { r } { return (r.view().pattern.clone(), r.view().flags.clone()) }
+    (if v is .Undefined { "" } else { osmund_shell.value.to_string(v) }, flags.clone())
+}
+
+/// Up to `most` matches in `text`. None after an exception, also for a search that would take forever.
+priv fn Engine.search(mut e: Engine, pattern: str, flags: str, text: str, from: u64, most: u64) -> Option<Vec<osmund_shell.regex.MatchSpan>> {
+    let at = e.program(pattern, flags)?
+    let found = e.programs[at].find(text, from, most)
+    if found.gave_up { e.throw_error(INVALID_NODE, "Error", "Regular expression too complex: /$pattern/"); return .None }
+    .Some(std.mem.replace(mut found.list, Vec.new()))
+}
+
 priv fn Engine.new_regex(mut e: Engine, pattern: str, flags: str) -> osmund_shell.value.QmlVal {
+    if e.program(pattern, flags) is .None { return .Undefined }
     let last = if flags.contains("g") || flags.contains("y") { let start: Vec<osmund_shell.value.QmlVal> = Vec.new(); start.push(.Int { v: 0i64 }); e.heap.alloc_array(move start) } else { osmund_shell.value.INVALID_REF }
     osmund_shell.value.regex(pattern, flags, last)
 }
 
+/// Matches one call may find.
+const MOST_FOUND: u64 = 10_000_000u64
+
 /// What was found, its parts, and where.
 priv fn Engine.match_list(mut e: Engine, text: str, m: osmund_shell.regex.MatchSpan) -> osmund_shell.value.QmlVal {
     let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(m.groups.len())
-    for g in m.groups { out.push(.Str { v: g.clone() }) }
+    for g in m.groups { out.push(caught(g)) }
     let id = e.heap.alloc_array(move out)
     e.heap.found_at.insert(id, osmund_shell.strings.place(text, m.start).to_i64())
     .Array { id: id }
@@ -6955,65 +6993,53 @@ priv fn Engine.eval_method_on_val(
                 return .Int { v: osmund_shell.strings.index_of(v, osmund_shell.value.to_string(args[0u64]), from) }
             }
             if method == "search" && args.len() >= 1u64 {
-                let (pattern, flags) = match args[0u64] { .RegExp { r } => (r.view().pattern.clone(), r.view().flags.clone()), _ => (osmund_shell.value.to_string(args[0u64]), "") }
-                let m = osmund_shell.regex.regex_find_from(pattern, flags, v, 0u64)
-                return .Int { v: if m.matched { osmund_shell.strings.place(v, m.start).to_i64() } else { -1i64 } }
+                let (pattern, flags) = pattern_of(args[0u64], "")
+                let .Some(list) = e.search(pattern, flags, v, 0u64, 1u64) else { return .Undefined }
+                return .Int { v: if list.len() > 0u64 { osmund_shell.strings.place(v, list[0u64].start).to_i64() } else { -1i64 } }
             }
             if method == "concat" {
                 let out = v.clone()
                 for a in args { out.push(osmund_shell.value.to_string(a)) }
                 return .Str { v: move out }
             }
+            if method == "split" && args.len() > 0u64 && args[0u64] is .RegExp { r } {
+                let .Some(list) = e.search(r.view().pattern, r.view().flags.replace("y", ""), v, 0u64, MOST_FOUND) else { return .Undefined }
+                let most = if args.len() >= 2u64 && !(args[1u64] is .Undefined) { osmund_shell.value.to_i64(args[1u64]) } else { MOST_FOUND.to_i64() }
+                let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                for p in osmund_shell.strings.split_at(v, list) { if out.len().to_i64() < most { out.push(caught(p)) } }
+                return .Array { id: e.heap.alloc_array(move out) }
+            }
             if method == "split" {
                 let parts = if args.len() == 0u64 || args[0u64] is .Undefined { let one: Vec<str> = Vec.new(); one.push(v.clone()); one }
-                    else if args[0u64] is .RegExp { r } { osmund_shell.strings.split_at(v, r.view().pattern, r.view().flags) }
                     else { osmund_shell.strings.split(v, osmund_shell.value.to_string(args[0u64])) }
                 let most = if args.len() >= 2u64 { osmund_shell.value.to_i64(args[1u64]) } else { -1i64 }
                 let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(parts.len())
                 for p in parts { if most < 0i64 || out.len().to_i64() < most { out.push(.Str { v: p.clone() }) } }
                 return .Array { id: e.heap.alloc_array(move out) }
             }
-            if method == "replace" && args.len() >= 2u64 {
-                if args[0u64] is .RegExp { r } {
-                    let osmund_shell.value.RegexRec { pattern, flags, .. } = r.view()
-                    if args[1u64] is .Func { .. } {
-                        let global = flags.contains("g")
-                        let out = std.bytes.Bytes.with_capacity(v.len() + 16u64)
-                        let pos: u64 = 0u64
-                        let guard: u32 = 0u32
-                        while pos <= v.len() && guard < 1024u32 {
-                            guard += 1u32
-                            let m = osmund_shell.regex.regex_find_from(pattern, flags, v, pos)
-                            if !m.matched {
-                                out.push_str(v[pos..v.len()])
-                                break
-                            }
-                            if m.start > pos { out.push_str(v[pos..m.start]) }
-                            let cb_args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(m.groups.len() + 2u64)
-                            for g in m.groups { cb_args.push(.Str { v: g.clone() }) }
-                            cb_args.push(.Int { v: osmund_shell.strings.place(v, m.start).to_i64() })
-                            cb_args.push(.Str { v: v.clone() })
-                            let rep_val = e.call_func_val(args[1u64], cb_args)
-                            out.push_str(osmund_shell.value.to_string(rep_val))
-                            if !global {
-                                out.push_str(v[m.end..v.len()])
-                                break
-                            }
-                            if m.end == pos {
-                                if pos < v.len() {
-                                    let vb: [u8] = v
-                                    out.push_byte(vb[pos])
-                                }
-                                pos += 1u64
-                            } else {
-                                pos = m.end
-                            }
-                        }
-                        return .Str { v: out.to_str() ?? v.clone() }
+            if (method == "replace" || method == "replaceAll") && args.len() >= 2u64 && args[0u64] is .RegExp { r } {
+                let osmund_shell.value.RegexRec { pattern, flags, .. } = r.view()
+                let .Some(list) = e.search(pattern, flags, v, 0u64, if flags.contains("g") { MOST_FOUND } else { 1u64 }) else { return .Undefined }
+                if list.len() == 0u64 { return .Str { v: v.clone() } }
+                let by: Vec<str> = Vec.with_capacity(list.len())
+                if args[1u64] is .Func { .. } {
+                    for m in list {
+                        let given: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(m.groups.len() + 2u64)
+                        for g in m.groups { given.push(caught(g)) }
+                        given.push(.Int { v: osmund_shell.strings.place(v, m.start).to_i64() })
+                        given.push(.Str { v: v.clone() })
+                        let said = e.call_func_val(args[1u64], given)
+                        if e.throwing { return .Undefined }
+                        by.push(e.text(said))
                     }
-                    let rep = osmund_shell.value.to_string(args[1u64])
-                    return .Str { v: osmund_shell.regex.regex_replace(pattern, flags, v, rep) }
+                } else {
+                    let with = e.text(args[1u64])
+                    let .Some(at) = e.program(pattern, flags) else { return .Undefined }
+                    for m in list { by.push(e.programs[at].fill_in(with, v, m)) }
                 }
+                return .Str { v: osmund_shell.regex.put_in(v, list, by) }
+            }
+            if method == "replace" && args.len() >= 2u64 {
                 let rep = osmund_shell.value.to_string(args[1u64])
                 let pat = osmund_shell.value.to_string(args[0u64])
                 // JS String.replace(str, rep) replaces first occurrence
@@ -7031,20 +7057,14 @@ priv fn Engine.eval_method_on_val(
                 return .Str { v: v.replace(osmund_shell.value.to_string(args[0u64]), osmund_shell.value.to_string(args[1u64])) }
             }
             if method == "match" && args.len() >= 1u64 {
-                let pat_flags = match args[0u64] {
-                    .RegExp { r } => (r.view().pattern.clone(), r.view().flags.clone())
-                    _ => (osmund_shell.value.to_string(args[0u64]), "")
-                }
-                if !pat_flags.1.contains("g") {
-                    let m = osmund_shell.regex.regex_find_from(pat_flags.0, pat_flags.1, v, 0u64)
-                    return if m.matched { e.match_list(v, m) } else { .Null }
-                }
-                if osmund_shell.regex.regex_match(pat_flags.0, pat_flags.1, v) is .Some(gs) {
-                    let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(gs.len())
-                    for g in move gs { arr.push(.Str { v: move g }) }
-                    return .Array { id: e.heap.alloc_array(move arr) }
-                }
-                return .Null
+                let (pattern, flags) = pattern_of(args[0u64], "")
+                let all = flags.contains("g")
+                let .Some(list) = e.search(pattern, flags, v, 0u64, if all { MOST_FOUND } else { 1u64 }) else { return .Undefined }
+                if list.len() == 0u64 { return .Null }
+                if !all { return e.match_list(v, list[0u64]) }
+                let arr: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(list.len())
+                for m in list { arr.push(caught(m.groups[0u64])) }
+                return .Array { id: e.heap.alloc_array(move arr) }
             }
             if method == "slice" || method == "substring" || method == "substr" {
                 let len = osmund_shell.strings.units(v).to_i64()
@@ -7065,15 +7085,10 @@ priv fn Engine.eval_method_on_val(
                 return if osmund_shell.strings.at(v, if k < 0i64 { k + osmund_shell.strings.units(v).to_i64() } else { k }) is .Some(c) { .Str { v: move c } } else { .Undefined }
             }
             if method == "matchAll" && args.len() >= 1u64 {
-                let (pattern, flags) = match args[0u64] { .RegExp { r } => (r.view().pattern.clone(), r.view().flags.clone()), _ => (osmund_shell.value.to_string(args[0u64]), "g") }
-                let out: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                let pos = 0u64
-                while pos <= v.len() {
-                    let m = osmund_shell.regex.regex_find_from(pattern, flags, v, pos)
-                    if !m.matched { break }
-                    out.push(e.match_list(v, m))
-                    pos = if m.end > pos { m.end } else { pos + 1u64 }
-                }
+                let (pattern, flags) = pattern_of(args[0u64], "g")
+                let .Some(list) = e.search(pattern, flags, v, 0u64, MOST_FOUND) else { return .Undefined }
+                let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(list.len())
+                for m in list { out.push(e.match_list(v, m)) }
                 return .Array { id: e.heap.alloc_array(move out) }
             }
             if method == "charAt" || method == "charCodeAt" || method == "codePointAt" {
@@ -7288,13 +7303,14 @@ priv fn Engine.eval_method_on_val(
                 let target = e.text(args[0u64])
                 // With `g` or `y` it goes on after the match before
                 let from = if last == osmund_shell.value.INVALID_REF { 0u64 } else { osmund_shell.strings.cut(target, std.num.max(osmund_shell.value.to_i64(e.heap.arr_get(last, 0u64)), 0i64).to_u64()) }
-                let m = osmund_shell.regex.regex_find_from(pattern, flags, target, from)
+                let .Some(list) = e.search(pattern, flags, target, from, 1u64) else { return .Undefined }
+                let hit = list.len() > 0u64
                 if last != osmund_shell.value.INVALID_REF {
-                    let next = if m.matched { osmund_shell.strings.place(target, m.end).to_i64() } else { 0i64 }
+                    let next = if hit { osmund_shell.strings.place(target, list[0u64].end).to_i64() } else { 0i64 }
                     e.heap.arrays[last.to_u64()][0u64] = .Int { v: next }
                 }
-                if method == "test" { return .Bool { v: m.matched } }
-                return if m.matched { e.match_list(target, m) } else { .Null }
+                if method == "test" { return .Bool { v: hit } }
+                return if hit { e.match_list(target, list[0u64]) } else { .Null }
             }
             if method == "toString" { return .Str { v: "/$pattern/$flags" } }
             .Undefined

@@ -1537,8 +1537,11 @@ priv fn draws_the_same(scale: i32, from: u64, to: u64) needs { std.sys.Fs, std.t
                 let li = (eng.nodes[rid.to_u64()].id_map.get_view("letters") ?? 0u32).to_u64()
                 eng.nodes[li].implicit_w = eng.nodes[li].text.len().to_f64() * 12.0
                 le.compute(mut eng.nodes, rid, 240i32, 160i32)
-                let _ = part.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, false, 0i32, 0i32, scale, mut fonts, eng.canvases)
-                if step < from || step >= to { continue }
+                if step >= to { break }
+                // Up to where this part begins nothing is drawn, and then all of it: another part has compared that
+                if step + 1u64 < from { continue }
+                let _ = part.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, step + 1u64 == from, 0i32, 0i32, scale, mut fonts, eng.canvases)
+                if step < from { continue }
                 let all = Renderer.new(w, h)
                 let _ = all.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, true, 0i32, 0i32, scale, mut fonts, eng.canvases)
                 let wrong: u64 = 0u64
@@ -1550,14 +1553,22 @@ priv fn draws_the_same(scale: i32, from: u64, to: u64) needs { std.sys.Fs, std.t
     }
 }
 
-// One for each scale, so they run side by side
-test "drawing only what changed gives the same picture as drawing all of it, at 1" { provide { std.sys.Host } { draws_the_same(120i32, 0u64, 90u64) } }
+// In parts that run side by side, each far from the time limit also on a busy computer
+test "drawing only what changed gives the same picture as drawing all of it, at 1, part 1" { provide { std.sys.Host } { draws_the_same(120i32, 0u64, 45u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 1, part 2" { provide { std.sys.Host } { draws_the_same(120i32, 45u64, 90u64) } }
 
 test "drawing only what changed gives the same picture as drawing all of it, at 1.25" { provide { std.sys.Host } { draws_the_same(150i32, 0u64, 90u64) } }
 
-test "drawing only what changed gives the same picture as drawing all of it, at 3, first half" { provide { std.sys.Host } { draws_the_same(360i32, 0u64, 45u64) } }
+test "drawing only what changed gives the same picture as drawing all of it, at 3, part 1" { provide { std.sys.Host } { draws_the_same(360i32, 0u64, 25u64) } }
 
-test "drawing only what changed gives the same picture as drawing all of it, at 3, second half" { provide { std.sys.Host } { draws_the_same(360i32, 45u64, 90u64) } }
+test "drawing only what changed gives the same picture as drawing all of it, at 3, part 2" { provide { std.sys.Host } { draws_the_same(360i32, 25u64, 45u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 3, part 3" { provide { std.sys.Host } { draws_the_same(360i32, 45u64, 60u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 3, part 4" { provide { std.sys.Host } { draws_the_same(360i32, 60u64, 75u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 3, part 5" { provide { std.sys.Host } { draws_the_same(360i32, 75u64, 90u64) } }
 
 test "scale, rotation and round clipping show at every screen scale" {
     provide { std.sys.Host } {

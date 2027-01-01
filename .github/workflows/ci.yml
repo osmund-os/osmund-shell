@@ -112,6 +112,7 @@ jobs:
           python3 tests/parity/test_js.py
           python3 tests/parity/test_edges.py
           python3 tests/parity/test_good_part.py
+          python3 tests/parity/test_text.py
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

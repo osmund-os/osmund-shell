@@ -34,10 +34,18 @@ pub fn pieces(text: str, base: u8) -> Vec<Piece> {
 
 /// What a text item shows, before wrapping: a password field its dots.
 pub fn shown(n: osmund_shell.reactive.SceneNode) -> str {
-    if n.kind != .TextInput || n.echo_mode != 2i32 { return n.text.clone() }
+    if n.kind == .TextInput && n.echo_mode == 1i32 { return "" }
+    if n.kind != .TextInput || (n.echo_mode != 2i32 && n.echo_mode != 3i32) { return n.text.clone() }
     let b = std.bytes.Bytes.with_capacity(n.text.len() * 3u64)
     for _c in n.text.chars() { b.push_str("●") }
     b.to_str() ?? ""
+}
+
+/// The colour of a text, black when it has none of its own, as visible as the item is.
+pub fn ink(n: osmund_shell.reactive.SceneNode) -> u32 {
+    let c = if n.has_color { n.color } else { 0xFF000000u32 }
+    let a = std.num.clamp(((c >> 24u32).to_f64() * n.eff_opacity + 0.5).to_i64(), 0i64, 255i64).to_u32()
+    (a << 24u32) | (c & 0x00FFFFFFu32)
 }
 
 pub struct Line {
@@ -69,10 +77,123 @@ pub fn lines(n: osmund_shell.reactive.SceneNode, mut fe: osmund_shell.font.FontE
         let x = if (n.h_align & 4i32) != 0i32 { n.abs_x + (n.comp_w - w) / 2i32 }
             else if (n.h_align & 2i32) != 0i32 { n.abs_x + n.comp_w - w }
             else { n.abs_x }
+        // A field scrolls to keep its cursor in sight
+        if n.kind == .TextInput { x = if w > n.comp_w { n.abs_x } else { x } - n.content_x.to_i32() }
         if !s.is_empty() { out.push(Line { text: move s, x: x, y: y, w: w, h: line_h }) }
         y += line_h
     }
     out
+}
+
+/// One line of a text: which part of the text it is, where in the item it lies, and its places.
+pub struct Row {
+    /// In what is shown, in bytes
+    pub from: u64
+    pub to: u64
+    pub x: f64
+    pub y: i32
+    pub h: i32
+    /// Each place in the line and how far along it is
+    pub places: Vec<(u64, f64)>
+}
+
+/// The lines of a text as `lines` draws them, with the place of every letter. Measured from the item's corner.
+pub fn rows(n: osmund_shell.reactive.SceneNode, mut fe: osmund_shell.font.FontEngine) -> Vec<Row> {
+    let out: Vec<Row> = Vec.new()
+    let all = shown(n)
+    // Asked before the first layout, it goes by the width it was given
+    let wide = if n.comp_w > 0i32 { n.comp_w } else if n.has_explicit_w { n.w.to_i32() } else { 0i32 }
+    let mode = if n.kind == .Text || n.many_lines { n.wrap } else { 0i32 }
+    let parts = fe.break_at(n.font_family, n.font_px, n.font_weight, all, wide, mode)
+    let line_h = fe.measure_text(n.font_family, n.font_px, n.font_weight, "").1
+    let th = line_h * parts.len().to_i32()
+    let y = if (n.v_align & 128i32) != 0i32 { (n.comp_h - th) / 2i32 } else if (n.v_align & 64i32) != 0i32 { n.comp_h - th } else { 0i32 }
+    for (a, b) in parts {
+        let line = all[a..b].clone()
+        let w = fe.measure_text(n.font_family, n.font_px, n.font_weight, line).0
+        let x = if (n.h_align & 4i32) != 0i32 { (wide - w) / 2i32 } else if (n.h_align & 2i32) != 0i32 { wide - w } else { 0i32 }
+        if n.kind == .TextInput { x = if w > wide { 0i32 } else { x } - n.content_x.to_i32() }
+        out.push(Row { from: a, to: b, x: x.to_f64(), y: y, h: line_h, places: fe.places(n.font_family, n.font_px, n.font_weight, line) })
+        y += line_h
+    }
+    out
+}
+
+/// The place nearest to a point.
+pub fn place_at(all: [Row], x: f64, y: f64) -> u64 {
+    if all.len() == 0u64 { return 0u64 }
+    let k = 0u64
+    while k + 1u64 < all.len() && y >= all[k + 1u64].y.to_f64() { k += 1u64 }
+    let best = all[k].places[0u64]
+    for p in all[k].places { if (p.1 + all[k].x - x).abs() < (best.1 + all[k].x - x).abs() { best = p } }
+    all[k].from + best.0
+}
+
+/// Which line a place is on. One among the spaces a line was broken at is at the end of that line.
+pub fn row_of(all: [Row], at: u64) -> u64 {
+    let k = 0u64
+    while k + 1u64 < all.len() && at >= all[k + 1u64].from { k += 1u64 }
+    k
+}
+
+/// How far along its line a place is, from the item's edge.
+pub fn along(r: Row, at: u64) -> f64 {
+    let x = 0.0
+    for p in r.places { if p.0 + r.from <= at { x = p.1 } }
+    r.x + x
+}
+
+/// What is behind the letters from `a` to `b`, one box a line.
+pub fn behind(all: [Row], a: u64, b: u64) -> Vec<osmund_shell.layout.Rect> {
+    let out: Vec<osmund_shell.layout.Rect> = Vec.new()
+    if b <= a { return out }
+    for k in 0..all.len() {
+        if all[k].to < a || all[k].from >= b { continue }
+        let x0 = along(all[k], std.num.max(a, all[k].from))
+        let x1 = along(all[k], std.num.min(b, all[k].to))
+        // A line whose end is selected too shows a little of it, also when it is empty
+        if b > all[k].to { x1 += 4.0 }
+        if x1 <= x0 { continue }
+        let left = std.f64.floor(x0).to_i32()
+        out.push(osmund_shell.layout.Rect { x: left, y: all[k].y, w: std.f64.ceil(x1).to_i32() - left, h: all[k].h })
+    }
+    out
+}
+
+/// A line in pieces: from and to on the screen, and whether that piece is selected.
+pub fn stretches(n: osmund_shell.reactive.SceneNode, ln: Line) -> Vec<(i32, i32, bool)> {
+    let out: Vec<(i32, i32, bool)> = Vec.new()
+    let end = ln.x + ln.w + 2i32
+    if n.kind == .TextInput {
+        for k in 1u64..n.marks.len() {
+            let m = n.marks[k]
+            if n.abs_y + m.y != ln.y { continue }
+            let (a, b) = (n.abs_x + m.x, n.abs_x + m.x + m.w)
+            if a > ln.x { out.push((ln.x - 2i32, a, false)) }
+            out.push((a, b, true))
+            if b < end { out.push((b, end, false)) }
+            return out
+        }
+    }
+    out.push((ln.x, end, false))
+    out
+}
+
+/// A place in the text as the same one in what is shown, and back: a password shows a dot for each character.
+pub fn to_shown(n: osmund_shell.reactive.SceneNode, at: u64) -> u64 {
+    if n.kind != .TextInput || n.echo_mode == 0i32 { return at }
+    if n.echo_mode == 1i32 { return 0u64 }
+    let k = 0u64
+    let b: [u8] = n.text
+    for i in 0..std.num.min(at, b.len()) { if (b[i] & 0xC0u8) != 0x80u8 { k += 3u64 } }
+    k
+}
+pub fn from_shown(n: osmund_shell.reactive.SceneNode, at: u64) -> u64 {
+    if n.kind != .TextInput || n.echo_mode == 0i32 { return at }
+    let left = at / 3u64
+    let p = 0u64
+    while p < n.text.len() && left > 0u64 { p = osmund_shell.font.decode_utf8_at(n.text, p).1; left -= 1u64 }
+    p
 }
 
 /// Text is laid over the finished picture, so what a later solid box hides must not be drawn at all.

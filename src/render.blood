@@ -473,6 +473,11 @@ priv fn reach_of(nodes: [osmund_shell.reactive.SceneNode], ni: u64) -> osmund_sh
     if n.kind != .Text && n.kind != .TextInput { return box }
     let w = std.f64.ceil(n.implicit_w).to_i32()
     let h = std.f64.ceil(n.implicit_h).to_i32()
+    if n.kind == .TextInput {
+        // With the caret behind the last letter, and moved along when it is longer than the field
+        let from = if w > box.w { n.content_x.to_i32() } else { 0i32 }
+        return osmund_shell.layout.Rect { x: box.x - from, y: box.y - std.num.max(h - box.h, 0i32), w: std.num.max(w, box.w) + 5i32, h: box.h + 2i32 * std.num.max(h - box.h, 0i32) }
+    }
     if w > box.w {
         if (n.h_align & 4i32) != 0i32 { box.x -= (w - box.w) / 2i32 + 1i32 } else if (n.h_align & 2i32) != 0i32 { box.x -= w - box.w }
         box.w = w + 1i32
@@ -794,7 +799,7 @@ pub fn Renderer.render_frame(
                 )
             }
             .Text => {
-                let tc = if col == 0u32 { 0xFFF8FAFCu32 } else { col }
+                let tc = if n.has_color { col } else { 0xFF000000u32 }
                 px_count += draw_text(
                     mut r.fb, r.width, r.height,
                     n.abs_x, n.abs_y, n.text, n.font_px, tc, dmg,
@@ -1149,6 +1154,10 @@ priv fn put_corners_back(mut fb: [u32], fb_w: i32, fb_h: i32, box: osmund_shell.
     }
 }
 
+/// A place in points as a real pixel of the picture.
+@inline
+priv fn on_screen(v: i32, from: i32, s: i32) -> i32 { osmund_shell.layout.at_scale(v - from, s) }
+
 /// Draws one item, without what is in it.
 priv fn paint_item(
     mut fb: [u32], fb_w: i32, fb_h: i32,
@@ -1186,26 +1195,37 @@ priv fn paint_item(
             }
         }
         .Text | .TextInput => {
-            let tc = if col == 0u32 { 0xFFF8FAFCu32 } else { col }
-            if skip_text { return 0u64 }
-            let line_h = font_eng.measure_text(n.font_family, n.font_px, n.font_weight, "").1
-            let end_x = n.abs_x
-            let end_y = n.abs_y + if (n.v_align & 128i32) != 0i32 { (n.comp_h - line_h) / 2i32 } else { 0i32 }
-            for ln in osmund_shell.text.lines(n, mut font_eng) {
-                let tx = osmund_shell.layout.at_scale(ln.x - origin_x, s)
-                let line_y = osmund_shell.layout.at_scale(ln.y - origin_y, s)
-                end_x = ln.x + ln.w
-                end_y = ln.y
-                let aa_px = font_eng.draw_text_aa(mut fb, fb_w, fb_h, tx, line_y, n.font_family, n.font_px, n.font_weight, ln.text, tc, eff_clip)
-                px_count += if aa_px > 0u64 { aa_px } else {
-                    draw_text(mut fb, fb_w, fb_h, tx, line_y, ln.text, osmund_shell.layout.at_scale(n.font_px, s), tc, eff_clip)
+            let tc = osmund_shell.text.ink(n)
+            // With `clip` its own letters stay inside too
+            let eff_clip = if n.clip { osmund_shell.layout.Rect.intersect(eff_clip, osmund_shell.layout.Rect { x: lx, y: ly, w: cw, h: ch }) } else { eff_clip }
+            if eff_clip.is_empty() { return 0u64 }
+            if n.kind == .TextInput {
+                for k in 1u64..n.marks.len() {
+                    let m = n.marks[k]
+                    let (x, y) = (on_screen(n.abs_x + m.x, origin_x, s), on_screen(n.abs_y + m.y, origin_y, s))
+                    px_count += draw_rounded_rect(mut fb, fb_w, fb_h, x, y, on_screen(n.abs_x + m.x + m.w, origin_x, s) - x, on_screen(n.abs_y + m.y + m.h, origin_y, s) - y, 0.0, n.mark_color, 0i32, 0u32, eff_clip)
+                }
+                // The caret of the field being typed in
+                if n.active_focus && n.marks.len() > 0u64 {
+                    let m = n.marks[0u64]
+                    let y = on_screen(n.abs_y + m.y, origin_y, s)
+                    px_count += draw_rounded_rect(mut fb, fb_w, fb_h, on_screen(n.abs_x + m.x, origin_x, s), y, std.num.max(s / 120i32, 1i32), on_screen(n.abs_y + m.y + m.h, origin_y, s) - y, 0.0, tc, 0i32, 0u32, eff_clip)
                 }
             }
-            // The caret of the field being typed in
-            if n.kind == .TextInput && n.active_focus {
-                let top = osmund_shell.layout.at_scale(end_y - origin_y, s)
-                px_count += draw_rounded_rect(mut fb, fb_w, fb_h, osmund_shell.layout.at_scale(end_x - origin_x, s), top,
-                    std.num.max(s / 120i32, 1i32), osmund_shell.layout.at_scale(end_y - origin_y + line_h, s) - top, 0.0, tc, 0i32, 0u32, eff_clip)
+            if skip_text { return px_count }
+            for ln in osmund_shell.text.lines(n, mut font_eng) {
+                let tx = on_screen(ln.x, origin_x, s)
+                let line_y = on_screen(ln.y, origin_y, s)
+                for (from, to, picked) in osmund_shell.text.stretches(n, ln) {
+                    let (x0, x1) = (on_screen(from, origin_x, s), on_screen(to, origin_x, s))
+                    let within = if picked || from > ln.x || to < ln.x + ln.w { osmund_shell.layout.Rect.intersect(eff_clip, osmund_shell.layout.Rect { x: x0, y: line_y, w: x1 - x0, h: on_screen(ln.y + ln.h, origin_y, s) - line_y }) } else { eff_clip }
+                    if within.is_empty() { continue }
+                    let ink = if picked { n.mark_text } else { tc }
+                    let aa_px = font_eng.draw_text_aa(mut fb, fb_w, fb_h, tx, line_y, n.font_family, n.font_px, n.font_weight, ln.text, ink, within)
+                    px_count += if aa_px > 0u64 || picked { aa_px } else {
+                        draw_text(mut fb, fb_w, fb_h, tx, line_y, ln.text, osmund_shell.layout.at_scale(n.font_px, s), ink, within)
+                    }
+                }
             }
         }
         .Image | .ScreencopyView => {
@@ -1718,5 +1738,28 @@ test "gradients look as they do in Quickshell" {
         let part = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, false, mut fonts, eng.canvases)
         std.test.assert_eq("the new color", ren.fb[115u64 * 320u64 + 250u64], 0xFFFFFFFFu32)
         std.test.assert_eq("only there", part.x == 210i32 && part.y == 110i32 && part.w == 80i32 && part.h == 80i32, true)
+    }
+}
+
+test "a field keeps its cursor in sight, shows what is selected, and nothing outside its edge" {
+    provide { std.sys.Host } {
+        let rt = osmund_shell.runtime.ShellRuntime.new(120i32, 60i32)
+        let _ = rt.eng.load_qml_source("field.qml", "ShellRoot { PanelWindow { implicitWidth: 120; implicitHeight: 60; color: '#ffffff'; TextInput { id: f; x: 30; y: 10; width: 60; height: 24; clip: true; focus: true; font.pixelSize: 16; text: 'a line longer than its field'; selectionColor: '#00ff00' } } }")
+        rt.eng.flush_bindings()
+        rt.settle_layout()
+        let f: u32 = 0u32
+        for i in 0..rt.eng.nodes.len() { if rt.eng.nodes[i].kind == .TextInput { f = i.to_u32() } }
+        rt.eng.give_focus(f)
+        rt.settle_layout()
+        let ren = Renderer.new(120i32, 60i32)
+        let _ = ren.render_frame_rich(rt.eng.nodes, rt.layout.paint_list, 0u32, true, mut rt.eng.fonts, rt.eng.canvases)
+        let caret = rt.eng.nodes[f.to_u64()].marks[0u64]
+        assert caret.x > 50i32 && caret.x < 60i32
+        std.test.assert_eq("the caret", ren.fb[(22i32 * 120i32 + 30i32 + caret.x).to_u64()], 0xFF000000u32)
+        for y in 0..60u64 { for x in 0..120u64 { if x < 30u64 || x >= 90u64 { std.test.assert_eq("outside, at $x, $y", ren.fb[y * 120u64 + x], 0xFFFFFFFFu32) } } }
+        let all: [osmund_shell.value.QmlVal; 2] = [.Int { v: 0i64 }, .Int { v: 99i64 }]
+        let _ = rt.eng.invoke_method(f, "select", all)
+        let _ = ren.render_frame_rich(rt.eng.nodes, rt.layout.paint_list, 0u32, false, mut rt.eng.fonts, rt.eng.canvases)
+        std.test.assert_eq("behind the letters", ren.fb[11u64 * 120u64 + 60u64], 0xFF00FF00u32)
     }
 }

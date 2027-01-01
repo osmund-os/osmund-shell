@@ -376,11 +376,21 @@ pub fn FontEngine.elide(mut fe: FontEngine, family: str, px: i32, weight: i32, t
 pub fn FontEngine.break_lines(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str, width: i32, mode: i32) -> Vec<str> {
     let out: Vec<str> = Vec.new()
     if width <= 0i32 || mode == 0i32 { out.push(text.clone()); return out }
+    for (a, b) in fe.break_at(family, px, weight, text, width, mode) { out.push(text[a..b].clone()) }
+    out
+}
+
+/// Where each line of a text begins and ends, without the spaces it was broken at.
+pub fn FontEngine.break_at(mut fe: FontEngine, family: str, px: i32, weight: i32, text: str, width: i32, mode: i32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let begins = 0u64
     for para in text.split("\n") {
-        if para.is_empty() { out.push(""); continue }
+        let pos = begins
+        begins += para.len() + 1u64
+        if width <= 0i32 || mode == 0i32 || para.is_empty() { out.push((pos, pos + para.len())); continue }
         let rest = para.clone()
         while !rest.is_empty() {
-            if fe.measure_text(family, px, weight, rest).0 <= width { out.push(rest.clone()); break }
+            if fe.measure_text(family, px, weight, rest).0 <= width { out.push((pos, pos + rest.len())); break }
             let bs: [u8] = rest
             let at = 0u64
             let last_fit = 0u64
@@ -402,12 +412,33 @@ pub fn FontEngine.break_lines(mut fe: FontEngine, family: str, px: i32, weight: 
                     s
                 }
             if cut == 0u64 { cut = decode_utf8_at(bs, 0u64).1 }
-            out.push(rest[0u64..cut].clone())
+            out.push((pos, pos + cut))
             let skip = cut
             while skip < bs.len() && (bs[skip] == 32u8 || bs[skip] == 9u8) { skip += 1u64 }
             rest = rest[skip..rest.len()].clone()
+            pos += skip
         }
     }
+    out
+}
+
+/// Every place between two letters of a line and how far along it is, the beginning and the end too.
+pub fn FontEngine.places(mut fe: FontEngine, family: str, px: i32, weight: i32, line: str) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = Vec.with_capacity(line.len() + 1u64)
+    let at: u64 = 0u64
+    let x: f64 = 0.0
+    let own = fe.real && fe.faces[fe.face_for(family, weight)] is .Some(_)
+    while at < line.len() {
+        out.push((at, x))
+        let next = std.num.max(osmund_shell.edit.next_letter(line, at), at + 1u64)
+        let letter = line[at..next].clone()
+        x += if own { fe.real_width(family, px, weight, letter) } else { fe.measure_text(family, px, weight, letter).0.to_f64() }
+        at = next
+    }
+    out.push((line.len(), x))
+    // A host tells widths in whole points, so the letters one by one make more than the line
+    let whole = fe.measure_text(family, px, weight, line).0.to_f64()
+    if !own && x > 0.0 && !line.is_empty() { for i in 0..out.len() { out[i] = (out[i].0, out[i].1 * whole / x) } }
     out
 }
 

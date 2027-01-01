@@ -3818,6 +3818,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
     if e.drag_scroll(py) { return 1u32 }
     let changed = false
     let hover_sym = e.intern.intern("hovered")
+    let hover_on = e.intern.intern("hoverEnabled")
     let cursor_sym = e.intern.intern("cursorShape")
     let desired_cursor: u32 = 1u32
     let front: u32 = 0u32
@@ -3840,14 +3841,20 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
                 else if cs == 4i64 { desired_cursor = 5u32 }   // Qt.IBeamCursor -> text
                 else if cs == 2i64 { desired_cursor = 7u32 }   // Qt.CrossCursor -> crosshair
             }
-            if inside != prev {
-                e.set_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE, .Bool { v: inside })
+            // An area follows the pointer while it is pressed, also outside its edges; before that only if it asked
+            // for it with `hoverEnabled`, and never while another one is pressed
+            let held = e.pressed_mouse_area == nid
+            let follows = held || (e.pressed_mouse_area == INVALID_NODE && osmund_shell.value.to_bool(e.get_prop_by_sym(nid, hover_on)))
+            if !follows && !prev { continue }
+            let within = inside && (follows || e.pressed_mouse_area != INVALID_NODE)
+            if within != prev {
+                e.set_prop_by_sym(nid, osmund_shell.intern.SYM_CONTAINS_MOUSE, .Bool { v: within })
                 let empty_a: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                if inside { e.invoke_handler(nid, "onEntered", empty_a) }
+                if within { e.invoke_handler(nid, "onEntered", empty_a) }
                 else { e.invoke_handler(nid, "onExited", empty_a) }
                 changed = true
             }
-            if inside && e.nodes[i].handlers.contains("onPositionChanged") {
+            if (held || (inside && follows)) && e.nodes[i].handlers.contains("onPositionChanged") {
                 let m_oid = e.heap.alloc_object()
                 e.heap.obj_set(m_oid, "x", .Num { v: (px - e.nodes[i].abs_x).to_f64() })
                 e.heap.obj_set(m_oid, "y", .Num { v: (py - e.nodes[i].abs_y).to_f64() })
@@ -3923,6 +3930,14 @@ pub fn Engine.dispatch_pointer_hover(mut e: Engine, px: i32, py: i32) {
     let _ = e.dispatch_pointer_motion(px, py)
 }
 
+/// `containsMouse`, `onEntered` and `onExited` of an area that is pressed or let go.
+priv fn Engine.pointer_entered(mut e: Engine, id: u32, now: bool) {
+    if osmund_shell.value.to_bool(e.get_prop_by_sym(id, osmund_shell.intern.SYM_CONTAINS_MOUSE)) == now { return }
+    e.set_prop_by_sym(id, osmund_shell.intern.SYM_CONTAINS_MOUSE, .Bool { v: now })
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    e.invoke_handler(id, if now { "onEntered" } else { "onExited" }, none)
+}
+
 /// Full pointer button press/release routing to topmost `MouseArea` (respecting `acceptedButtons`),
 /// `TextInput` focus acquisition, and `HyprlandFocusGrab` outside-click dismissal.
 pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button: u32, pressed: bool) {
@@ -3968,6 +3983,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         if hit_ma != INVALID_NODE {
             let hi = hit_ma.to_u64()
             e.set_prop_by_sym(hit_ma, pressed_sym, .Bool { v: true })
+            e.pointer_entered(hit_ma, true)
             let m_oid = e.heap.alloc_object()
             e.heap.obj_set(m_oid, "button", .Int { v: qt_btn })
             e.heap.obj_set(m_oid, "buttons", .Int { v: qt_btn })
@@ -4006,6 +4022,8 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
                     e.last_click_ms = e.now_ms
                 }
             }
+            // A finger that is up is nowhere; a mouse is still there, for an area that follows it
+            if !(hit_ma == prev_ma && osmund_shell.value.to_bool(e.get_prop(prev_ma, "hoverEnabled"))) { e.pointer_entered(prev_ma, false) }
             e.flush_bindings()
         }
     }
@@ -8928,4 +8946,21 @@ test "an alias is another name for a property, to read, to write, to bind and to
         rt.eng.flush_bindings()
         std.test.assert_eq("its binding has ended", osmund_shell.value.to_string(rt.eng.invoke_method(root, "all", none)), "|36||typed|typed|deep|44|44|lit|36")
     }
+}
+
+test "an area follows the pointer while it is pressed, outside its edges too, and before that only if it asked" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("follow.qml", "PanelWindow { id: root; property string got: ''; width: 300; height: 100; MouseArea { id: plain; width: 50; height: 50; onEntered: root.got += 'in '; onExited: root.got += 'out '; onPositionChanged: m => { root.got += 'p' + m.x + ' '; } } MouseArea { id: eager; x: 100; width: 50; height: 50; hoverEnabled: true; onPositionChanged: m => { root.got += 'h' + m.x + ' '; } } }")
+    eng.flush_bindings()
+    let le = osmund_shell.layout.LayoutEngine.new()
+    le.compute(mut eng.nodes, rid, 300i32, 100i32)
+    let _ = eng.dispatch_pointer_motion(10i32, 10i32)
+    std.test.assert_eq("only passing by", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "")
+    eng.dispatch_pointer_button(10i32, 10i32, 272u32, true)
+    let _ = eng.dispatch_pointer_motion(20i32, 10i32)
+    let _ = eng.dispatch_pointer_motion(120i32, 10i32)
+    eng.dispatch_pointer_button(120i32, 10i32, 272u32, false)
+    std.test.assert_eq("pressed", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "in p20 out p120 ")
+    let _ = eng.dispatch_pointer_motion(110i32, 10i32)
+    std.test.assert_eq("one that asked", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "in p20 out p120 h10 ")
 }

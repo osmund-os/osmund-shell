@@ -335,8 +335,9 @@ priv fn ShellRuntime.resolve_local_qml(mut rt: ShellRuntime, from_doc: u32, type
     .None
 }
 
-/// Stops loading components past this many nodes, so one that contains itself can't eat all memory.
-pub const MAX_NODES: u64 = 16384u64
+/// Stops loading components past this many nodes, so one that contains itself can't eat all memory. A whole phone
+/// session has some 17,000 (January 2027); past the limit, what is made last stays empty.
+pub const MAX_NODES: u64 = 262144u64
 
 /// Hydrates `LazyLoader` items, `qmldir` modules, `Variants`/`Repeater`, and local custom QML
 /// components (`TopBar`, `Dock`, `EnterpriseCenter`, `SecurityCenter`, `SetupWizard`, `UiDescribe`,

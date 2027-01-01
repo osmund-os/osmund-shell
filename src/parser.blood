@@ -381,6 +381,8 @@ priv fn Parser.parse_assign_expr(mut p: Parser) -> u32 {
     left
 }
 
+priv fn Parser.add_func(mut p: Parser, move f: osmund_shell.ast.FuncExpr) -> u32 { p.arena.add_expr(.Arrow { f: std.Box.new(move f) }) }
+
 priv fn Parser.parse_arrow_body(mut p: Parser, move params: Vec<str>, move first: Vec<u32>) -> u32 {
     if p.at(.LBrace) || first.len() > 0u64 {
         let blk = if p.at(.LBrace) { p.parse_body(move first) } else {
@@ -388,26 +390,10 @@ priv fn Parser.parse_arrow_body(mut p: Parser, move params: Vec<str>, move first
             first.push(p.arena.add_stmt(.Return { expr: e }))
             p.arena.add_stmt(.Block { stmts: move first })
         }
-        let wrapped: Vec<u32> = Vec.with_capacity(1u64)
-        wrapped.push(blk)
-        return p.arena.add_expr(osmund_shell.ast.Expr.Arrow {
-            params: move params
-            body_expr: osmund_shell.ast.NO_NODE
-            body_stmts: move wrapped
-            own: false
-            args: false
-            name: ""
-        })
+        return p.add_func(osmund_shell.ast.FuncExpr { params: move params, body_expr: osmund_shell.ast.NO_NODE, body_stmt: blk, own: false, args: false, name: "" })
     }
     let body_e = p.parse_assign_expr()
-    p.arena.add_expr(osmund_shell.ast.Expr.Arrow {
-        params: move params
-        body_expr: body_e
-        body_stmts: Vec.new()
-        own: false
-        args: false
-        name: ""
-    })
+    p.add_func(osmund_shell.ast.FuncExpr { params: move params, body_expr: body_e, body_stmt: osmund_shell.ast.NO_NODE, own: false, args: false, name: "" })
 }
 
 priv fn Parser.parse_ternary_expr(mut p: Parser) -> u32 {
@@ -685,9 +671,7 @@ priv fn Parser.parse_function(mut p: Parser, name: str) -> u32 {
     let (params, first) = p.parse_param_list()
     let blk = p.parse_body(move first)
     let args = std.mem.replace(mut p.saw_args, outer)
-    let wrapped: Vec<u32> = Vec.with_capacity(1u64)
-    wrapped.push(blk)
-    p.arena.add_expr(.Arrow { params: move params, body_expr: osmund_shell.ast.NO_NODE, body_stmts: move wrapped, own: true, args: args, name: name.clone() })
+    p.add_func(osmund_shell.ast.FuncExpr { params: move params, body_expr: osmund_shell.ast.NO_NODE, body_stmt: blk, own: true, args: args, name: name.clone() })
 }
 
 priv fn Parser.parse_object_literal(mut p: Parser) -> u32 {

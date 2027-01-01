@@ -61,8 +61,7 @@
  },
  "try { throw { code: 7 } } catch ({ code }) { return code }": {
   "group": "exceptions",
-  "want": "[7]",
-  "not_yet": true
+  "want": "[7]"
  },
  "const e = new Error('m'); return ['' + e, String(e), `${e}`, typeof e, e instanceof Object]": {
   "group": "exceptions",
@@ -106,8 +105,7 @@
  },
  "return (function fact(n) { return n < 2 ? 1 : n * fact(n - 1) })(5)": {
   "group": "functions and names",
-  "want": "[120]",
-  "not_yet": true
+  "want": "[120]"
  },
  "const add = a => b => c => a + b + c; return add(1)(2)(3)": {
   "group": "functions and names",
@@ -115,23 +113,19 @@
  },
  "function f() { return arguments.length } return f(1, 2, 3)": {
   "group": "functions and names",
-  "want": "[3]",
-  "not_yet": true
+  "want": "[3]"
  },
  "const o = { n: 2, f() { return this.n }, g: function() { return this.n * 2 } }; return [o.f(), o.g()]": {
   "group": "functions and names",
-  "want": "[[2,4]]",
-  "not_yet": true
+  "want": "[[2,4]]"
  },
  "function f() { return this.n } return [f.call({ n: 1 }), f.apply({ n: 2 }, []), f.bind({ n: 3 })()]": {
   "group": "functions and names",
-  "want": "[[1,2,3]]",
-  "not_yet": true
+  "want": "[[1,2,3]]"
  },
  "const f = (a, b) => a - b; return [f.length, f.apply(null, [5, 3]), f.call(null, 9, 1), f.bind(null, 10)(4)]": {
   "group": "functions and names",
-  "want": "[[2,2,8,6]]",
-  "not_yet": true
+  "want": "[[2,2,8,6]]"
  },
  "let a = 1, b = 2; [a, b] = [b, a]; return [a, b]": {
   "group": "functions and names",
@@ -139,13 +133,11 @@
  },
  "let a, b; ({ a, b = 5 } = { a: 1 }); return [a, b]": {
   "group": "functions and names",
-  "want": "[[1,5]]",
-  "not_yet": true
+  "want": "[[1,5]]"
  },
  "const { x, ...rest } = { x: 1, y: 2, z: 3 }; return rest": {
   "group": "functions and names",
-  "want": "[{\"y\":2,\"z\":3}]",
-  "not_yet": true
+  "want": "[{\"y\":2,\"z\":3}]"
  },
  "const [h, ...t] = [1, 2, 3]; return [h, t]": {
   "group": "functions and names",
@@ -153,8 +145,7 @@
  },
  "const a = { x: 1, y: 2 }; return { ...a, y: 3, z: 4 }": {
   "group": "objects",
-  "want": "[{\"x\":1,\"y\":3,\"z\":4}]",
-  "not_yet": true
+  "want": "[{\"x\":1,\"y\":3,\"z\":4}]"
  },
  "const k = 'n', o = { [k + 1]: 1, k, 'a b': 2, 3: 4 }; return o": {
   "group": "objects",
@@ -170,13 +161,11 @@
  },
  "return Object.fromEntries([['a', 1], ['b', 2]])": {
   "group": "objects",
-  "want": "[{\"a\":1,\"b\":2}]",
-  "not_yet": true
+  "want": "[{\"a\":1,\"b\":2}]"
  },
  "const o = { a: 1 }; return ['a' in o, 'b' in o, o.hasOwnProperty('a'), o.hasOwnProperty('b')]": {
   "group": "objects",
-  "want": "[[true,false,true,false]]",
-  "not_yet": true
+  "want": "[[true,false,true,false]]"
  },
  "const o = { get x() { return 5 }, set x(v) { this.y = v } }; o.x = 3; return [o.x, o.y]": {
   "group": "objects",
@@ -185,33 +174,27 @@
  },
  "const r = []; for (const k in { a: 1, b: 2 }) r.push(k); for (const i in ['x', 'y']) r.push(i); return r": {
   "group": "objects",
-  "want": "[[\"a\",\"b\",\"0\",\"1\"]]",
-  "not_yet": true
+  "want": "[[\"a\",\"b\",\"0\",\"1\"]]"
  },
  "const o = Object.freeze({ a: 1 }); return [Object.isFrozen(o), o.a]": {
   "group": "objects",
-  "want": "[[true,1]]",
-  "not_yet": true
+  "want": "[[true,1]]"
  },
  "return [JSON.stringify({ a: [1, { b: null }], c: undefined, d: 'q\"\\n' }), JSON.stringify([undefined, () => 1, NaN])]": {
   "group": "objects",
-  "want": "[[\"{\\\"a\\\":[1,{\\\"b\\\":null}],\\\"d\\\":\\\"q\\\\\\\"\\\\n\\\"}\",\"[null,null,null]\"]]",
-  "not_yet": true
+  "want": "[[\"{\\\"a\\\":[1,{\\\"b\\\":null}],\\\"d\\\":\\\"q\\\\\\\"\\\\n\\\"}\",\"[null,null,null]\"]]"
  },
  "return JSON.stringify({ a: [1, 2], b: { c: 1 }, d: [], e: {} }, null, 2)": {
   "group": "objects",
-  "want": "[\"{\\n  \\\"a\\\": [\\n    1,\\n    2\\n  ],\\n  \\\"b\\\": {\\n    \\\"c\\\": 1\\n  },\\n  \\\"d\\\": [],\\n  \\\"e\\\": {}\\n}\"]",
-  "not_yet": true
+  "want": "[\"{\\n  \\\"a\\\": [\\n    1,\\n    2\\n  ],\\n  \\\"b\\\": {\\n    \\\"c\\\": 1\\n  },\\n  \\\"d\\\": [],\\n  \\\"e\\\": {}\\n}\"]"
  },
  "return JSON.stringify({ a: 1, b: 2, c: { a: 3 } }, ['a', 'c'])": {
   "group": "objects",
-  "want": "[\"{\\\"a\\\":1,\\\"c\\\":{\\\"a\\\":3}}\"]",
-  "not_yet": true
+  "want": "[\"{\\\"a\\\":1,\\\"c\\\":{\\\"a\\\":3}}\"]"
  },
  "return JSON.stringify({ a: 1, b: 'x' }, (k, v) => typeof v === 'number' ? v + 1 : v)": {
   "group": "objects",
-  "want": "[\"{\\\"a\\\":2,\\\"b\\\":\\\"x\\\"}\"]",
-  "not_yet": true
+  "want": "[\"{\\\"a\\\":2,\\\"b\\\":\\\"x\\\"}\"]"
  },
  "return JSON.parse('{\"a\":[1,2,{\"b\":\"\\\\u00e9\"}],\"c\":1.5e2,\"d\":true}')": {
   "group": "objects",
@@ -219,8 +202,7 @@
  },
  "return JSON.stringify(new Date(0))": {
   "group": "objects",
-  "want": "[\"\\\"1970-01-01T00:00:00.000Z\\\"\"]",
-  "not_yet": true
+  "want": "[\"\\\"1970-01-01T00:00:00.000Z\\\"\"]"
  },
  "return [[3, 1, 2].sort(), [10, 9, 1].sort(), [10, 9, 1].sort((a, b) => a - b), [1, 2, 3].reverse()]": {
   "group": "lists",
@@ -232,8 +214,7 @@
  },
  "return [[1, 2, 3].includes(2), [NaN].includes(NaN), [1, 2].indexOf(3), [1, 2, 1].lastIndexOf(1), [1, 2, 3].at(-1)]": {
   "group": "lists",
-  "want": "[[true,true,-1,2,3]]",
-  "not_yet": true
+  "want": "[[true,true,-1,2,3]]"
  },
  "return [[1, 2, 3, 4].find(x => x > 2), [1, 2].findIndex(x => x === 2), [1, 2].findIndex(x => x === 5), [1, 2, 3].some(x => x > 2), [1, 2].every(x => x > 1)]": {
   "group": "lists",
@@ -245,28 +226,23 @@
  },
  "return [Array.from({ length: 3 }, (_, i) => i * 2), Array.from('ab'), Array.of(1, 2), Array(3).fill(0), new Array(2).fill('x'), Array.isArray([])]": {
   "group": "lists",
-  "want": "[[[0,2,4],[\"a\",\"b\"],[1,2],[0,0,0],[\"x\",\"x\"],true]]",
-  "not_yet": true
+  "want": "[[[0,2,4],[\"a\",\"b\"],[1,2],[0,0,0],[\"x\",\"x\"],true]]"
  },
  "return [[1, [2, 3]].toString(), String([1, null, 2]), [] + '', [1, 2] + 'x', [null, undefined, 1].join('-')]": {
   "group": "lists",
-  "want": "[[\"1,2,3\",\"1,,2\",\"\",\"1,2x\",\"--1\"]]",
-  "not_yet": true
+  "want": "[[\"1,2,3\",\"1,,2\",\"\",\"1,2x\",\"--1\"]]"
  },
  "const a = [1, 2, 3]; a.length = 1; a[3] = 9; return [a.length, a]": {
   "group": "lists",
-  "want": "[[4,[1,\"~undefined\",\"~undefined\",9]]]",
-  "not_yet": true
+  "want": "[[4,[1,\"~undefined\",\"~undefined\",9]]]"
  },
  "return [...[1, 2], ...'ab', ...[]]": {
   "group": "lists",
-  "want": "[[1,2,\"a\",\"b\"]]",
-  "not_yet": true
+  "want": "[[1,2,\"a\",\"b\"]]"
  },
  "const a = [3, 1]; const b = [...a].sort(); return [a, b]": {
   "group": "lists",
-  "want": "[[[3,1],[1,3]]]",
-  "not_yet": true
+  "want": "[[[3,1],[1,3]]]"
  },
  "return [[1, 2, 3].map((x, i, all) => x * i + all.length), ['a', 'b'].entries ? [...['a', 'b'].entries()] : 0]": {
   "group": "lists",
@@ -275,13 +251,11 @@
  },
  "return [[1, 2, 3].map(String), ['1', '2'].map(Number), [0, 1, '', 'a', null].filter(Boolean)]": {
   "group": "lists",
-  "want": "[[[\"1\",\"2\",\"3\"],[1,2],[1,\"a\"]]]",
-  "not_yet": true
+  "want": "[[[\"1\",\"2\",\"3\"],[1,2],[1,\"a\"]]]"
  },
  "return ['abc'.at(-1), 'abc'.charAt(1), 'abc'[1], 'abc'.charCodeAt(1), String.fromCharCode(97, 98), 'abc'.codePointAt(0)]": {
   "group": "text",
-  "want": "[[\"c\",\"b\",\"b\",98,\"ab\",97]]",
-  "not_yet": true
+  "want": "[[\"c\",\"b\",\"b\",98,\"ab\",97]]"
  },
  "return ['a-b-c'.split('-'), 'abc'.split(''), 'a1b2'.split(/\\d/), 'a,b,c'.split(',', 2), ''.split(',')]": {
   "group": "text",
@@ -297,8 +271,7 @@
  },
  "return ['abc'.slice(-2), 'abc'.substring(2, 0), 'abc'.substr(1, 1), 'abc'.indexOf('c'), 'abc'.includes('b'), 'abc'.startsWith('b', 1), 'abc'.endsWith('c')]": {
   "group": "text",
-  "want": "[[\"bc\",\"ab\",\"b\",2,true,true,true]]",
-  "not_yet": true
+  "want": "[[\"bc\",\"ab\",\"b\",2,true,true,true]]"
  },
  "return ['Hi'.toUpperCase(), 'Hi'.toLowerCase(), 'a' < 'b', 'a'.localeCompare('b'), 'x'.concat('y', 1)]": {
   "group": "text",
@@ -310,18 +283,15 @@
  },
  "const r = /(\\d)/g; const out = []; let m; while ((m = r.exec('a1b2')) !== null) out.push(m[1], m.index); return out": {
   "group": "text",
-  "want": "[[\"1\",1,\"2\",3]]",
-  "not_yet": true
+  "want": "[[\"1\",1,\"2\",3]]"
  },
  "return [...'a1b2'.matchAll(/[a-z](\\d)/g)].map(m => m[1])": {
   "group": "text",
-  "want": "[[\"1\",\"2\"]]",
-  "not_yet": true
+  "want": "[[\"1\",\"2\"]]"
  },
  "return ['\\x41\\u0042\\u{43}', 'a\\\nb', \"it's\", 'tab\\tend', '\\\\']": {
   "group": "text",
-  "want": "[[\"ABC\",\"ab\",\"it's\",\"tab\\tend\",\"\\\\\"]]",
-  "not_yet": true
+  "want": "[[\"ABC\",\"ab\",\"it's\",\"tab\\tend\",\"\\\\\"]]"
  },
  "const x = 3; return [`a ${x} ${`n ${x + 1}`} \\`q\\` \\${no}`, `l1\nl2`]": {
   "group": "text",
@@ -329,8 +299,7 @@
  },
  "return [encodeURIComponent('a b&é'), decodeURIComponent('a%20b'), encodeURI('a b?x=1'), escape('a b'), isNaN('x'), isFinite('5')]": {
   "group": "text",
-  "want": "[[\"a%20b%26%C3%A9\",\"a b\",\"a%20b?x=1\",\"a%20b\",true,true]]",
-  "not_yet": true
+  "want": "[[\"a%20b%26%C3%A9\",\"a b\",\"a%20b?x=1\",\"a%20b\",true,true]]"
  },
  "return [0.1 + 0.2, 1 / 3, 1e21, 1e-7, 123456789012, -0 === 0, 5 % 3, -5 % 3, 2 ** 10, 7 / 2 | 0]": {
   "group": "numbers",
@@ -338,53 +307,43 @@
  },
  "return [parseInt('12px'), parseInt('ff', 16), parseInt('0x1f'), parseFloat('3.5abc'), Number(''), Number('0x10'), Number('1e3'), Number('x'), +true]": {
   "group": "numbers",
-  "want": "[[12,255,31,3.5,0,16,1000,\"~NaN\",1]]",
-  "not_yet": true
+  "want": "[[12,255,31,3.5,0,16,1000,\"~NaN\",1]]"
  },
  "return [(3.14159).toFixed(2), (5).toString(2), (255).toString(16), (1234.5).toFixed(0), (0.000001234).toString(), (25).toString(36), (1.5).toPrecision(3)]": {
   "group": "numbers",
-  "want": "[[\"3.14\",\"101\",\"ff\",\"1235\",\"0.000001234\",\"p\",\"1.50\"]]",
-  "not_yet": true
+  "want": "[[\"3.14\",\"101\",\"ff\",\"1235\",\"0.000001234\",\"p\",\"1.50\"]]"
  },
  "return [Math.max(1, 5, 3), Math.min(...[4, 2]), Math.round(2.5), Math.round(-2.5), Math.floor(-1.5), Math.ceil(1.2), Math.trunc(-1.7), Math.sign(-3), Math.abs(-2)]": {
   "group": "numbers",
-  "want": "[[5,2,3,-2,-2,2,-1,-1,2]]",
-  "not_yet": true
+  "want": "[[5,2,3,-2,-2,2,-1,-1,2]]"
  },
  "return [Math.sin(1).toFixed(6), Math.cos(1).toFixed(6), Math.atan2(1, 2).toFixed(6), Math.sqrt(2).toFixed(6), Math.pow(2, 0.5).toFixed(6), Math.log(10).toFixed(6), Math.exp(1).toFixed(6), Math.hypot(3, 4), Math.log2(8), Math.cbrt(27), Math.PI.toFixed(5)]": {
   "group": "numbers",
-  "want": "[[\"0.841471\",\"0.540302\",\"0.463648\",\"1.414214\",\"1.414214\",\"2.302585\",\"2.718282\",5,3,3,\"3.14159\"]]",
-  "not_yet": true
+  "want": "[[\"0.841471\",\"0.540302\",\"0.463648\",\"1.414214\",\"1.414214\",\"2.302585\",\"2.718282\",5,3,3,\"3.14159\"]]"
  },
  "return [1 + '2', '3' * '4', '5' - 2, true + 1, null + 1, undefined + 1, [] + {}, '1' + 2 + 3, 1 + 2 + '3']": {
   "group": "numbers",
-  "want": "[[\"12\",12,3,2,1,\"~NaN\",\"[object Object]\",\"123\",\"33\"]]",
-  "not_yet": true
+  "want": "[[\"12\",12,3,2,1,\"~NaN\",\"[object Object]\",\"123\",\"33\"]]"
  },
  "return [1 == '1', 1 === '1', null == undefined, null == 0, NaN == NaN, '' == 0, [1] == 1, !!'0', !!NaN, !![]]": {
   "group": "numbers",
-  "want": "[[true,false,true,false,false,true,true,true,false,true]]",
-  "not_yet": true
+  "want": "[[true,false,true,false,false,true,true,true,false,true]]"
  },
  "return [5 & 3, 5 | 3, 5 ^ 3, ~5, 1 << 5, -16 >> 2, -1 >>> 28, 2 ** 31 | 0]": {
   "group": "numbers",
-  "want": "[[1,7,6,-6,32,-4,15,-2147483648]]",
-  "not_yet": true
+  "want": "[[1,7,6,-6,32,-4,15,-2147483648]]"
  },
  "let a = 5; a += 2; a -= 1; a *= 3; a /= 2; a %= 5; a **= 2; let b = null; b ??= 7; let c = 0; c ||= 8; let d = 1; d &&= 9; let e = 6; e <<= 1; e ^= 3; return [a, b, c, d, e]": {
   "group": "numbers",
-  "want": "[[16,7,8,9,15]]",
-  "not_yet": true
+  "want": "[[16,7,8,9,15]]"
  },
  "let i = 5; const a = i++ + ++i; let j = 1.5; j++; return [a, i, j--, j]": {
   "group": "numbers",
-  "want": "[[12,7,2.5,1.5]]",
-  "not_yet": true
+  "want": "[[12,7,2.5,1.5]]"
  },
  "return [Number.isInteger(5), Number.isInteger(5.5), Number.MAX_SAFE_INTEGER, Number.EPSILON > 0, Number.isNaN('x'), Number.parseFloat('1.5')]": {
   "group": "numbers",
-  "want": "[[true,false,9007199254740991,true,false,1.5]]",
-  "not_yet": true
+  "want": "[[true,false,9007199254740991,true,false,1.5]]"
  },
  "return [typeof 1, typeof 'a', typeof undefined, typeof null, typeof {}, typeof (() => 1), typeof nothing, void 0]": {
   "group": "numbers",
@@ -396,8 +355,7 @@
  },
  "let s = 0; outer: for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) { if (j === 1) continue outer; if (i === 2) break outer; s += 1 } return s": {
   "group": "flow",
-  "want": "[2]",
-  "not_yet": true
+  "want": "[2]"
  },
  "let n = 0; do { n++ } while (n < 3); while (true) { n++; if (n > 5) break } return n": {
   "group": "flow",
@@ -413,13 +371,11 @@
  },
  "let s = ''; switch (9) { default: s += 'd'; case 1: s += 1 } return s": {
   "group": "flow",
-  "want": "[\"d1\"]",
-  "not_yet": true
+  "want": "[\"d1\"]"
  },
  "let s = ''; for (const c of 'añ😀') s += c + '.'; return s": {
   "group": "flow",
-  "want": "[\"a.ñ.😀.\"]",
-  "not_yet": true
+  "want": "[\"a.ñ.😀.\"]"
  },
  "return (1, 2, 3)": {
   "group": "flow",
@@ -431,18 +387,15 @@
  },
  "const m = new Map([['a', 1]]); m.set('b', 2).set(3, 'c'); m.delete('a'); return [m.get('b'), m.has('a'), m.size, [...m.keys()], [...m.entries()]]": {
   "group": "collections",
-  "want": "[[2,false,2,[\"b\",3],[[\"b\",2],[3,\"c\"]]]]",
-  "not_yet": true
+  "want": "[[2,false,2,[\"b\",3],[[\"b\",2],[3,\"c\"]]]]"
  },
  "const s = new Set([1, 2, 2, 3]); s.add(4); s.delete(1); return [s.size, s.has(2), [...s]]": {
   "group": "collections",
-  "want": "[[3,true,[2,3,4]]]",
-  "not_yet": true
+  "want": "[[3,true,[2,3,4]]]"
  },
  "const m = new Map(); m.set('x', 1); const r = []; m.forEach((v, k) => r.push(k + v)); for (const [k, v] of m) r.push(k, v); return r": {
   "group": "collections",
-  "want": "[[\"x1\",\"x\",1]]",
-  "not_yet": true
+  "want": "[[\"x1\",\"x\",1]]"
  },
  "const s = Symbol('a'); const o = { [s]: 1 }; return [typeof s, o[s]]": {
   "group": "collections",
@@ -480,8 +433,7 @@
  },
  "const d = new Date('2026-12-31T10:20:30Z'); return [d.getTime(), d.toISOString(), new Date(NaN).getTime()]": {
   "group": "dates",
-  "want": "[[1798712430000,\"2026-12-31T10:20:30.000Z\",\"~NaN\"]]",
-  "not_yet": true
+  "want": "[[1798712430000,\"2026-12-31T10:20:30.000Z\",\"~NaN\"]]"
  },
  "const d = new Date(2024, 0, 31); d.setDate(d.getDate() + 1); return [d.getMonth(), d.getDate(), new Date(2024, 0, 2) - new Date(2024, 0, 1), new Date(2024, 0, 2) > new Date(2024, 0, 1)]": {
   "group": "dates",

@@ -377,7 +377,7 @@ priv struct Track { pref: f64, min: f64, max: f64, len: f64, pos: f64 }
 const NO_MAX: f64 = 1000000.0
 
 @inline
-priv fn is_layout_kind(k: osmund_shell.reactive.NodeKind) -> bool {
+pub fn is_layout_kind(k: osmund_shell.reactive.NodeKind) -> bool {
     k == .RowLayout || k == .ColumnLayout || k == .GridLayout
 }
 

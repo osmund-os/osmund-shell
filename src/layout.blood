@@ -203,7 +203,7 @@ priv fn is_visual_kind(k: osmund_shell.reactive.NodeKind) -> bool {
 pub fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
     match k {
         .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
-        | .IpcHandler | .Connections | .TextMetrics | .Region | .Behavior | .Animation
+        | .IpcHandler | .Connections | .Binding | .TextMetrics | .Region | .Behavior | .Animation
         | .ListModel | .Shortcut | .WheelHandler | .TapHandler | .HoverHandler
         | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock | .Component
         | .HyprlandFocusGrab | .Gradient | .GradientStop | .Repeater | .Transform => true

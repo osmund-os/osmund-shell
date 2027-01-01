@@ -95,6 +95,7 @@ pub enum NodeKind {
     Connections
     TextMetrics
     Region
+    Binding
     Behavior
     Animation
     Transform
@@ -178,6 +179,7 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "Connections" { return .Connections }
     if t == "TextMetrics" { return .TextMetrics }
     if t == "Region" { return .Region }
+    if t == "Binding" { return .Binding }
     if t == "Behavior" { return .Behavior }
     if t == "NumberAnimation" || t == "ColorAnimation" || t == "SequentialAnimation"
         || t == "ScriptAction" || t == "PropertyAction" || t == "ParallelAnimation" || t == "PropertyAnimation"
@@ -673,6 +675,16 @@ priv fn flow_ok(move v: osmund_shell.value.QmlVal) -> EvalFlow {
     EvalFlow { val: move v, returned: false, broke: false, continued: false, thrown: false, label: 0u32 }
 }
 
+/// What a `Binding` element has taken over: a property of an item, and what was there before.
+priv struct Hold {
+    pub node: u32
+    pub sym: u32
+    pub value: osmund_shell.value.QmlVal
+    /// Its binding: file, expression and scope, or what `Qt.binding` was given
+    pub bound: Option<(u32, u32, u32)>
+    pub script: Option<osmund_shell.value.QmlVal>
+}
+
 /// Where a script was when something else began to run: its variables and its library.
 priv struct Left {
     pub env: u32
@@ -772,6 +784,8 @@ pub struct Engine {
     priv scripted: Map<u32, osmund_shell.value.QmlVal>
     /// Which binding works a property out, and those that no longer do
     priv bound: Map<u64, u32>
+    /// What each `Binding` element holds at the moment
+    priv holds: Map<u32, Hold>
     /// `property alias`: the property each one is, and who calls a property by another name
     priv aliases: Map<u64, (u32, u32)>
     priv alias_of: Map<u64, Vec<(u32, u32)>>
@@ -930,6 +944,7 @@ pub fn Engine.new() -> Engine {
         free_bindings: Vec.new()
         scripted: Map.new()
         bound: Map.new()
+        holds: Map.new()
         aliases: Map.new()
         alias_of: Map.new()
         ended: Vec.new()
@@ -1393,10 +1408,12 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     // Starting or stopping one of these from script must reach the part that runs it
     let nk = e.nodes[ni].kind
     if nk == .Process || nk == .Timer || nk == .FileView { e.subsystems_dirty = true }
+    let holder = nk == .Binding && e.nodes[ni].completed_fired
     let turn = nk == .Animation && sym == osmund_shell.intern.SYM_RUNNING && !e.playing && e.nodes[ni].completed_fired
     let on = turn && osmund_shell.value.to_bool(val)
     e.nodes[ni].props.insert(sym, move val)
     if turn { e.control_animation(node_id, if on { "start" } else { "stop" }) }
+    if holder { e.apply_hold(node_id) }
     e.mark_dependents_dirty(node_id, sym)
     // A caret blinking on a page that isn't open is nothing to draw
     if !(sym == osmund_shell.intern.SYM_VISIBLE && e.is_unseen_change(ni)) {
@@ -2082,6 +2099,8 @@ pub fn Engine.collect(mut e: Engine) {
         }
     }
     for v in e.deferred_calls { m.value(v) }
+    let held = e.holds.values_view()
+    for k in 0..held.len() { m.value(held[k].value); if held[k].script is .Some(f) { m.value(f) } }
     let made_by_script = e.scripted.values_view()
     for k in 0..made_by_script.len() { m.value(made_by_script[k]) }
     let libs = e.js_libs.values_view()
@@ -2102,6 +2121,7 @@ pub fn Engine.collect(mut e: Engine) {
 
 /// Drops the bindings, timers and other records of removed items, and empties the items.
 priv fn Engine.forget_dead_nodes(mut e: Engine) {
+    if e.holds.len() > 0u64 { let ids = e.holds.keys_view().to_vec(); for id in ids { if !e.nodes[id.to_u64()].alive { let _ = e.holds.remove(id) } } }
     if e.aliases.len() > 0u64 {
         let keys = e.aliases.keys_view().to_vec()
         for key in keys {
@@ -2498,6 +2518,8 @@ pub fn Engine.fire_completed_handlers(mut e: Engine) {
         if e.nodes[i].completed_fired { continue }
         e.nodes[i].completed_fired = true
         if e.nodes[i].kind == .Animation { let id = e.nodes[i].id; e.start_new_animation(id) }
+        // Only now is it known what it says
+        if e.nodes[i].kind == .Binding { let id = e.nodes[i].id; e.apply_hold(id) }
         if e.nodes[i].handlers.contains("Component.onCompleted") {
             let nid = e.nodes[i].id
             e.invoke_handler(nid, "Component.onCompleted", empty)
@@ -2633,18 +2655,68 @@ priv fn Engine.end_one(mut e: Engine, node_id: u32, sym: u32) {
     e.ended.push(bid)
 }
 
+/// `Binding { target: item; property: "x"; value: ...; when: ... }`: gives the property that value for as long as
+/// `when` says, and then puts back what was there, a binding too.
+priv fn Engine.apply_hold(mut e: Engine, id: u32) {
+    let i = id.to_u64()
+    let on = e.nodes[i].on_sym
+    let as_part = on != NO_SYM
+    let when = e.get_prop(id, "when")
+    let target = if as_part { e.nodes[i].parent } else if e.get_prop(id, "target") is .NodeRef { id: t } { t } else { INVALID_NODE }
+    let name = if as_part { "" } else if e.get_prop(id, "property") is .Str { v } { v.clone() } else { "" }
+    let sym = if as_part { on } else if name.is_empty() { osmund_shell.intern.SYM_INVALID } else { e.intern.intern(name) }
+    let value = e.get_prop(id, "value")
+    let wanted = (when is .Undefined || osmund_shell.value.to_bool(when)) && target.to_u64() < e.nodes.len() && e.nodes[target.to_u64()].alive
+        && sym != osmund_shell.intern.SYM_INVALID && !(value is .Undefined)
+    let (node, real) = if wanted { e.real_prop(target, sym) } else { (INVALID_NODE, osmund_shell.intern.SYM_INVALID) }
+    let same = e.holds.get_view(id) is .Some(h) && wanted && h.node == node && h.sym == real
+    if !same && e.holds.contains(id) { e.end_hold(id) }
+    if !wanted { return }
+    if !same {
+        let before: osmund_shell.value.QmlVal = if e.nodes[node.to_u64()].props.get_view(real) is .Some(v) { v.to_owned() } else { .Undefined }
+        let bound: Option<(u32, u32, u32)> = .None
+        let script: Option<osmund_shell.value.QmlVal> = .None
+        if e.bound.get_view(dep_key(node, real)) is .Some(b) {
+            let bid = b
+            if e.scripted.get_view(bid) is .Some(f) { script = .Some(f.to_owned()) }
+            else { let r = e.bindings[bid.to_u64()]; bound = .Some((r.doc_id, r.expr_id, r.scope_root)) }
+        }
+        e.holds.insert(id, Hold { node: node, sym: real, value: move before, bound: bound, script: move script })
+        e.end_binding(node, real)
+    }
+    e.set_prop_by_sym(node, real, move value)
+}
+
+priv fn Engine.end_hold(mut e: Engine, id: u32) {
+    let kept: Option<Hold> = e.holds.remove(id)
+    let .Some(h) = move kept else { return }
+    if h.node.to_u64() >= e.nodes.len() || !e.nodes[h.node.to_u64()].alive { return }
+    // `Binding.RestoreNone`
+    if e.get_prop(id, "restoreMode") is .Int { v } && v == 0i64 { return }
+    e.end_binding(h.node, h.sym)
+    if h.bound is .Some((doc, expr, scope)) {
+        let name = e.intern.resolve(h.sym).to_owned()
+        e.register_binding(h.node, h.sym, name, doc, expr, scope)
+    } else if h.script is .Some(f) { e.bind_script(h.node, h.sym, f.clone()) }
+    else if !(h.value is .Undefined) { e.set_prop_by_sym(h.node, h.sym, h.value.clone()) }
+}
+
+/// A binding made by a script, from the function that works it out.
+priv fn Engine.bind_script(mut e: Engine, node_id: u32, sym: u32, move func: osmund_shell.value.QmlVal) {
+    let bid = e.bindings.len().to_u32()
+    e.scripted.insert(bid, move func)
+    e.bindings.push(BindingRec { node_id: node_id, sym_id: sym, doc_id: 0u32, expr_id: 0u32, scope_root: INVALID_NODE, dirty: true })
+    e.bound.insert(dep_key(node_id, sym), bid)
+    e.dirty_queue.push(bid)
+}
+
 /// `item.property = value` in a script. `Qt.binding(...)` as the value is a new binding.
 priv fn Engine.assign(mut e: Engine, node_id: u32, name: str, move val: osmund_shell.value.QmlVal) {
     let sym = e.intern.intern(name)
     e.end_binding(node_id, sym)
     if val is .Object { id } && e.heap.obj_has(id, "__binding") {
         let func = e.heap.obj_get(id, "__binding")
-        let rec = BindingRec { node_id: node_id, sym_id: sym, doc_id: 0u32, expr_id: 0u32, scope_root: INVALID_NODE, dirty: true }
-        let bid = e.bindings.len().to_u32()
-        e.scripted.insert(bid, move func)
-        e.bindings.push(move rec)
-        e.bound.insert(dep_key(node_id, sym), bid)
-        e.dirty_queue.push(bid)
+        e.bind_script(node_id, sym, move func)
         return
     }
     e.set_prop_by_sym(node_id, sym, move val)
@@ -5235,11 +5307,11 @@ priv fn Engine.call_on(mut e: Engine, fn_val: osmund_shell.value.QmlVal, this: o
 /// Qt's types that a script names only for their constants.
 priv fn is_named_type(name: str) -> bool {
     name == "Flickable" || name == "ListView" || name == "GridView" || name == "Shape" || name == "Gradient" || name == "TextEdit"
-        || name == "Loader" || name == "Component" || name == "FontLoader" || name == "Flow" || name == "Grid" || name == "ScrollBar" || name == "PointerDevice"
+        || name == "Loader" || name == "Component" || name == "FontLoader" || name == "Flow" || name == "Grid" || name == "ScrollBar" || name == "PointerDevice" || name == "Binding"
 }
 
 priv fn type_constant(name: str, prop: str) -> Option<i64> {
-    let lists: [(str, str, i64); 41] = [
+    let lists: [(str, str, i64); 45] = [
         ("Flickable", "StopAtBounds", 0i64), ("Flickable", "DragOverBounds", 1i64), ("Flickable", "OvershootBounds", 2i64), ("Flickable", "DragAndOvershootBounds", 3i64),
         ("Flickable", "AutoFlickDirection", 0i64), ("Flickable", "HorizontalFlick", 1i64), ("Flickable", "VerticalFlick", 2i64), ("Flickable", "HorizontalAndVerticalFlick", 3i64), ("Flickable", "AutoFlickIfNeeded", 12i64),
         ("View", "Beginning", 0i64), ("View", "Center", 1i64), ("View", "End", 2i64), ("View", "Visible", 3i64), ("View", "Contain", 4i64), ("View", "SnapPosition", 5i64),
@@ -5251,6 +5323,7 @@ priv fn type_constant(name: str, prop: str) -> Option<i64> {
         ("Status", "Null", 0i64), ("Status", "Ready", 1i64), ("Status", "Loading", 2i64), ("Status", "Error", 3i64),
         ("Lines", "LeftToRight", 0i64), ("Lines", "TopToBottom", 1i64),
         ("ScrollBar", "AlwaysOn", 2i64),
+        ("Binding", "RestoreNone", 0i64), ("Binding", "RestoreBinding", 1i64), ("Binding", "RestoreValue", 2i64), ("Binding", "RestoreBindingOrValue", 3i64),
     ]
     let shared = if name == "ListView" || name == "GridView" { "View" } else if name == "Loader" || name == "Component" || name == "FontLoader" { "Status" } else if name == "Flow" || name == "Grid" { "Lines" } else { name }
     for (t, p, v) in lists { if p == prop && (t == name || t == shared) { return .Some(v) } }
@@ -8963,4 +9036,20 @@ test "an area follows the pointer while it is pressed, outside its edges too, an
     std.test.assert_eq("pressed", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "in p20 out p120 ")
     let _ = eng.dispatch_pointer_motion(110i32, 10i32)
     std.test.assert_eq("one that asked", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "in p20 out p120 h10 ")
+}
+
+test "a Binding element holds a property while it applies, and puts back what was there" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("hold.qml", "Item { id: root; property int b: 1; property bool on: false; property string got: ''; Item { id: a; property int bound: root.b * 10; property int plain: 7; property int other: 3; width: 5; property int kept: 4; Binding on width { value: 50; when: root.on } } Binding { target: a; property: 'bound'; value: root.b + 100; when: root.on } Binding { target: a; property: 'plain'; when: root.on; value: 70 } Binding { target: a; property: 'other'; value: root.b * 2 } Binding { target: a; property: 'kept'; value: 40; when: root.on; restoreMode: Binding.RestoreNone } function all() { return [a.bound, a.plain, a.other, a.width, a.kept].join(); } function set(on, b) { root.on = on; root.b = b; return all(); } }")
+    eng.flush_bindings()
+    eng.fire_completed_handlers()
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    std.test.assert_eq("off", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "10,7,2,5,4")
+    for (on, b, want) in [(true, 1i64, "101,70,2,50,40"), (true, 2i64, "102,70,4,50,40"), (false, 2i64, "20,7,4,5,40"), (false, 3i64, "30,7,6,5,40"), (true, 3i64, "103,70,6,50,40")] {
+        let args: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        args.push(.Bool { v: on })
+        args.push(.Int { v: b })
+        std.test.assert_eq("on $on, b $b", osmund_shell.value.to_string(eng.invoke_method(rid, "set", args)), want)
+    }
+    eng.collect()
 }

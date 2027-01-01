@@ -71,7 +71,8 @@ pub enum Expr {
     Bool { val: bool }
     Number { val: f64, is_int: bool, int_val: i64 }
     Str { val: str }
-    Template { raw: str }
+    /// Text and values in turn, joined
+    Template { parts: Vec<u32> }
     Regex { pattern: str, flags: str }
     Ident { name: str }
     This

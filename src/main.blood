@@ -829,6 +829,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             rt.write_files()
             rt.poll_clocks(now_ms)
             rt.poll_frames(mut ctx, now_ms)
+            rt.eng.tell_failed()
             for line in rt.eng.console { std.sys.Stdio.eprintln("qml: $line") }
             rt.eng.console.clear()
             let _ = rt.poll_lazy_loaders()

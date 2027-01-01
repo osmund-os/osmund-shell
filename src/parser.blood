@@ -472,6 +472,41 @@ priv fn Parser.parse_unary_expr(mut p: Parser) -> u32 {
     p.parse_postfix_tail(prim)
 }
 
+/// `a ${b} c`: what is between the braces is read here, once, like any other part of the file.
+priv fn Parser.parse_template(mut p: Parser, inner: str) -> u32 {
+    let parts: Vec<u32> = Vec.new()
+    let bs: [u8] = inner
+    let from: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bs.len() {
+        let ends = i == bs.len()
+        let opens = !ends && bs[i] == 36u8 && i + 1u64 < bs.len() && bs[i + 1u64] == 123u8
+        if !ends && !opens { i += if bs[i] == 92u8 { 2u64 } else { 1u64 }; continue }
+        if i > from { let text = unquote_string("`${inner[from..i]}`"); parts.push(p.arena.add_expr(.Str { val: move text })) }
+        if ends { break }
+        let start = i + 2u64
+        let j = start
+        let depth: u32 = 1u32
+        while j < bs.len() {
+            if bs[j] == 123u8 { depth += 1u32 }
+            else if bs[j] == 125u8 { depth -= 1u32; if depth == 0u32 { break } }
+            j += 1u64
+        }
+        let code = inner[start..j].clone()
+        let toks = std.mem.replace(mut p.toks, osmund_shell.lexer.lex(code))
+        let src = std.mem.replace(mut p.src, move code)
+        let pos = p.pos
+        p.pos = 0u64
+        parts.push(p.parse_comma_expr())
+        p.toks = move toks
+        p.src = move src
+        p.pos = pos
+        i = j + 1u64
+        from = i
+    }
+    p.arena.add_expr(.Template { parts: move parts })
+}
+
 priv fn Parser.parse_postfix_tail(mut p: Parser, base_in: u32) -> u32 {
     let expr = base_in
     while true {
@@ -552,7 +587,7 @@ priv fn Parser.parse_primary_expr(mut p: Parser) -> u32 {
         let raw = p.text().to_owned()
         let _ = p.advance()
         let inner = if raw.len() >= 2u64 { raw[1u64..(raw.len() - 1u64)].clone() } else { "" }
-        return p.arena.add_expr(.Template { raw: move inner })
+        return p.parse_template(inner)
     }
     if k == .Regex {
         let raw = p.text().to_owned()

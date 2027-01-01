@@ -23,6 +23,8 @@ pub enum QmlVal {
         params: Vec<str>
         owner_node: u32
         module_oid: u32
+        /// The item whose ids and properties it sees after its own
+        scope: u32
         /// The variables around it where it was written
         env: u32
     }
@@ -104,7 +106,8 @@ pub fn Marks.value(mut m: Marks, v: QmlVal) {
         .Array { id } => m.array(id)
         .Object { id } => m.object(id)
         .NodeRef { id } => m.node_ref(id)
-        .Func { owner_node, module_oid, env, .. } => {
+        .Func { owner_node, module_oid, scope, env, .. } => {
+            m.node_ref(scope)
             m.frame_at(env)
             m.node_ref(owner_node)
             m.object(module_oid)
@@ -587,6 +590,16 @@ pub fn json_to_val(mut h: ValueHeap, jv: std.json.Value) -> QmlVal {
             .Object { id: oid }
         }
         _ => .Null
+    }
+}
+
+/// The value written in `text`, or nothing if it isn't JSON.
+pub fn try_json_val(mut h: ValueHeap, text: str) -> Option<QmlVal> {
+    try {
+        let jv = std.json.Value.parse(text)?
+        return .Some(json_to_val(mut h, jv))
+    } catch {
+        _ => { return .None }
     }
 }
 

@@ -109,6 +109,7 @@ jobs:
           sudo install -m755 "$(find /tmp/osmund-wm -name osmund-wm -type f -perm -u+x | head -1)" /usr/local/bin/osmund-wm
           for scale in 1 1.25 3; do OSMUND_TEST_SCALE=$scale python3 tests/parity/test_input.py; done
           python3 tests/parity/test_live.py
+          python3 tests/parity/test_js.py
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

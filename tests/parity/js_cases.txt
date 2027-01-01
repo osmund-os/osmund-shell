@@ -135,3 +135,12 @@ return ['**né** and **b**'.replace(/\*\*(\S(?:[^\n]*?\S)?)\*\*/g, '<b>$1</b>'),
 return ['one\ntwo'.match(/^two$/m)[0], /a.b/.test('a\nb'), /a.b/s.test('a\nb'), 'a\u00a0b'.split(/\s/), 'aaa'.match(/a{2}/g), 'aaaa'.match(/a{2,3}?/)[0]]
 return ['1234567'.replace(/\B(?=(\d{3})+(?!\d))/g, ','), '12:30'.match(/^([01]?\d|2[0-3]):([0-5]\d)$/), 'a-b_c'.replace(/[-_](\w)/g, (m, c) => c.toUpperCase())]
 const names = ['Élodie', 'Søren', '李小龙', 'Зоя', 'Bob é', 'ﬁ', '']; return names.map(n => [n.replace(/^(.).*$/, '$1'), n.split(/\s+/).map(w => w.charAt(0)), (n.match(/\S+/g) || []).length, /[a-z]/i.test(n)])
+# built-in functions as values
+return [Math.min.apply(null, [5, 3, 9]), Math.max.call(null, 5, 3), Math.max.bind(null, 10)(3), Math.max.bind(null, 1, 2)(30, 4), [-1, 4].map(Math.abs), [4.5, 2.2].map(Math.floor)]
+const f = Math.max, o = { f: Math.min }; return [f(1, 7), o.f(4, 2), f === Math.max, f === Math.min, Math.min ? 'y' : 'n', Math.nope ? 'y' : 'n']
+return [typeof Math.min, typeof Math, typeof parseInt, typeof JSON.stringify, typeof JSON, typeof [].push, typeof ''.trim, typeof Object.keys, typeof Array, typeof [].nope, typeof 'text', typeof Date.now]
+return [[0, 1, '', 2].filter(Boolean), [[1], 2].map(Array.isArray), ['1', '[2]'].map(s => JSON.parse(s)), ['7', '8.5'].map(parseFloat), [1, 2].map(String), [{ a: 1 }, { b: 2 }].map(Object.keys)]
+const a = [1]; a.push.apply(a, [2, 3]); Array.prototype.push.apply(a, [4]); return [a, [].concat.apply([], [[1, 2], [3]]), Array.prototype.slice.call(a, 1, 3), Array.prototype.map.call('ab', c => c + c)]
+function f() { return Array.prototype.slice.call(arguments, 1) } return [f(1, 2, 3), Object.prototype.hasOwnProperty.call({ a: 1 }, 'a'), Object.prototype.toString.call([]), Object.prototype.toString.call('x'), String.prototype.trim.call(' é ')]
+const find = 'abc'.indexOf; return [find.call('xyz', 'z'), [3, 1, 2].reduce((a, b) => Math.max(a, b)), 'a-b'.split.call('x-y', '-')]
+try { Array.prototype.slice.call(null) } catch (e) { return e.name }

@@ -5314,7 +5314,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         let sym = e.intern.lookup(method_name)
         if sym != osmund_shell.intern.SYM_INVALID && e.nodes[ni].props.contains(sym) {
             let held = e.get_prop_by_sym(node_id, sym)
-            if held is .Func { .. } { return e.call_func_val(held, args) }
+            if held is .Func { .. } || is_builtin_value(held) { return e.call_func_val(held, args) }
         }
         return .Undefined
     }
@@ -5351,17 +5351,83 @@ pub fn Engine.call_func_val(mut e: Engine, fn_val: osmund_shell.value.QmlVal, ar
     e.call_on(fn_val, .Undefined, args)
 }
 
+/// Stands in a bound function's parameters for one that isn't written in JavaScript.
+const BUILT_IN: str = "built in"
+
+/// The functions that belong to JavaScript's own names, and those every text and every list has (`#`).
+priv fn is_builtin(of: str, name: str) -> bool {
+    let names = match of {
+        "Math" => "abs acos asin atan atan2 cbrt ceil cos exp floor hypot log log10 log2 max min pow random round sign sin sqrt tan trunc"
+        "JSON" => "parse stringify"
+        "Number" => "isFinite isInteger isNaN isSafeInteger parseFloat parseInt"
+        "String" => "fromCharCode fromCodePoint"
+        "Array" => "from isArray of"
+        "Object" => "assign entries freeze fromEntries hasOwn is isFrozen isSealed keys seal values"
+        "Date" => "UTC now parse"
+        "Object#" => "hasOwnProperty toString"
+        "String#" => "at charAt charCodeAt codePointAt concat endsWith includes indexOf lastIndexOf localeCompare match matchAll padEnd padStart repeat replace replaceAll search slice split startsWith substr substring toLocaleLowerCase toLocaleUpperCase toLowerCase toString toUpperCase trim trimEnd trimStart"
+        "Array#" => "at concat entries every fill filter find findIndex findLast findLastIndex flat flatMap forEach includes indexOf join keys lastIndexOf map pop push reduce reduceRight reverse shift slice some sort splice toString unshift values"
+        _ => return false
+    }
+    is_among(names, name)
+}
+
+/// Whether `name` is one of the words in `names`.
+priv fn is_among(names: str, name: str) -> bool {
+    for n in names.split(" ") { if n == name { return true } }
+    false
+}
+
+priv fn builtin(of: str, name: str) -> osmund_shell.value.QmlVal { if is_builtin(of, name) { .Str { v: "__GLOBAL__fn $of.$name" } } else { .Undefined } }
+
+/// Whether a value is a function that isn't written in JavaScript: `Math.min`, `[].push`, `String`.
+priv fn is_builtin_value(v: osmund_shell.value.QmlVal) -> bool {
+    let .Str { v: text } = v else { return false }
+    if !text.starts_with("__GLOBAL__") { return false }
+    let name = text[10u64..text.len()].clone()
+    name.starts_with("fn ") || is_error_name(name)
+        || is_among("String Number Boolean Array Object Date RegExp Map Set parseInt parseFloat isNaN isFinite", name)
+}
+
+/// Calls a built-in function that was kept as a value, such as `Math.min` or `Array#.slice`.
+priv fn Engine.call_builtin(mut e: Engine, named: str, this: osmund_shell.value.QmlVal, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
+    try {
+        let p = named.split_once(".")?
+        let (of, name) = (p.before.clone(), p.after.clone())
+        if !of.ends_with("#") { return e.eval_builtin_call(of, name, args) }
+        if this is .Undefined | .Null { e.throw_error(INVALID_NODE, "TypeError", "$name called on null or undefined"); return .Undefined }
+        if of == "Object#" && name == "toString" {
+            return .Str { v: "[object ${match this { .Array { .. } => "Array", .Str { .. } => "String", .Int { .. } | .Num { .. } => "Number", .Bool { .. } => "Boolean", .Func { .. } => "Function", .Date { .. } => "Date", .RegExp { .. } => "RegExp", _ => "Object" }}]" }
+        }
+        // What is like a list, or anything as a text
+        let on = if of == "Array#" && !(this is .Array { .. }) { let all = e.items_of(this); osmund_shell.value.QmlVal.Array { id: e.heap.alloc_array(move all) } }
+            else if of == "String#" && !(this is .Str { .. }) { osmund_shell.value.QmlVal.Str { v: e.text(this) } }
+            else { this.clone() }
+        return e.eval_method_on_val(on, name, args)
+    } catch { _ => {} }
+    .Undefined
+}
+
 /// Calls a function as a method of `this`.
 priv fn Engine.call_on(mut e: Engine, fn_val: osmund_shell.value.QmlVal, this: osmund_shell.value.QmlVal, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
     if e.throwing { return .Undefined }
     // `list.map(String)`
-    if fn_val is .Str { v } { return if v.starts_with("__GLOBAL__") { e.convert(v[10u64..v.len()], args) ?? .Undefined } else { .Undefined } }
+    if fn_val is .Str { v } {
+        if !v.starts_with("__GLOBAL__") { return .Undefined }
+        let name = v[10u64..v.len()].clone()
+        return if name.starts_with("fn ") { e.call_builtin(name[3u64..name.len()], this, args) } else { e.convert(name, args) ?? .Undefined }
+    }
     let .Func { f } = fn_val else { return .Undefined }
     let osmund_shell.value.FuncRec { doc_id, body_expr, body_stmt, params, owner_node, module_oid, scope: sroot, env, own, args: wants_args, bound } = f.view()
     if bound != osmund_shell.value.INVALID_REF {
         let given: Vec<osmund_shell.value.QmlVal> = Vec.new()
         for k in 1u64..e.heap.arr_len(bound) { given.push(e.heap.arr_get(bound, k)) }
         for a in args { given.push(a.clone()) }
+        // `Math.max.bind(null, 0)`: what is called comes first
+        if params.len() == 1u64 && params[0u64] == BUILT_IN {
+            let rest: Vec<osmund_shell.value.QmlVal> = given[1u64..given.len()].to_vec()
+            return e.call_on(e.heap.arr_get(bound, 0u64), given[0u64], rest)
+        }
         let plain: osmund_shell.value.QmlVal = osmund_shell.value.func(osmund_shell.value.FuncRec { doc_id: doc_id, body_expr: body_expr, body_stmt: body_stmt, params: params.clone(), owner_node: owner_node, module_oid: module_oid, scope: sroot, env: env, own: own, args: wants_args, bound: osmund_shell.value.INVALID_REF })
         return e.call_on(plain, e.heap.arr_get(bound, 0u64), given)
     }
@@ -5798,7 +5864,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
         .Array { id } => {
             if prop == "length" { return .Int { v: e.heap.arr_len(id).to_i64() } }
             if prop == "index" { if e.heap.found_at.get_view(id) is .Some(at) { return .Int { v: at } } }
-            .Undefined
+            builtin("Array#", prop)
         }
         .RegExp { r } => {
             let osmund_shell.value.RegexRec { pattern, flags, last } = r.view()
@@ -5828,7 +5894,11 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
         }
         .Str { v } => {
             if v.starts_with("__GLOBAL__") {
-                return e.eval_global_prop(v[10u64..v.len()], prop)
+                let name = v[10u64..v.len()].clone()
+                if name.starts_with("proto ") { return builtin("${name[6u64..name.len()]}#", prop) }
+                if prop == "prototype" && (name == "Array" || name == "String" || name == "Object") { return .Str { v: "__GLOBAL__proto $name" } }
+                let own = builtin(name, prop)
+                return if own is .Undefined { e.eval_global_prop(name, prop) } else { own }
             }
             if group_of(v) is .Some((nid, name)) {
                 let key = "$name.$prop"
@@ -5847,7 +5917,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
                 return .Undefined
             }
             if prop == "length" { return .Int { v: osmund_shell.strings.units(v).to_i64() } }
-            .Undefined
+            builtin("String#", prop)
         }
         _ => .Undefined
     }
@@ -6970,7 +7040,13 @@ priv fn Engine.eval_method_on_val(
         }
         .Str { v } => {
             if v.starts_with("__GLOBAL__") {
-                return e.eval_builtin_call(v[10u64..v.len()], method, args)
+                if method == "call" || method == "apply" || method == "bind" { if is_builtin_value(base) { return e.call_through(base, method, args) } }
+                let name = v[10u64..v.len()].clone()
+                // `Array.prototype.slice(1)` has nothing to work on, as in JavaScript
+                if name.starts_with("proto ") { return .Undefined }
+                let said = e.eval_builtin_call(name, method, args)
+                if said is .Undefined && !e.throwing && !is_builtin(name, method) && is_among("Math JSON Number String Array Object Date", name) { e.no_such(name, method) }
+                return said
             }
             if method == "trim" { return .Str { v: v.trim() } }
             if method == "trimStart" || method == "trimLeft" { return .Str { v: v.trim_start().clone() } }
@@ -7282,7 +7358,7 @@ priv fn Engine.eval_method_on_val(
                 return .Undefined
             }
             let mv = e.heap.obj_get(id, method)
-            if mv is .Func { .. } { return e.call_on(mv, base, args) }
+            if mv is .Func { .. } || is_builtin_value(mv) { return e.call_on(mv, base, args) }
             if method == "hasOwnProperty" && args.len() >= 1u64 { return .Bool { v: e.heap.obj_has(id, osmund_shell.value.to_string(args[0u64])) } }
             if method == "toString" { return .Str { v: e.text(base) } }
             if method == "activate" || method == "close" {
@@ -7316,12 +7392,7 @@ priv fn Engine.eval_method_on_val(
             .Undefined
         }
         .Func { .. } => {
-            if method == "call" || method == "apply" {
-                let given: Vec<osmund_shell.value.QmlVal> = Vec.new()
-                if method == "call" { for k in 1u64..args.len() { given.push(args[k].clone()) } }
-                else if args.len() > 1u64 { given = e.items_of(args[1u64]) }
-                return e.call_on(base, if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }, given)
-            }
+            if method == "call" || method == "apply" { return e.call_through(base, method, args) }
             if method == "bind" {
                 let .Func { f } = base else { return .Undefined }
                 let osmund_shell.value.FuncRec { doc_id, body_expr, body_stmt, params, owner_node, module_oid, scope, env, own, args: wants_args, bound } = f.view()
@@ -7335,6 +7406,22 @@ priv fn Engine.eval_method_on_val(
         }
         _ => .Undefined
     }
+}
+
+/// `f.call(this, a, b)`, `f.apply(this, [a, b])`, and `bind` of a function that isn't written in JavaScript.
+priv fn Engine.call_through(mut e: Engine, f: osmund_shell.value.QmlVal, method: str, args: [osmund_shell.value.QmlVal]) -> osmund_shell.value.QmlVal {
+    let this: osmund_shell.value.QmlVal = if args.len() > 0u64 { args[0u64].clone() } else { .Undefined }
+    let given: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    if method == "apply" { if args.len() > 1u64 { given = e.items_of(args[1u64]) } }
+    else { for k in 1u64..args.len() { given.push(args[k].clone()) } }
+    if method != "bind" { return e.call_on(f, this, given) }
+    let kept: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    kept.push(f.clone())
+    kept.push(move this)
+    for g in given { kept.push(g.clone()) }
+    let params: Vec<str> = Vec.new()
+    params.push(BUILT_IN.clone())
+    osmund_shell.value.func(osmund_shell.value.FuncRec { doc_id: 0u32, body_expr: osmund_shell.ast.NO_NODE, body_stmt: osmund_shell.ast.NO_NODE, params: move params, owner_node: INVALID_NODE, module_oid: osmund_shell.value.INVALID_REF, scope: INVALID_NODE, env: osmund_shell.value.INVALID_REF, own: false, args: false, bound: e.heap.alloc_array(move kept) })
 }
 
 /// `toPrecision`: so many digits in all.
@@ -7500,7 +7587,7 @@ priv fn Engine.eval_expr(
                 .Neg => .Num { v: -osmund_shell.value.to_f64(av) }
                 .Pos => .Num { v: osmund_shell.value.to_f64(av) }
                 .BitNot => .Int { v: osmund_shell.value.to_i64(av) ^ -1i64 }
-                .TypeOf => .Str { v: osmund_shell.value.typeof_str(av) }
+                .TypeOf => .Str { v: if av is .Str { v: t } { if !t.starts_with("__") { "string" } else if is_builtin_value(av) { "function" } else if t.starts_with("__GLOBAL__") || t.starts_with("__GROUP__") || t.starts_with("__NS__") { "object" } else { "string" } } else { osmund_shell.value.typeof_str(av) } }
                 .Void => .Undefined
                 .PreInc | .PostInc => {
                     let nv: osmund_shell.value.QmlVal = if av is .Int { v } { .Int { v: v + 1i64 } } else { .Num { v: e.num(av) + 1.0 } }
@@ -7680,7 +7767,7 @@ priv fn Engine.eval_expr(
                 .Neg => .Num { v: -osmund_shell.value.to_f64(av) }
                 .Pos => .Num { v: osmund_shell.value.to_f64(av) }
                 .BitNot => .Int { v: osmund_shell.value.to_i64(av) ^ -1i64 }
-                .TypeOf => .Str { v: osmund_shell.value.typeof_str(av) }
+                .TypeOf => .Str { v: if av is .Str { v: t } { if !t.starts_with("__") { "string" } else if is_builtin_value(av) { "function" } else if t.starts_with("__GLOBAL__") || t.starts_with("__GROUP__") || t.starts_with("__NS__") { "object" } else { "string" } } else { osmund_shell.value.typeof_str(av) } }
                 .Void => .Undefined
                 .PreInc | .PostInc => {
                     let nv = osmund_shell.value.to_i64(av) + 1i64

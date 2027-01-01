@@ -246,8 +246,7 @@
  },
  "return [[1, 2, 3].map((x, i, all) => x * i + all.length), ['a', 'b'].entries ? [...['a', 'b'].entries()] : 0]": {
   "group": "lists",
-  "want": "[[[3,5,9],[[0,\"a\"],[1,\"b\"]]]]",
-  "not_yet": true
+  "want": "[[[3,5,9],[[0,\"a\"],[1,\"b\"]]]]"
  },
  "return [[1, 2, 3].map(String), ['1', '2'].map(Number), [0, 1, '', 'a', null].filter(Boolean)]": {
   "group": "lists",
@@ -498,5 +497,37 @@
  "const names = ['Élodie', 'Søren', '李小龙', 'Зоя', 'Bob é', 'ﬁ', '']; return names.map(n => [n.replace(/^(.).*$/, '$1'), n.split(/\\s+/).map(w => w.charAt(0)), (n.match(/\\S+/g) || []).length, /[a-z]/i.test(n)])": {
   "group": "patterns",
   "want": "[[[\"É\",[\"É\"],1,true],[\"S\",[\"S\"],1,true],[\"李\",[\"李\"],1,false],[\"З\",[\"З\"],1,false],[\"B\",[\"B\",\"é\"],2,true],[\"ﬁ\",[\"ﬁ\"],1,false],[\"\",[\"\"],0,false]]]"
+ },
+ "return [Math.min.apply(null, [5, 3, 9]), Math.max.call(null, 5, 3), Math.max.bind(null, 10)(3), Math.max.bind(null, 1, 2)(30, 4), [-1, 4].map(Math.abs), [4.5, 2.2].map(Math.floor)]": {
+  "group": "built-in functions as values",
+  "want": "[[3,5,10,30,[1,4],[4,2]]]"
+ },
+ "const f = Math.max, o = { f: Math.min }; return [f(1, 7), o.f(4, 2), f === Math.max, f === Math.min, Math.min ? 'y' : 'n', Math.nope ? 'y' : 'n']": {
+  "group": "built-in functions as values",
+  "want": "[[7,2,true,false,\"y\",\"n\"]]"
+ },
+ "return [typeof Math.min, typeof Math, typeof parseInt, typeof JSON.stringify, typeof JSON, typeof [].push, typeof ''.trim, typeof Object.keys, typeof Array, typeof [].nope, typeof 'text', typeof Date.now]": {
+  "group": "built-in functions as values",
+  "want": "[[\"function\",\"object\",\"function\",\"function\",\"object\",\"function\",\"function\",\"function\",\"function\",\"undefined\",\"string\",\"function\"]]"
+ },
+ "return [[0, 1, '', 2].filter(Boolean), [[1], 2].map(Array.isArray), ['1', '[2]'].map(s => JSON.parse(s)), ['7', '8.5'].map(parseFloat), [1, 2].map(String), [{ a: 1 }, { b: 2 }].map(Object.keys)]": {
+  "group": "built-in functions as values",
+  "want": "[[[1,2],[true,false],[1,[2]],[7,8.5],[\"1\",\"2\"],[[\"a\"],[\"b\"]]]]"
+ },
+ "const a = [1]; a.push.apply(a, [2, 3]); Array.prototype.push.apply(a, [4]); return [a, [].concat.apply([], [[1, 2], [3]]), Array.prototype.slice.call(a, 1, 3), Array.prototype.map.call('ab', c => c + c)]": {
+  "group": "built-in functions as values",
+  "want": "[[[1,2,3,4],[1,2,3],[2,3],[\"aa\",\"bb\"]]]"
+ },
+ "function f() { return Array.prototype.slice.call(arguments, 1) } return [f(1, 2, 3), Object.prototype.hasOwnProperty.call({ a: 1 }, 'a'), Object.prototype.toString.call([]), Object.prototype.toString.call('x'), String.prototype.trim.call(' é ')]": {
+  "group": "built-in functions as values",
+  "want": "[[[2,3],true,\"[object Array]\",\"[object String]\",\"é\"]]"
+ },
+ "const find = 'abc'.indexOf; return [find.call('xyz', 'z'), [3, 1, 2].reduce((a, b) => Math.max(a, b)), 'a-b'.split.call('x-y', '-')]": {
+  "group": "built-in functions as values",
+  "want": "[[2,3,[\"x\",\"y\"]]]"
+ },
+ "try { Array.prototype.slice.call(null) } catch (e) { return e.name }": {
+  "group": "built-in functions as values",
+  "want": "[\"TypeError\"]"
  }
 }

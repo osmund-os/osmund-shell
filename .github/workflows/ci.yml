@@ -97,7 +97,7 @@ jobs:
       # No graphics card here: the shell shows its own pixels, in a compositor nobody sees
       - name: Real mouse and keyboard through osmund-wm
         env:
-          OSMUND_WM_REF: aea9f9e7b32386197dbdd788e02be13fb0751214
+          OSMUND_WM_REF: e6353cdd8a9c3e9ec48efc3cc50c1e454c13ae13
           OSMUND_SHELL_DISPLAY: direct
           OSMUND_REQUIRE_INPUT: "1"
         run: |
@@ -111,6 +111,7 @@ jobs:
           python3 tests/parity/test_live.py
           python3 tests/parity/test_js.py
           python3 tests/parity/test_edges.py
+          python3 tests/parity/test_good_part.py
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

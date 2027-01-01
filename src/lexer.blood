@@ -40,6 +40,7 @@ pub enum TokKind {
     PercentAssign // %=
     BitOrAssign // |=
     BitAndAssign // &=
+    OtherAssign  // ^= <<= >>= >>>= **= ??= ||= &&=
     EqEq       // ==
     EqEqEq     // ===
     NotEq      // !=
@@ -154,7 +155,7 @@ priv fn allows_regex_after(prev: TokKind, prev_text: str) -> bool {
     match prev {
         .Eof | .LBrace | .LParen | .LBracket | .Comma | .Colon | .Semi
         | .Question | .Nullish | .Arrow | .Assign | .PlusAssign | .MinusAssign
-        | .StarAssign | .SlashAssign | .PercentAssign | .BitOrAssign | .BitAndAssign
+        | .StarAssign | .SlashAssign | .PercentAssign | .BitOrAssign | .BitAndAssign | .OtherAssign
         | .EqEq | .EqEqEq | .NotEq | .NotEqEq | .Lt | .Le | .Gt | .Ge
         | .Plus | .Minus | .Star | .StarStar | .Slash | .Percent
         | .Bang | .Tilde | .AndAnd | .OrOr | .BitAnd | .BitOr | .BitXor
@@ -445,6 +446,11 @@ pub fn lex(src: str) -> Vec<Token> {
             continue
         }
 
+        // The longer ones, each an operator and `=`
+        if i + adv < n && bytes[i + adv] == 61u8 && !(i + adv + 1u64 < n && bytes[i + adv + 1u64] == 61u8) {
+            let longer = match kind { .BitXor | .Shl | .Shr | .UShr | .StarStar | .Nullish | .OrOr | .AndAnd => true, _ => false }
+            if longer { kind = .OtherAssign; adv += 1u64 }
+        }
         i += adv
         out.push(Token { kind: kind, start: start.to_u32(), len: adv.to_u32(), line: tok_line })
         prev_kind = kind

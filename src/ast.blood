@@ -41,6 +41,14 @@ pub enum BinOp {
     ModAssign
     BitOrAssign
     BitAndAssign
+    BitXorAssign
+    ShlAssign
+    ShrAssign
+    UShrAssign
+    PowAssign
+    NullishAssign
+    OrAssign
+    AndAssign
 }
 
 @derive(Copy, Eq, Show)
@@ -84,7 +92,8 @@ pub enum Expr {
     Unary { op: UnOp, arg: u32 }
     Binary { op: BinOp, left: u32, right: u32 }
     Ternary { cond: u32, then_e: u32, else_e: u32 }
-    Arrow { params: Vec<str>, body_expr: u32, body_stmts: Vec<u32> }
+    /// `own` is a `function`, which has a `this` of its own; `args` uses `arguments`; `name` is what it calls itself
+    Arrow { params: Vec<str>, body_expr: u32, body_stmts: Vec<u32>, own: bool, args: bool, name: str }
     BlockExpr { stmts: Vec<u32> }
     Seq { items: Vec<u32> }
 }
@@ -113,9 +122,11 @@ pub enum Stmt {
     Try { body: u32, catch_var: str, catch_body: u32, finally_body: u32 }
     Return { expr: u32 }
     Throw { expr: u32 }
-    Break
-    Continue
-    FuncStmt { name: str, params: Vec<str>, body: u32 }
+    /// Out of, or on with, the loop called `label`; the nearest if it has no name
+    Break { label: str }
+    Continue { label: str }
+    Labeled { label: str, body: u32 }
+    FuncStmt { name: str, params: Vec<str>, body: u32, args: bool }
 }
 
 pub struct ImportDecl {

@@ -15,7 +15,8 @@ pub enum QmlVal {
     Object { id: u32 }
     NodeRef { id: u32 }
     Date { ms: i64 }
-    RegExp { pattern: str, flags: str }
+    /// `last` is the list that holds `lastIndex`, for one that goes on from match to match
+    RegExp { pattern: str, flags: str, last: u32 }
     Func {
         doc_id: u32
         body_expr: u32
@@ -27,6 +28,12 @@ pub enum QmlVal {
         scope: u32
         /// The variables around it where it was written
         env: u32
+        /// A `function`, with a `this` of its own
+        own: bool
+        /// It uses `arguments`
+        args: bool
+        /// What `bind` gave it: a list of `this` and the first arguments
+        bound: u32
     }
 }
 
@@ -44,6 +51,8 @@ pub struct ValueHeap {
     pub arrays: Vec<Vec<QmlVal>>
     pub objects: Vec<Map<str, QmlVal>>
     pub frames: Vec<Frame>
+    /// Where in the text a list of matches was found, by list
+    pub found_at: Map<u32, i64>
     // Places given back by `sweep`, used again before the lists grow
     priv free_arr: Vec<u32>
     priv free_obj: Vec<u32>
@@ -106,7 +115,9 @@ pub fn Marks.value(mut m: Marks, v: QmlVal) {
         .Array { id } => m.array(id)
         .Object { id } => m.object(id)
         .NodeRef { id } => m.node_ref(id)
-        .Func { owner_node, module_oid, scope, env, .. } => {
+        .RegExp { last, .. } => m.array(last)
+        .Func { owner_node, module_oid, scope, env, bound, .. } => {
+            m.array(bound)
             m.node_ref(scope)
             m.frame_at(env)
             m.node_ref(owner_node)
@@ -145,6 +156,7 @@ pub fn ValueHeap.sweep(mut h: ValueHeap, m: Marks) -> u64 {
     for i in 0..h.arrays.len() {
         if i < m.arr.len() && m.arr[i] { continue }
         h.arrays[i] = Vec.new()
+        if h.found_at.len() > 0u64 { let _ = h.found_at.remove(i.to_u32()) }
         h.free_arr.push(i.to_u32())
     }
     for i in 0..h.objects.len() {
@@ -198,6 +210,7 @@ pub fn ValueHeap.new() -> ValueHeap {
         free_arr: Vec.new()
         free_obj: Vec.new()
         frames: Vec.with_capacity(32u64)
+        found_at: Map.new()
         free_frames: Vec.new()
         made: 0u64
     }
@@ -346,34 +359,119 @@ pub fn to_bool(v: QmlVal) -> bool {
     }
 }
 
+/// A number the shell can use: nothing that isn't one, and nothing endless.
 pub fn to_f64(v: QmlVal) -> f64 {
     match v {
-        .Undefined => 0.0
-        .Null => 0.0
         .Bool { v } => if v { 1.0 } else { 0.0 }
         .Int { v } => v.to_f64()
-        .Num { v } => v
-        .Str { v } => {
-            let t = v.trim()
-            if t.is_empty() { 0.0 } else { std.num.parse_f64(t) ?? 0.0 }
-        }
+        .Num { v } => if is_finite(v) { v } else { 0.0 }
+        .Str { .. } => { let f = js_num(v); if is_finite(f) { f } else { 0.0 } }
         .Date { ms } => ms.to_f64()
         _ => 0.0
     }
 }
 
+pub fn is_finite(v: f64) -> bool { v - v == 0.0 }
+
+/// A number as JavaScript reads it: what isn't one is NaN.
+pub fn js_num(v: QmlVal) -> f64 {
+    let nan = 0.0 / 0.0
+    match v {
+        .Null => 0.0
+        .Bool { v } => if v { 1.0 } else { 0.0 }
+        .Int { v } => v.to_f64()
+        .Num { v } => v
+        .Date { ms } => ms.to_f64()
+        .Str { v } => {
+            let t = v.trim()
+            let b: [u8] = t
+            if b.len() == 0u64 { return 0.0 }
+            if b.len() > 2u64 && b[0u64] == 48u8 {
+                let base = match b[1u64] { 120u8 | 88u8 => 16i64, 98u8 | 66u8 => 2i64, 111u8 | 79u8 => 8i64, _ => 0i64 }
+                if base != 0i64 {
+                    let sum = 0.0
+                    for k in 2u64..b.len() {
+                        let d = hex_nib(b[k]).to_i64()
+                        if d < 0i64 || d >= base { return nan }
+                        sum = sum * base.to_f64() + d.to_f64()
+                    }
+                    return sum
+                }
+            }
+            if t == "Infinity" || t == "+Infinity" { return 1.0 / 0.0 }
+            if t == "-Infinity" { return -1.0 / 0.0 }
+            // Words like "inf" and "nan" are not numbers here
+            for c in b { if !((c >= 48u8 && c <= 57u8) || c == 46u8 || c == 45u8 || c == 43u8 || c == 101u8 || c == 69u8) { return nan } }
+            std.num.parse_f64(t) ?? nan
+        }
+        _ => nan
+    }
+}
+
+/// The lowest 32 bits, as JavaScript's `|`, `&` and shifts count.
+pub fn int32(f: f64) -> i64 {
+    if !is_finite(f) { return 0i64 }
+    let whole = if f.abs() < 9.0e18 { f.to_i64() } else { 0i64 }
+    let low = whole & 0xFFFFFFFFi64
+    if low >= 0x80000000i64 { low - 0x100000000i64 } else { low }
+}
+
 pub fn to_i64(v: QmlVal) -> i64 {
     match v {
         .Int { v } => v
-        .Num { v } => v.to_i64()
+        .Num { v } => if is_finite(v) { v.to_i64() } else { 0i64 }
         .Bool { v } => if v { 1i64 } else { 0i64 }
         .Str { v } => {
             let t = v.trim()
-            std.num.parse_i64(t) ?? (std.num.parse_f64(t) ?? 0.0).to_i64()
+            std.num.parse_i64(t) ?? to_f64(.Str { v: t.clone() }).to_i64()
         }
         .Date { ms } => ms
         _ => 0i64
     }
+}
+
+/// A number as JavaScript writes it.
+pub fn num_text(v: f64) -> str {
+    if v != v { return "NaN" }
+    if !is_finite(v) { return if v > 0.0 { "Infinity" } else { "-Infinity" } }
+    if v.abs() < 9.0e18 && v.to_i64().to_f64() == v { return "${v.to_i64()}" }
+    let s: str = "$v"
+    let b: [u8] = s
+    let at = 0u64
+    while at < b.len() && b[at] != 101u8 { at += 1u64 }
+    if at == b.len() { return s }
+    // Small exponents are written out
+    let neg = b[0u64] == 45u8
+    let first = if neg { 1u64 } else { 0u64 }
+    let front = s[first..at].clone()
+    let digits = front.replace(".", "").clone()
+    let dot = first
+    while dot < at && b[dot] != 46u8 { dot += 1u64 }
+    dot -= first
+    let end = s[(at + 1u64)..s.len()].clone()
+    let tail = end.replace("+", "").clone()
+    let exp = std.num.parse_i64(tail) ?? 0i64
+    if exp < -7i64 || exp >= 21i64 { let whole = s[0u64..at].clone(); return if exp > 0i64 { "${whole}e+$exp" } else { "${whole}e$exp" } }
+    let place = dot.to_i64() + exp
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if neg { out.push_str("-") }
+    if place <= 0i64 {
+        out.push_str("0.")
+        for _k in 0..(-place) { out.push_str("0") }
+        out.push_str(digits[0u64..digits.len()])
+    } else {
+        for k in 0..std.num.max(place, digits.len().to_i64()) {
+            if k == place { out.push_str(".") }
+            out.push_str(if k < digits.len().to_i64() { digits[k.to_u64()..(k.to_u64() + 1u64)] } else { "0" })
+        }
+    }
+    out.to_str() ?? s
+}
+
+/// `2026-12-31T22:05:09.123Z`
+pub fn iso_date(ms: i64) -> str {
+    let frac = date_parts(ms)[6u64] + 1000i64
+    "${qt_format_datetime(ms, "yyyy-MM-dd'T'HH:mm:ss")}.${"$frac"[1u64..4u64]}Z"
 }
 
 pub fn to_string(v: QmlVal) -> str {
@@ -382,17 +480,14 @@ pub fn to_string(v: QmlVal) -> str {
         .Null => "null"
         .Bool { v } => if v { "true" } else { "false" }
         .Int { v } => "$v"
-        .Num { v } => {
-            let iv = v.to_i64()
-            if iv.to_f64() == v { "$iv" } else { "$v" }
-        }
+        .Num { v } => num_text(v)
         .Str { v } => v.clone()
         .Color { argb } => color_to_hex(argb)
         .Array { .. } => "[Array]"
         .Object { .. } => "[object Object]"
         .NodeRef { id } => "[QMLNode#$id]"
         .Date { ms } => "$ms"
-        .RegExp { pattern, flags } => "/$pattern/$flags"
+        .RegExp { pattern, flags, .. } => "/$pattern/$flags"
         .Func { .. } => "[Function]"
     }
 }
@@ -426,8 +521,8 @@ pub fn strict_eq(a: QmlVal, b: QmlVal) -> bool {
         (.Object { id: x }, .Object { id: y }) => x == y
         (.NodeRef { id: x }, .NodeRef { id: y }) => x == y
         (.Date { ms: x }, .Date { ms: y }) => x == y
-        (.Func { doc_id, body_expr, body_stmt, owner_node, env, .. }, .Func { doc_id: d2, body_expr: b2, body_stmt: s2, owner_node: o2, env: e2, .. }) =>
-            doc_id == d2 && body_expr == b2 && body_stmt == s2 && owner_node == o2 && env == e2
+        (.Func { doc_id, body_expr, body_stmt, owner_node, env, bound, .. }, .Func { doc_id: d2, body_expr: b2, body_stmt: s2, owner_node: o2, env: e2, bound: n2, .. }) =>
+            bound == n2 && doc_id == d2 && body_expr == b2 && body_stmt == s2 && owner_node == o2 && env == e2
         _ => false
     }
 }
@@ -435,10 +530,11 @@ pub fn strict_eq(a: QmlVal, b: QmlVal) -> bool {
 pub fn loose_eq(a: QmlVal, b: QmlVal) -> bool {
     if strict_eq(a, b) { return true }
     match (a, b) {
-        (.Null, .Undefined) | (.Undefined, .Null) => true
+        (.Null | .Undefined, .Null | .Undefined) => true
+        (.Null | .Undefined, _) | (_, .Null | .Undefined) => false
         (.Int { .. }, .Str { .. }) | (.Str { .. }, .Int { .. })
         | (.Num { .. }, .Str { .. }) | (.Str { .. }, .Num { .. })
-        | (.Bool { .. }, _) | (_, .Bool { .. }) => to_f64(a) == to_f64(b)
+        | (.Bool { .. }, _) | (_, .Bool { .. }) => js_num(a) == js_num(b)
         _ => false
     }
 }
@@ -626,19 +722,17 @@ priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
     out.push_byte(34u8)
 }
 
-priv fn stringify_into(h: ValueHeap, v: QmlVal, depth: u32, mut out: std.bytes.Bytes) {
+/// `pad` is what each step further in is moved by; nothing keeps it all on one line.
+priv fn stringify_into(h: ValueHeap, v: QmlVal, depth: u32, pad: str, mut out: std.bytes.Bytes) {
     if depth > 32u32 { out.push_str("null"); return }
     match v {
         .Undefined | .Null | .Func { .. } => out.push_str("null")
         .Bool { v } => out.push_str(if v { "true" } else { "false" })
         .Int { v } => out.push_i64(v)
-        .Num { v } => {
-            let iv = v.to_i64()
-            if iv.to_f64() == v { out.push_i64(iv) } else { out.push_str("$v") }
-        }
+        .Num { v } => out.push_str(if is_finite(v) { num_text(v) } else { "null" })
         .Str { v } => push_json_escaped(mut out, v)
         .Color { argb } => push_json_escaped(mut out, color_to_hex(argb))
-        .Date { ms } => out.push_i64(ms)
+        .Date { ms } => push_json_escaped(mut out, iso_date(ms))
         .RegExp { .. } => out.push_str("{}")
         .NodeRef { id } => {
             out.push_str("{\"nodeId\":")
@@ -648,40 +742,61 @@ priv fn stringify_into(h: ValueHeap, v: QmlVal, depth: u32, mut out: std.bytes.B
         .Array { id } => {
             out.push_byte(91u8)
             let idx = id.to_u64()
-            if idx < h.arrays.len() {
-                let n = h.arrays[idx].len()
-                for i in 0..n {
-                    if i > 0u64 { out.push_byte(44u8) }
-                    stringify_into(h, h.arrays[idx][i], depth + 1u32, mut out)
-                }
+            let n = h.arr_len(id)
+            for i in 0..n {
+                if i > 0u64 { out.push_byte(44u8) }
+                new_line(depth + 1u32, pad, mut out)
+                stringify_into(h, h.arrays[idx][i], depth + 1u32, pad, mut out)
             }
+            if n > 0u64 { new_line(depth, pad, mut out) }
             out.push_byte(93u8)
         }
         .Object { id } => {
             out.push_byte(123u8)
             let idx = id.to_u64()
+            let any = false
             if idx < h.objects.len() {
                 let keys = h.objects[idx].keys_view()
+                let vals = h.objects[idx].values_view()
                 for i in 0..keys.len() {
-                    if i > 0u64 { out.push_byte(44u8) }
-                    let k = keys[i]
-                    push_json_escaped(mut out, k)
-                    out.push_byte(58u8)
-                    if h.objects[idx].get_view(k) is .Some(val) {
-                        stringify_into(h, val, depth + 1u32, mut out)
-                    } else {
-                        out.push_str("null")
-                    }
+                    // What has no value has no place, and how a Map or Set keeps its own is its business
+                    if vals[i] is .Undefined | .Func { .. } || is_hidden(keys[i]) { continue }
+                    if any { out.push_byte(44u8) }
+                    any = true
+                    new_line(depth + 1u32, pad, mut out)
+                    push_json_escaped(mut out, keys[i])
+                    out.push_str(if pad.is_empty() { ":" } else { ": " })
+                    stringify_into(h, vals[i], depth + 1u32, pad, mut out)
                 }
             }
+            if any { new_line(depth, pad, mut out) }
             out.push_byte(125u8)
         }
     }
 }
 
+priv fn new_line(depth: u32, pad: str, mut out: std.bytes.Bytes) {
+    if pad.is_empty() { return }
+    out.push_byte(10u8)
+    for _k in 0..depth { out.push_str(pad) }
+}
+
+/// Keys a `Map` or `Set` uses inside.
+pub fn is_hidden(key: str) -> bool {
+    let b: [u8] = key
+    b.len() > 0u64 && (b[0u64] == 1u8 || key == "__is_set" || key == "__is_map")
+
+}
+
 pub fn val_to_json(h: ValueHeap, v: QmlVal) -> str {
     let out = std.bytes.Bytes.with_capacity(128u64)
-    stringify_into(h, v, 0u32, mut out)
+    stringify_into(h, v, 0u32, "", mut out)
+    out.to_str() ?? "null"
+}
+
+pub fn val_to_json_spaced(h: ValueHeap, v: QmlVal, pad: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    stringify_into(h, v, 0u32, pad, mut out)
     out.to_str() ?? "null"
 }
 

@@ -455,6 +455,9 @@ pub struct SceneNode {
     pub props: Map<u32, osmund_shell.value.QmlVal>
     /// The properties its bindings set: a handful, so a plain list
     pub bound_syms: Vec<u32>
+    /// Some of its properties are another item's (`property alias`), or another item calls some of its own its
+    pub aliased: bool
+    pub has_alias: bool
     pub handlers: Map<str, HandlerRec>
     pub methods: Map<str, MethodRec>
     pub signals: Vec<str>
@@ -624,6 +627,8 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         clip_h: 0i32
         props: Map.new()
         bound_syms: Vec.new()
+        aliased: false
+        has_alias: false
         handlers: Map.new()
         methods: Map.new()
         signals: Vec.new()
@@ -759,6 +764,9 @@ pub struct Engine {
     priv scripted: Map<u32, osmund_shell.value.QmlVal>
     /// Which binding works a property out, and those that no longer do
     priv bound: Map<u64, u32>
+    /// `property alias`: the property each one is, and who calls a property by another name
+    priv aliases: Map<u64, (u32, u32)>
+    priv alias_of: Map<u64, Vec<(u32, u32)>>
     priv ended: Vec<u32>
     /// Loaders whose item still needs its file, to be told when it has it
     pub loading: Vec<u32>
@@ -914,6 +922,8 @@ pub fn Engine.new() -> Engine {
         free_bindings: Vec.new()
         scripted: Map.new()
         bound: Map.new()
+        aliases: Map.new()
+        alias_of: Map.new()
         ended: Vec.new()
         loading: Vec.new()
         wall_off_ms: 0i64
@@ -1144,6 +1154,8 @@ priv fn sync_hot_field(mut n: SceneNode, sym: u32, val: osmund_shell.value.QmlVa
         let th: u64 = 14695981039346656037u64
         for b in tb { th = (th ^ b.to_u64()).wrapping_mul(1099511628211u64) }
         n.text_hash = th
+        // `text` of a field or a button is only a property; its size is its own affair
+        if n.kind != .Text && n.kind != .TextInput && n.kind != .TextMetrics && (n.kind != .Custom || n.hydrated) { return }
         // Fast intrinsic text sizing (62% of pixelSize average advance + 1.35x line height)
         let char_count = n.text.len().to_f64()
         let px = n.font_px.to_f64()
@@ -1289,6 +1301,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return }
     if !e.playing && e.nodes[ni].behaves && e.behave(node_id, sym, val) { return }
+    if e.nodes[ni].aliased && e.aliases.get_view(dep_key(node_id, sym)) is .Some(to) { e.set_prop_by_sym(to.0, to.1, move val); return }
 
     // `font: other.font` and `font: Qt.font({...})` give all of a font at once
     // (and an item may have a property of its own called font, as a theme does)
@@ -1384,6 +1397,14 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     }
 
     if sym == osmund_shell.intern.SYM_VISIBLE { e.announce_seen(node_id) } else { e.announce(node_id, sym) }
+    if e.nodes[ni].has_alias { e.announce_aliases(node_id, sym, 0u32) }
+}
+
+/// A change is one under every name the property has.
+priv fn Engine.announce_aliases(mut e: Engine, node_id: u32, sym: u32, depth: u32) {
+    if depth > MAX_COMPONENT_DEPTH { return }
+    let names: Vec<(u32, u32)> = if e.alias_of.get_view(dep_key(node_id, sym)) is .Some(l) { l.to_owned() } else { return }
+    for (n, s) in names { e.announce(n, s); e.announce_aliases(n, s, depth + 1u32) }
 }
 
 /// Tells of a change to `visible`, here and in everything inside: for each of them it is whether it shows.
@@ -1474,9 +1495,25 @@ pub fn Engine.set_prop(mut e: Engine, node_id: u32, name: str, move val: osmund_
     e.set_prop_by_sym(node_id, sym, move val)
 }
 
+/// A script has given this item a size and reads it back before the next layout: what it gave is the answer,
+/// unless anchors or a layout around it decide.
+priv fn Engine.is_just_set(e: Engine, ni: u64, vert: bool) -> bool {
+    if e.running == 0u32 || !e.layout_dirty { return false }
+    let n = e.nodes[ni]
+    if !(if vert { n.has_explicit_h } else { n.has_explicit_w }) || is_window_kind(n.kind) { return false }
+    let both = if vert { ANC_TOP | ANC_BOTTOM } else { ANC_LEFT | ANC_RIGHT }
+    if (n.anchors_mask & both) == both || (n.anchors_mask & ANC_FILL) != 0u32 { return false }
+    let up = n.parent.to_u64()
+    up >= e.nodes.len() || !osmund_shell.layout.is_layout_kind(e.nodes[up].kind)
+}
+
 pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_shell.value.QmlVal {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return .Undefined }
+    if e.nodes[ni].aliased && e.aliases.get_view(dep_key(node_id, sym)) is .Some(to) {
+        let (n, name) = (to.0, e.intern.resolve(to.1).to_owned())
+        return e.eval_member(.NodeRef { id: n }, name)
+    }
     // Script that changes a value and then reads one worked out from it must see the new result
     if e.dirty_queue.len() > 0u64 && !e.flushing && e.active_binding == INVALID_NODE && e.running > 0u32 {
         e.settle_bindings()
@@ -1491,12 +1528,12 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
         return .NodeRef { id: pid }
     }
     if sym == osmund_shell.intern.SYM_WIDTH {
-        if e.nodes[ni].comp_w > 0i32 { return .Num { v: e.nodes[ni].comp_w.to_f64() } }
+        if e.nodes[ni].comp_w > 0i32 && !e.is_just_set(ni, false) { return .Num { v: e.nodes[ni].comp_w.to_f64() } }
         if e.nodes[ni].has_explicit_w { return .Num { v: e.nodes[ni].w } }
         if e.nodes[ni].implicit_w > 0.0 { return .Num { v: e.nodes[ni].implicit_w } }
     }
     if sym == osmund_shell.intern.SYM_HEIGHT {
-        if e.nodes[ni].comp_h > 0i32 { return .Num { v: e.nodes[ni].comp_h.to_f64() } }
+        if e.nodes[ni].comp_h > 0i32 && !e.is_just_set(ni, true) { return .Num { v: e.nodes[ni].comp_h.to_f64() } }
         if e.nodes[ni].has_explicit_h { return .Num { v: e.nodes[ni].h } }
         if e.nodes[ni].implicit_h > 0.0 { return .Num { v: e.nodes[ni].implicit_h } }
     }
@@ -1808,12 +1845,14 @@ priv fn Engine.instantiate_object(
     }
 
     // 2. Register declared properties & their initial binding expressions
+    let names: Vec<(u32, u32)> = Vec.new()
     let n_props = e.docs[di].arena.objects[obj_id.to_u64()].props.len()
     for pi in 0..n_props {
         let pname = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].name.clone()
         let pexpr = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
         let sym = e.intern.intern(pname)
-        if e.make_value(nid, sym, doc_id, obj_id, pi, sroot, depth) {
+        if e.docs[di].arena.objects[obj_id.to_u64()].props[pi].is_alias && e.alias_path(doc_id, pexpr) is .Some(_) { names.push((sym, pexpr)) }
+        else if e.make_value(nid, sym, doc_id, obj_id, pi, sroot, depth) {
         } else if pexpr != osmund_shell.ast.NO_NODE {
             e.register_binding(nid, sym, pname, doc_id, pexpr, sroot)
         } else {
@@ -1906,6 +1945,7 @@ priv fn Engine.instantiate_object(
             let _ = e.instantiate_object(doc_id, child_ast, nid, sroot, depth + 1u32)
         }
     }
+    for (sym, expr) in names { e.join_alias(nid, sym, doc_id, expr, sroot) }
 
     // 5. Register runtime subsystem hooks
     if kind == .FileView {
@@ -2054,6 +2094,19 @@ pub fn Engine.collect(mut e: Engine) {
 
 /// Drops the bindings, timers and other records of removed items, and empties the items.
 priv fn Engine.forget_dead_nodes(mut e: Engine) {
+    if e.aliases.len() > 0u64 {
+        let keys = e.aliases.keys_view().to_vec()
+        for key in keys {
+            let .Some(to) = e.aliases.get_view(key) else { continue }
+            let (t, ts) = (to.0, to.1)
+            if e.nodes[key >> 32u64].alive && e.nodes[t.to_u64()].alive { continue }
+            let _ = e.aliases.remove(key)
+            let at = dep_key(t, ts)
+            let left: Vec<(u32, u32)> = Vec.new()
+            if e.alias_of.get_view(at) is .Some(l) { for o in l { if dep_key(o.0, o.1) != key { left.push(o) } } }
+            if left.len() == 0u64 || !e.nodes[t.to_u64()].alive { let _ = e.alias_of.remove(at) } else { e.alias_of.insert(at, move left) }
+        }
+    }
     let kept_t: Vec<TimerState> = Vec.with_capacity(e.timers.len())
     let old_t = std.mem.replace(mut e.timers, Vec.new())
     for t in move old_t { if e.nodes[t.node_id.to_u64()].alive { kept_t.push(move t) } }
@@ -2226,6 +2279,11 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     let base_qid = e.docs[di].arena.objects[obj_id.to_u64()].id_name.clone()
     let base_kind = classify_type(base_tname)
     if base_kind != .Custom {
+        // It was given a `text` before anyone knew what it is
+        if base_kind != .Text && base_kind != .TextInput && !e.nodes[ni].text.is_empty() {
+            e.nodes[ni].implicit_w = if e.nodes[ni].props.get_view(osmund_shell.intern.SYM_IMPLICIT_WIDTH) is .Some(v) { osmund_shell.value.to_f64(v) } else { 0.0 }
+            e.nodes[ni].implicit_h = if e.nodes[ni].props.get_view(osmund_shell.intern.SYM_IMPLICIT_HEIGHT) is .Some(v) { osmund_shell.value.to_f64(v) } else { 0.0 }
+        }
         if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
         if base_tname == "FocusScope" { e.nodes[ni].focus_scope = true }
@@ -2278,10 +2336,14 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
     }
 
     // Declared properties (skip if caller passed override)
+    let names: Vec<(u32, u32)> = Vec.new()
     let n_props = e.docs[di].arena.objects[obj_id.to_u64()].props.len()
     for pi in 0..n_props {
         let pname = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].name.clone()
         let sym = e.intern.intern(pname)
+        let is_alias = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].is_alias
+        let path = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
+        if is_alias && e.alias_path(comp_doc_id, path) is .Some(_) { names.push((sym, path)); continue }
         // What was given from outside, there or by a script since, counts for more
         if caller_syms.contains(sym) || e.nodes[ni].props.contains(sym) { continue }
         let pexpr = e.docs[di].arena.objects[obj_id.to_u64()].props[pi].init_expr
@@ -2339,6 +2401,65 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         let child_ast = e.docs[di].arena.objects[obj_id.to_u64()].children[ci]
         let _ = e.instantiate_object(comp_doc_id, child_ast, nid, nid, depth + 1u32)
     }
+    // Now what they stand for is there
+    for (sym, expr) in names { e.join_alias(nid, sym, comp_doc_id, expr, nid) }
+}
+
+/// `input.font.pixelSize` as an item's id and the name of a property. An id alone is no property.
+priv fn Engine.alias_path(e: Engine, doc_id: u32, expr: u32) -> Option<(str, str)> {
+    let at = expr
+    let name = ""
+    while at.to_u64() < e.docs[doc_id.to_u64()].arena.exprs.len() {
+        match e.docs[doc_id.to_u64()].arena.exprs[at.to_u64()] {
+            .Member { obj, prop, .. } => { name = if name.is_empty() { prop.clone() } else { "$prop.$name" }; at = obj }
+            .Ident { name: id } => { return if name.is_empty() { .None } else { .Some((id.clone(), name)) } }
+            _ => { return .None }
+        }
+    }
+    .None
+}
+
+/// Makes `sym` of an item another name for the property `expr` names. What it was given so far goes there.
+priv fn Engine.join_alias(mut e: Engine, nid: u32, sym: u32, doc_id: u32, expr: u32, scope: u32) {
+    let .Some((id, name)) = e.alias_path(doc_id, expr) else { return }
+    let .Some(to) = e.nodes[scope.to_u64()].id_map.get_view(id) else {
+        let pname = e.intern.resolve(sym).to_owned()
+        e.register_binding(nid, sym, pname, doc_id, expr, scope)
+        return
+    }
+    let target = to
+    let tsym = e.intern.intern(name)
+    if target == nid && tsym == sym { return }
+    let ni = nid.to_u64()
+    let given: Option<osmund_shell.value.QmlVal> = if e.nodes[ni].props.get_view(sym) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    let bound = e.bound.contains(dep_key(nid, sym))
+    // Whoever asks whether the item has it finds it
+    e.nodes[ni].props.insert(sym, .Null)
+    e.nodes[ni].aliased = true
+    e.aliases.insert(dep_key(nid, sym), (target, tsym))
+    e.nodes[target.to_u64()].has_alias = true
+    let others: Vec<(u32, u32)> = if e.alias_of.get_view(dep_key(target, tsym)) is .Some(l) { l.to_owned() } else { Vec.new() }
+    others.push((nid, sym))
+    e.alias_of.insert(dep_key(target, tsym), move others)
+    if bound || given is .Some(_) { let (n, s) = e.real_prop(target, tsym); e.end_one(n, s) }
+    if given is .Some(v) {
+        let k = e.nodes[ni].kind
+        if sym == osmund_shell.intern.SYM_TEXT && k != .Text && k != .TextInput { e.nodes[ni].text = "" }
+        e.set_prop_by_sym(target, tsym, v)
+    }
+    e.mark_dependents_dirty(nid, sym)
+}
+
+/// The property behind an alias, however many names it goes through.
+priv fn Engine.real_prop(e: Engine, node_id: u32, sym: u32) -> (u32, u32) {
+    let at = (node_id, sym)
+    let hops = 0u32
+    while hops < MAX_COMPONENT_DEPTH && e.nodes[at.0.to_u64()].aliased {
+        let .Some(next) = e.aliases.get_view(dep_key(at.0, at.1)) else { break }
+        at = next
+        hops += 1u32
+    }
+    at
 }
 
 /// Tells of the changes that waited for files.
@@ -2479,6 +2600,20 @@ priv fn Engine.register_binding(
 
 /// A property that is given a value is no longer worked out.
 priv fn Engine.end_binding(mut e: Engine, node_id: u32, sym: u32) {
+    if !e.nodes[node_id.to_u64()].aliased && !e.nodes[node_id.to_u64()].has_alias { e.end_one(node_id, sym); return }
+    // One property has one binding, whatever name it was given under
+    let todo: Vec<(u32, u32)> = Vec.new()
+    todo.push(e.real_prop(node_id, sym))
+    let at = 0u64
+    while at < todo.len() && at < 64u64 {
+        let (n, s) = todo[at]
+        at += 1u64
+        e.end_one(n, s)
+        if e.alias_of.get_view(dep_key(n, s)) is .Some(l) { for o in l { todo.push(o) } }
+    }
+}
+
+priv fn Engine.end_one(mut e: Engine, node_id: u32, sym: u32) {
     let key = dep_key(node_id, sym)
     let .Some(found) = e.bound.get_view(key) else { return }
     let bid = found
@@ -5433,6 +5568,10 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
     match base {
         .Undefined | .Null => .Undefined
         .NodeRef { id } => {
+            if id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].aliased {
+                let sym = e.intern.lookup(prop)
+                if sym != osmund_shell.intern.SYM_INVALID && e.aliases.contains(dep_key(id, sym)) { return e.get_prop_by_sym(id, sym) }
+            }
             if prop == "children" && id.to_u64() < e.nodes.len() {
                 let nch = e.nodes[id.to_u64()].children.len()
                 let out: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(nch)
@@ -8754,4 +8893,31 @@ test "visible is whether an item shows, and it hears when what it is in is hidde
     eng.flush_bindings()
     std.test.assert_eq("back", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "kfalse c ktrue c ")
     assert osmund_shell.value.to_bool(eng.get_prop(rid, "follows"))
+}
+
+test "an alias is another name for a property, to read, to write, to bind and to hear from" {
+    provide { std.sys.Host } {
+        let d = "build/alias-test"
+        std.sys.Fs.make_dir_all(d)?
+        std.sys.write_text(std.path.join(d, "Fld.qml"), "import QtQuick\nRectangle { property alias text: inp.text; property alias input: inp; property alias size: inp.width; implicitHeight: 36; TextInput { id: inp; width: 10; text: 'own' } }")?
+        std.sys.write_text(std.path.join(d, "Outer.qml"), "import QtQuick\nItem { property alias said: fld.text; Fld { id: fld } }")?
+        let main = std.path.join(d, "shell.qml")
+        std.sys.write_text(main, "import QtQuick\nItem { id: r; property string b: 'start'; property int heard: 0; property string follows: a.text; Fld { id: a; onTextChanged: r.heard++ } Fld { id: c; text: r.b } Outer { id: o } Fld { id: d; size: 44; text: 'lit' } function all() { return [a.text, a.implicitHeight, follows, c.text, c.input.text, o.said, d.size, d.input.width, d.input.text, d.implicitHeight].join('|'); } function one() { a.text = 'one'; o.said = 'deep'; r.b = 'next'; r.heard = 0; } function two() { a.input.text = 'two'; c.input.text = 'typed'; } function three() { r.b = 'again'; a.text = ''; a.size = 5; return a.input.width + ' ' + r.heard; } }")?
+        let rt = osmund_shell.runtime.ShellRuntime.new(400i32, 400i32)
+        let ok = rt.boot(main, false)
+        std.sys.Fs.remove_tree(d)?
+        assert ok
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        let root = rt.eng.root_node
+        std.test.assert_eq("at start", osmund_shell.value.to_string(rt.eng.invoke_method(root, "all", none)), "own|36|own|start|start|own|44|44|lit|36")
+        let _ = rt.eng.invoke_method(root, "one", none)
+        rt.eng.flush_bindings()
+        std.test.assert_eq("written outside", osmund_shell.value.to_string(rt.eng.invoke_method(root, "all", none)), "one|36|one|next|next|deep|44|44|lit|36")
+        let _ = rt.eng.invoke_method(root, "two", none)
+        rt.eng.flush_bindings()
+        std.test.assert_eq("written inside", osmund_shell.value.to_string(rt.eng.invoke_method(root, "all", none)), "two|36|two|typed|typed|deep|44|44|lit|36")
+        std.test.assert_eq("heard", osmund_shell.value.to_string(rt.eng.invoke_method(root, "three", none)), "5 2")
+        rt.eng.flush_bindings()
+        std.test.assert_eq("its binding has ended", osmund_shell.value.to_string(rt.eng.invoke_method(root, "all", none)), "|36||typed|typed|deep|44|44|lit|36")
+    }
 }

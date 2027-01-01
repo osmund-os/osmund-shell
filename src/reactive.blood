@@ -128,7 +128,7 @@ pub fn classify_type(t: str) -> NodeKind {
     if t == "Text" || t == "Label" { return .Text }
     if t == "Image" || t == "IconImage" { return .Image }
     if t == "Canvas" { return .Canvas }
-    if t == "Shape" || t == "ShapePath" || t == "PathSvg" { return .Shape }
+    if t == "Shape" || t == "ShapePath" || t == "PathSvg" || t == "PathRectangle" { return .Shape }
     if t == "TextInput" || t == "TextEdit" || t == "TextField" || t == "TextArea" { return .TextInput }
     if t == "MouseArea" { return .MouseArea }
     if t == "HoverHandler" { return .HoverHandler }
@@ -315,10 +315,11 @@ pub struct SceneNode {
     pub content_y: f64
     pub cell_w: i32
     pub cell_h: i32
-    pub grad_top: u32
-    pub grad_bottom: u32
-    pub has_grad: bool
+    /// `gradient` or `fillGradient`: the item that holds the stops
+    pub grad: u32
+    /// Gradient: left to right. ShapePath: `fillRule` is WindingFill
     pub grad_horiz: bool
+    pub winding: bool
     pub svg_path: str
     pub stroke_color: u32
     pub stroke_w: f64
@@ -523,10 +524,9 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         content_y: 0.0
         cell_w: 96i32
         cell_h: 96i32
-        grad_top: 0u32
-        grad_bottom: 0u32
-        has_grad: false
+        grad: INVALID_NODE
         grad_horiz: false
+        winding: false
         svg_path: ""
         stroke_color: 0u32
         stroke_w: 1.0
@@ -829,6 +829,12 @@ pub struct Engine {
     /// An animation is writing, so no `Behavior` steps in
     playing: bool
     sym_scale: u32
+    sym_gradient: u32
+    sym_fill_gradient: u32
+    sym_fill_rule: u32
+    sym_position: u32
+    sym_orientation: u32
+    sym_ends: [u32; 4]
     sym_focusable: u32
     sym_font: u32
     sym_fill: u32
@@ -990,6 +996,12 @@ pub fn Engine.new() -> Engine {
         heading: Vec.new()
         playing: false
         sym_scale: 0u32
+        sym_gradient: 0u32
+        sym_fill_gradient: 0u32
+        sym_fill_rule: 0u32
+        sym_position: 0u32
+        sym_orientation: 0u32
+        sym_ends: [0u32; 4]
         sym_focusable: 0u32
         sym_font: 0u32
         sym_fill: 0u32
@@ -1063,6 +1075,12 @@ pub fn Engine.new() -> Engine {
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
+    e.sym_gradient = e.intern.intern("gradient")
+    e.sym_fill_gradient = e.intern.intern("fillGradient")
+    e.sym_fill_rule = e.intern.intern("fillRule")
+    e.sym_position = e.intern.intern("position")
+    e.sym_orientation = e.intern.intern("orientation")
+    e.sym_ends = [e.intern.intern("x1"), e.intern.intern("y1"), e.intern.intern("x2"), e.intern.intern("y2")]
     e.sym_focusable = e.intern.intern("focusable")
     e.sym_font = e.intern.intern("font")
     e.sym_fill = e.intern.intern("fillMode")
@@ -1320,6 +1338,41 @@ pub fn moves_things(sym: u32) -> bool {
     }
 }
 
+/// Has an item drawn again. Lines in a Shape are part of its picture, so then it is the Shape too.
+priv fn Engine.repaint(mut e: Engine, ni: u64) {
+    let at = ni
+    while true {
+        e.nodes[at].paint_no = e.nodes[at].paint_no.wrapping_add(1u32)
+        let up = e.nodes[at].parent.to_u64()
+        if up >= e.nodes.len() || e.nodes[up].kind != .Shape { break }
+        at = up
+    }
+}
+
+/// What a gradient or one of its stops is given: kept in the fields of an item that has no place of its own.
+/// Whoever is filled with it is drawn again.
+priv fn Engine.set_gradient(mut e: Engine, ni: u64, sym: u32, val: osmund_shell.value.QmlVal) {
+    let g = ni
+    if e.nodes[ni].kind == .GradientStop {
+        if sym == e.sym_position { e.nodes[ni].x = osmund_shell.value.to_f64(val) } else if sym != osmund_shell.intern.SYM_COLOR { return }
+        g = e.nodes[ni].parent.to_u64()
+        if g >= e.nodes.len() { return }
+    } else {
+        let v = osmund_shell.value.to_f64(val)
+        if sym == e.sym_orientation { e.nodes[ni].grad_horiz = v == 1.0 }
+        else if sym == e.sym_ends[0u64] { e.nodes[ni].x = v }
+        else if sym == e.sym_ends[1u64] { e.nodes[ni].y = v }
+        else if sym == e.sym_ends[2u64] { e.nodes[ni].w = v }
+        else if sym == e.sym_ends[3u64] { e.nodes[ni].h = v }
+        else { return }
+    }
+    let gid = g.to_u32()
+    let of = e.nodes[g].parent.to_u64()
+    if of < e.nodes.len() && e.nodes[of].grad == gid { e.repaint(of); return }
+    // It stands by itself, and others name it
+    for i in 0..e.nodes.len() { if e.nodes[i].grad == gid && e.nodes[i].alive { e.repaint(i) } }
+}
+
 pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: osmund_shell.value.QmlVal) {
     let ni = node_id.to_u64()
     if ni >= e.nodes.len() { return }
@@ -1346,14 +1399,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     }
     if sym <= osmund_shell.intern.SYM_MAX_HOT {
         sync_hot_field(mut e.nodes[ni], sym, val)
-        // Lines in a Shape are part of its picture, so a change to one repaints the Shape
-        let at = ni
-        while shows_in(e.nodes[ni].kind, sym) {
-            e.nodes[at].paint_no = e.nodes[at].paint_no.wrapping_add(1u32)
-            let up = e.nodes[at].parent.to_u64()
-            if up >= e.nodes.len() || e.nodes[up].kind != .Shape { break }
-            at = up
-        }
+        if shows_in(e.nodes[ni].kind, sym) { e.repaint(ni) }
     }
     // Whatever the item is so far: a component made from an Image is one only once its file is read
     if sym == osmund_shell.intern.SYM_SOURCE {
@@ -1373,27 +1419,17 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     if sym == e.sym_scale { e.nodes[ni].grow = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
     if sym == e.sym_origin { e.nodes[ni].grow_from = osmund_shell.value.to_i64(val).to_i32() }
     if sym == e.sym_rotation { e.nodes[ni].rotation = osmund_shell.value.to_f64(val); e.nodes[ni].paint_no = e.nodes[ni].paint_no.wrapping_add(1u32) }
+    if sym == e.sym_gradient || sym == e.sym_fill_gradient {
+        e.nodes[ni].grad = if val is .NodeRef { id: g } { g } else { INVALID_NODE }
+        e.repaint(ni)
+    } else if sym == e.sym_fill_rule && e.nodes[ni].kind == .Shape {
+        e.nodes[ni].winding = osmund_shell.value.to_i64(val) == 1i64
+        e.repaint(ni)
+    }
+    if e.nodes[ni].kind == .Gradient || e.nodes[ni].kind == .GradientStop { e.set_gradient(ni, sym, val) }
     if sym == e.sym_state {
         let sname = osmund_shell.value.to_string(val)
         e.apply_qml_state(node_id, sname)
-    }
-    // Sync GradientStop color onto parent Rectangle (only when node is GradientStop)
-    if e.nodes[ni].kind == .GradientStop && sym == osmund_shell.intern.SYM_COLOR {
-        let gpid = e.nodes[ni].parent
-        if gpid != INVALID_NODE && gpid.to_u64() < e.nodes.len() {
-            let rpid = e.nodes[gpid.to_u64()].parent
-            if rpid != INVALID_NODE && rpid.to_u64() < e.nodes.len() {
-                let c = osmund_shell.value.val_to_color(val)
-                let ri = rpid.to_u64()
-                if !e.nodes[ri].has_grad {
-                    e.nodes[ri].grad_top = c
-                    e.nodes[ri].grad_bottom = c
-                    e.nodes[ri].has_grad = true
-                } else {
-                    e.nodes[ri].grad_bottom = c
-                }
-            }
-        }
     }
     if e.nodes[ni].kind == .TextMetrics && (sym == osmund_shell.intern.SYM_TEXT || sym == osmund_shell.intern.SYM_FONT_PIXEL_SIZE) {
         let tw = e.nodes[ni].implicit_w
@@ -1939,6 +1975,7 @@ priv fn Engine.instantiate_object(
                 // What is given here counts for more than what the component starts with
                 e.nodes[nid.to_u64()].note_bound(sym)
                 e.nodes[nid.to_u64()].props.insert(sym, .NodeRef { id: sub_nid })
+                if sym == e.sym_gradient || sym == e.sym_fill_gradient { e.nodes[nid.to_u64()].grad = sub_nid }
                 e.mark_dependents_dirty(nid, sym)
             }
         } else if bexpr != osmund_shell.ast.NO_NODE {
@@ -2414,7 +2451,10 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         } else if bobj != osmund_shell.ast.NO_NODE {
             let sub = e.instantiate_object(comp_doc_id, bobj, nid, nid, depth + 1u32)
             let sym = e.intern.intern(bname)
-            if !caller_syms.contains(sym) { e.nodes[ni].props.insert(sym, .NodeRef { id: sub }) }
+            if !caller_syms.contains(sym) {
+                e.nodes[ni].props.insert(sym, .NodeRef { id: sub })
+                if sym == e.sym_gradient || sym == e.sym_fill_gradient { e.nodes[ni].grad = sub }
+            }
         } else if bexpr != osmund_shell.ast.NO_NODE {
             let sym = e.intern.intern(bname)
             if !caller_syms.contains(sym) {
@@ -6207,6 +6247,8 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         for i in 0..9u64 { if places[i] == prop { return .Int { v: i.to_i64() } } }
     }
     if gname == "ShapePath" {
+        if prop == "OddEvenFill" { return .Int { v: 0i64 } }
+        if prop == "WindingFill" { return .Int { v: 1i64 } }
         if prop == "FlatCap" || prop == "MiterJoin" { return .Int { v: 0i64 } }
         if prop == "RoundCap" || prop == "RoundJoin" { return .Int { v: 1i64 } }
         if prop == "SquareCap" || prop == "BevelJoin" { return .Int { v: 2i64 } }

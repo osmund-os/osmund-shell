@@ -1,0 +1,90 @@
+/// OSmund Shell — Colours between the stops of a `Gradient`, for Rectangle and ShapePath
+namespace osmund_shell.gradient
+
+/// The stops of a gradient, from 0 to 1, in order.
+pub struct Ramp {
+    priv at: Vec<f64>
+    priv colors: Vec<u32>
+}
+
+/// The stops inside gradient `id`. Of stops at the same place, the one written first comes first.
+pub fn Ramp.of(nodes: [osmund_shell.reactive.SceneNode], id: u32) -> Ramp {
+    let r = Ramp { at: Vec.new(), colors: Vec.new() }
+    if !is_there(nodes, id) { return r }
+    for c in nodes[id.to_u64()].children {
+        let i = c.to_u64()
+        if i >= nodes.len() || !nodes[i].alive || nodes[i].kind != .GradientStop { continue }
+        r.add(nodes[i].x, if nodes[i].has_color { nodes[i].color } else { 0xFF000000u32 })
+    }
+    r
+}
+
+/// Whether `id` is a gradient that is still there.
+pub fn is_there(nodes: [osmund_shell.reactive.SceneNode], id: u32) -> bool {
+    id.to_u64() < nodes.len() && nodes[id.to_u64()].alive && nodes[id.to_u64()].kind == .Gradient
+}
+
+pub fn Ramp.add(mut r: Ramp, at: f64, color: u32) {
+    let place = std.num.clamp(at, 0.0, 1.0)
+    r.at.push(place)
+    r.colors.push(color)
+    let k = r.at.len() - 1u64
+    while k > 0u64 && r.at[k - 1u64] > place {
+        r.at[k] = r.at[k - 1u64]
+        r.colors[k] = r.colors[k - 1u64]
+        k -= 1u64
+    }
+    r.at[k] = place
+    r.colors[k] = color
+}
+
+/// The colour at `t`. What fades to "transparent" keeps its colour while it fades, instead of going
+/// through black: a colour counts for as much as it can be seen.
+pub fn Ramp.color(r: Ramp, t: f64) -> u32 {
+    let n = r.at.len()
+    if n == 0u64 { return 0u32 }
+    if t <= r.at[0u64] { return r.colors[0u64] }
+    let k: u64 = 1u64
+    while k < n && r.at[k] <= t { k += 1u64 }
+    if k >= n { return r.colors[n - 1u64] }
+    let c0 = r.colors[k - 1u64]
+    let c1 = r.colors[k]
+    if c0 == c1 { return c0 }
+    let part = (t - r.at[k - 1u64]) / (r.at[k] - r.at[k - 1u64])
+    let a0 = (c0 >> 24u32).to_f64() * (1.0 - part)
+    let a1 = (c1 >> 24u32).to_f64() * part
+    let a = a0 + a1
+    if a < 0.5 { return 0u32 }
+    let out = (a + 0.5).to_i64().to_u32() << 24u32
+    for sh in [16u32, 8u32, 0u32] {
+        let v = (((c0 >> sh) & 255u32).to_f64() * a0 + ((c1 >> sh) & 255u32).to_f64() * a1) / a
+        out = out | (std.num.min((v + 0.5).to_i64().to_u32(), 255u32) << sh)
+    }
+    out
+}
+
+/// `n` colours from one end to the other, each from the middle of its share.
+pub fn Ramp.table(r: Ramp, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(r.color((i.to_f64() + 0.5) / n.to_f64())) }
+    out
+}
+
+test "a gradient goes through all its stops, in order of place" {
+    let r = Ramp { at: Vec.new(), colors: Vec.new() }
+    r.add(1.0, 0xFF0000FFu32)
+    r.add(0.0, 0xFFFF0000u32)
+    r.add(0.5, 0xFF00FF00u32)
+    assert r.color(0.0) == 0xFFFF0000u32
+    assert r.color(0.5) == 0xFF00FF00u32
+    assert r.color(0.25) == 0xFF808000u32
+    assert r.color(1.0) == 0xFF0000FFu32
+}
+
+test "white that fades to transparent stays white" {
+    let r = Ramp { at: Vec.new(), colors: Vec.new() }
+    r.add(0.0, 0xFFFFFFFFu32)
+    r.add(1.0, 0x00000000u32)
+    assert r.color(0.5) == 0x80FFFFFFu32
+    assert r.color(1.0) == 0u32
+}

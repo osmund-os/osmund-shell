@@ -2992,7 +2992,7 @@ test "runtime hot-reloads ~/.config/osmund/current/layout.json across osmund, wi
 
 test "renderer visual parity: LinearGradient, PathSvg Shape, Dual-Kawase BackdropBlur, and clip scissor" {
     provide { std.sys.Host } {
-        let src = "ShellRoot {\n  PanelWindow {\n    anchors { top: true; left: true }\n    implicitWidth: 120; implicitHeight: 80\n    color: \"#040b1c\"\n    Rectangle {\n      x: 0; y: 0; width: 40; height: 40\n      Gradient { GradientStop { position: 0.0; color: \"#ff0000\" } GradientStop { position: 1.0; color: \"#0000ff\" } }\n    }\n    Rectangle {\n      x: 40; y: 0; width: 40; height: 40; color: \"#80ffffff\"; blurRadius: 8\n    }\n    Shape {\n      x: 80; y: 0; width: 40; height: 40\n      fillColor: \"#22c55e\"\n      path: \"M 4 4 L 36 4 L 36 36 L 4 36 Z\"\n    }\n    Item {\n      x: 0; y: 40; width: 40; height: 40; clip: true\n      Rectangle { x: 20; y: 0; width: 60; height: 40; color: \"#eab308\" }\n    }\n  }\n}"
+        let src = "ShellRoot {\n  PanelWindow {\n    anchors { top: true; left: true }\n    implicitWidth: 120; implicitHeight: 80\n    color: \"#040b1c\"\n    Rectangle {\n      x: 0; y: 0; width: 40; height: 40\n      gradient: Gradient { GradientStop { position: 0.0; color: \"#ff0000\" } GradientStop { position: 1.0; color: \"#0000ff\" } }\n    }\n    Rectangle {\n      x: 40; y: 0; width: 40; height: 40; color: \"#80ffffff\"; blurRadius: 8\n    }\n    Shape {\n      x: 80; y: 0; width: 40; height: 40\n      fillColor: \"#22c55e\"\n      path: \"M 4 4 L 36 4 L 36 36 L 4 36 Z\"\n    }\n    Item {\n      x: 0; y: 40; width: 40; height: 40; clip: true\n      Rectangle { x: 20; y: 0; width: 60; height: 40; color: \"#eab308\" }\n    }\n  }\n}"
         let rt = ShellRuntime.new(120i32, 80i32)
         let rid = rt.eng.load_qml_source("visual_1to1.qml", src)
         rt.eng.flush_bindings()
@@ -3002,9 +3002,9 @@ test "renderer visual parity: LinearGradient, PathSvg Shape, Dual-Kawase Backdro
             rt.eng.nodes, rt.layout.paint_list, 0xFF040B1Cu32, true,
             mut rt.font_eng, rt.eng.canvases,
         )
-        // Gradient top row is red, bottom row is blue
-        assert rt.renderer.fb[0u64 * 120u64 + 10u64] == 0xFFFF0000u32
-        assert rt.renderer.fb[39u64 * 120u64 + 10u64] == 0xFF0000FFu32
+        // Gradient top row is red, bottom row is blue; each row has the colour of its middle
+        assert rt.renderer.fb[0u64 * 120u64 + 10u64] == 0xFFFC0003u32
+        assert rt.renderer.fb[39u64 * 120u64 + 10u64] == 0xFF0300FCu32
         // PathSvg Shape filled green at center (80+20, 20)
         assert rt.renderer.fb[20u64 * 120u64 + 100u64] == 0xFF22C55Eu32
         // Clipped yellow rect painted inside clip box (30, 50) but clipped outside (50, 50)!

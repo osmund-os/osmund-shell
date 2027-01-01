@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Bars keep the edges of a screen nobody sees: two on one edge add up, and another program's bar counts too.
 
-Needs osmund-wm; skips without it, unless OSMUND_REQUIRE_INPUT=1. Another program's bar needs a compositor that
-tells windows about it: Sway does, osmund-wm not yet. That step runs where Sway is installed.
+Needs osmund-wm (from its PR #19 on); skips without it, unless OSMUND_REQUIRE_INPUT=1. Runs in Sway as well where
+that is installed.
 """
 
 import os
@@ -74,13 +74,12 @@ def check(prog, compositor):
                 env["WAYLAND_DISPLAY"] = up_at[0]
                 start(prog, "-p", first)
                 until("under two bars", "800x550")
-                if compositor == "sway":
-                    start(prog, "-p", second)
-                    until("with another program's bar", "800x480")
-                    gone = up.pop()
-                    gone.terminate()
-                    gone.wait(timeout=10)
-                    until("when that one is gone", "800x550")
+                start(prog, "-p", second)
+                until("with another program's bar", "800x480")
+                gone = up.pop()
+                gone.terminate()
+                gone.wait(timeout=10)
+                until("when that one is gone", "800x550")
         finally:
             for p in reversed(up):
                 p.terminate()
@@ -89,7 +88,7 @@ def check(prog, compositor):
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait()
-    print(f"PASS: bars on one edge add up{', and another program\'s bar counts too' if compositor == 'sway' else ''} ({compositor})")
+    print(f"PASS: bars on one edge add up, and another program's bar counts too ({compositor})")
 
 
 if __name__ == "__main__":

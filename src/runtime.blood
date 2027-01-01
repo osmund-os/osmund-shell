@@ -1331,11 +1331,19 @@ pub fn ShellRuntime.surface_origin(rt: ShellRuntime, surface_id: u32) -> (i32, i
 
 /// The close button of a `FloatingWindow`: it hides, and the config decides whether to quit.
 /// Shows all of a window again: it has been given another size.
-pub fn ShellRuntime.show_again(mut rt: ShellRuntime, surface_id: u32) {
+pub fn ShellRuntime.show_again(mut rt: ShellRuntime, surface_id: u32, w: i32, h: i32) {
     for i in 0..rt.surfaces.len() {
         if rt.surfaces[i].wl_surface_id != surface_id { continue }
         rt.surfaces[i].renderer.forget()
         rt.unsent = true
+        // Where it stretches, the compositor's word goes
+        let n = rt.surfaces[i].node_id.to_u64()
+        if w > 0i32 && n < rt.eng.nodes.len() && (rt.eng.nodes[n].given_w != w || rt.eng.nodes[n].given_h != h) {
+            rt.eng.nodes[n].given_w = w
+            rt.eng.nodes[n].given_h = h
+            rt.eng.layout_dirty = true
+            rt.eng.damage_dirty = true
+        }
     }
 }
 

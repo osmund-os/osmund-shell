@@ -376,6 +376,11 @@ pub struct SceneNode {
     pub wlr_layer: u32
     pub wlr_kb_focus: u32
     pub exclusive_zone: i32
+    /// What bars before this one keep: left, right, top, bottom
+    pub kept_before: [i32; 4]
+    /// The size the compositor gave it where it stretches; 0 until it said so
+    pub given_w: i32
+    pub given_h: i32
     pub exclusion_mode: i32
     pub grid_columns: i32
     pub row_spacing: f64    // -1 = use `spacing`
@@ -568,6 +573,9 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         wlr_layer: osmund_shell.wl_ffi.LAYER_TOP
         wlr_kb_focus: osmund_shell.wl_ffi.KB_NONE
         exclusive_zone: 0i32
+        kept_before: [0i32; 4]
+        given_w: 0i32
+        given_h: 0i32
         exclusion_mode: 0i32
         grid_columns: 2i32
         row_spacing: -1.0
@@ -1495,16 +1503,16 @@ pub fn Engine.set_prop(mut e: Engine, node_id: u32, name: str, move val: osmund_
     e.set_prop_by_sym(node_id, sym, move val)
 }
 
-/// A script has given this item a size and reads it back before the next layout: what it gave is the answer,
-/// unless anchors or a layout around it decide.
+/// This item has been given a size since the last layout: that is the answer, for a script and for bindings,
+/// unless anchors or something around it decide.
 priv fn Engine.is_just_set(e: Engine, ni: u64, vert: bool) -> bool {
-    if e.running == 0u32 || !e.layout_dirty { return false }
+    if !e.layout_dirty { return false }
     let n = e.nodes[ni]
     if !(if vert { n.has_explicit_h } else { n.has_explicit_w }) || is_window_kind(n.kind) { return false }
     let both = if vert { ANC_TOP | ANC_BOTTOM } else { ANC_LEFT | ANC_RIGHT }
     if (n.anchors_mask & both) == both || (n.anchors_mask & ANC_FILL) != 0u32 { return false }
     let up = n.parent.to_u64()
-    up >= e.nodes.len() || !osmund_shell.layout.is_layout_kind(e.nodes[up].kind)
+    up >= e.nodes.len() || !(osmund_shell.layout.is_layout_kind(e.nodes[up].kind) || e.nodes[up].kind == .Loader || e.nodes[up].kind == .LazyLoader)
 }
 
 pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_shell.value.QmlVal {

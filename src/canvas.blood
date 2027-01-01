@@ -51,7 +51,32 @@ pub struct Canvas2D {
     priv cur_y: f64
     /// Pixels to a point
     pub zoom: f64
+    /// What is inside an odd number of lines is filled, and nothing else
+    pub even_odd: bool
+    /// Filled with these colours instead of one, when there are any: along a line from `ramp_x, ramp_y` (pixels)
+    priv ramp: Vec<u32>
+    priv ramp_x: f64
+    priv ramp_y: f64
+    priv ramp_dx: f64
+    priv ramp_dy: f64
 }
+
+/// The next fills use the colours of a gradient that goes from one point to another.
+pub fn Canvas2D.fill_with(mut c: Canvas2D, move colors: Vec<u32>, x1: f64, y1: f64, x2: f64, y2: f64) {
+    let from = c.xform(x1, y1)
+    let to = c.xform(x2, y2)
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let len = dx * dx + dy * dy
+    c.ramp_x = from.x
+    c.ramp_y = from.y
+    c.ramp_dx = if len > 0.0 { dx / len } else { 0.0 }
+    c.ramp_dy = if len > 0.0 { dy / len } else { 0.0 }
+    c.ramp = move colors
+}
+
+/// Back to one colour.
+pub fn Canvas2D.fill_plain(mut c: Canvas2D) { c.ramp.clear() }
 
 pub fn Canvas2D.new(w: i32, h: i32) -> Canvas2D {
     let cw = std.num.clamp(w, 1i32, 4096i32)
@@ -77,6 +102,12 @@ pub fn Canvas2D.new(w: i32, h: i32) -> Canvas2D {
         cur_x: 0.0
         cur_y: 0.0
         zoom: 1.0
+        even_odd: false
+        ramp: Vec.new()
+        ramp_x: 0.0
+        ramp_y: 0.0
+        ramp_dx: 0.0
+        ramp_dy: 0.0
     }
 }
 
@@ -184,7 +215,7 @@ pub fn Canvas2D.fill_rect(mut c: Canvas2D, x: f64, y: f64, w: f64, h: f64) {
     c.edges.clear()
     c.edge(a.x, a.y, a.x, b.y)
     c.edge(b.x, b.y, b.x, a.y)
-    c.paint_edges(c.fill_argb)
+    c.paint_edges(c.fill_argb, c.ramp.len() > 0u64)
 }
 
 pub fn Canvas2D.begin_path(mut c: Canvas2D) {
@@ -224,6 +255,23 @@ pub fn Canvas2D.rect_path(mut c: Canvas2D, x: f64, y: f64, w: f64, h: f64) {
     c.line_to(x + w, y)
     c.line_to(x + w, y + h)
     c.line_to(x, y + h)
+    c.close_path()
+}
+
+pub fn Canvas2D.round_rect_path(mut c: Canvas2D, x: f64, y: f64, w: f64, h: f64, radius: f64) {
+    let r = std.num.clamp(radius, 0.0, std.num.min(w, h) / 2.0)
+    if r <= 0.0 { c.rect_path(x, y, w, h); return }
+    // How far the handles of a quarter circle stand from its ends
+    let k = r * 0.44771525
+    c.move_to(x + r, y)
+    c.line_to(x + w - r, y)
+    c.cubic_to(x + w - k, y, x + w, y + k, x + w, y + r)
+    c.line_to(x + w, y + h - r)
+    c.cubic_to(x + w, y + h - k, x + w - k, y + h, x + w - r, y + h)
+    c.line_to(x + r, y + h)
+    c.cubic_to(x + k, y + h, x, y + h - k, x, y + h - r)
+    c.line_to(x, y + r)
+    c.cubic_to(x, y + k, x + k, y, x + r, y)
     c.close_path()
 }
 
@@ -307,10 +355,11 @@ const SUB: i32 = 8i32
 
 /// Fills everything inside the edges with smooth edges: eight slices a row, and exact
 /// coverage where a slice starts and ends.
-priv fn Canvas2D.paint_edges(mut c: Canvas2D, argb: u32) {
+priv fn Canvas2D.paint_edges(mut c: Canvas2D, plain: u32, ramped: bool) {
+    let argb = plain
     let base = c.eff_alpha(argb)
     let n = c.edges.len() / 4u64
-    if base == 0u32 || n == 0u64 { return }
+    if (base == 0u32 && !ramped) || n == 0u64 { return }
     let top = c.height.to_f64()
     let bottom = 0.0
     for i in 0..n {
@@ -379,7 +428,8 @@ priv fn Canvas2D.paint_edges(mut c: Canvas2D, argb: u32) {
             let wind: i32 = 0i32
             for k in 0..xs.len() {
                 wind += dirs[k]
-                if wind == 0i32 || k + 1u64 >= xs.len() { continue }
+                let outside = if c.even_odd { k % 2u64 == 1u64 } else { wind == 0i32 }
+                if outside || k + 1u64 >= xs.len() { continue }
                 let a = std.num.clamp(xs[k], 0.0, w_f)
                 let b = std.num.clamp(xs[k + 1u64], 0.0, w_f)
                 if b <= a { continue }
@@ -396,6 +446,12 @@ priv fn Canvas2D.paint_edges(mut c: Canvas2D, argb: u32) {
         let row = yy.to_u64() * c.width.to_u64()
         for x in 0..c.width.to_u64() {
             if cov[x] <= 0.0 { continue }
+            if ramped {
+                let t = (x.to_f64() + 0.5 - c.ramp_x) * c.ramp_dx + (yy.to_f64() + 0.5 - c.ramp_y) * c.ramp_dy
+                let last = c.ramp.len() - 1u64
+                argb = c.ramp[std.num.clamp((t * c.ramp.len().to_f64()).to_i64(), 0i64, last.to_i64()).to_u64()]
+                base = c.eff_alpha(argb)
+            }
             let a = (std.num.min(cov[x] * step, 1.0) * base.to_f64() + 0.5).to_u32()
             cov[x] = 0.0
             let old = c.pixels[row + x]
@@ -465,7 +521,7 @@ pub fn Canvas2D.stroke(mut c: Canvas2D) {
         }
         if c.cap == 1i32 && !closed { c.disc(first, r); c.disc(last, r) }
     }
-    c.paint_edges(c.stroke_argb)
+    c.paint_edges(c.stroke_argb, false)
 }
 
 /// Fills the current path.
@@ -480,7 +536,7 @@ pub fn Canvas2D.fill(mut c: Canvas2D) {
             c.edge(a.x, a.y, b.x, b.y)
         }
     }
-    c.paint_edges(c.fill_argb)
+    c.paint_edges(c.fill_argb, c.ramp.len() > 0u64)
 }
 
 pub fn Canvas2D.stroke_rect(mut c: Canvas2D, x: f64, y: f64, w: f64, h: f64) {

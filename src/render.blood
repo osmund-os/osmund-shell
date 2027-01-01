@@ -547,7 +547,7 @@ priv fn hidden_before(nodes: [osmund_shell.reactive.SceneNode], paint_list: [u32
         if ni >= nodes.len() { continue }
         let n = nodes[ni]
         if n.kind != .Rectangle && n.kind != .PanelWindow && n.kind != .PopupWindow && n.kind != .FloatingWindow { continue }
-        if (n.color >> 24u32) != 255u32 || n.has_grad || n.eff_opacity < 1.0 { continue }
+        if (n.color >> 24u32) != 255u32 || n.grad != osmund_shell.reactive.INVALID_NODE || n.eff_opacity < 1.0 { continue }
         let sf = s.to_f64() / 120.0
         let edge = if n.border_w > 0.0 { std.f64.ceil(n.border_w * sf).to_i64().to_i32() + 1i32 } else { 0i32 }
         let x0 = osmund_shell.layout.at_scale(n.abs_x - ox, s) + edge
@@ -669,62 +669,64 @@ priv fn Renderer.compute_damage(
     r.compute_damage_offset(nodes, paint_list, 0i32, 0i32, force_full)
 }
 
-@inline
-priv fn lerp_argb(c0: u32, c1: u32, t_num: i32, t_den: i32, op_f: u32) -> u32 {
-    let den = if t_den > 0i32 { t_den } else { 1i32 }
-    let t = std.num.clamp(t_num, 0i32, den).to_u32()
-    let d = den.to_u32()
-    let it = d - t
-    let a0 = (c0 >> 24u32) & 0xFFu32; let a1 = (c1 >> 24u32) & 0xFFu32
-    let r0 = (c0 >> 16u32) & 0xFFu32; let r1 = (c1 >> 16u32) & 0xFFu32
-    let g0 = (c0 >> 8u32) & 0xFFu32;  let g1 = (c1 >> 8u32) & 0xFFu32
-    let b0 = c0 & 0xFFu32;            let b1 = c1 & 0xFFu32
-    let a = (a0 * it + a1 * t) / d
-    let a_eff = if op_f >= 255u32 { a } else { (a * op_f + 127u32) / 255u32 }
-    let rr = (r0 * it + r1 * t) / d
-    let gg = (g0 * it + g1 * t) / d
-    let bb = (b0 * it + b1 * t) / d
-    (a_eff << 24u32) | (rr << 16u32) | (gg << 8u32) | bb
-}
-
+/// A rectangle filled with a gradient, `inside` pixels from its edge, where the border goes.
+/// The colours still go from edge to edge.
 priv fn draw_gradient_rect(
-    mut fb: [u32],
-    fb_w: i32,
-    fb_h: i32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    top_col: u32,
-    bot_col: u32,
-    op_f: u32,
-    clip: osmund_shell.layout.Rect,
+    mut fb: [u32], fb_w: i32, fb_h: i32,
+    box: osmund_shell.layout.Rect, radius: f64, inside: i32,
+    ramp: osmund_shell.gradient.Ramp, sideways: bool, op_f: u32, clip: osmund_shell.layout.Rect,
 ) -> u64 {
-    if w <= 0i32 || h <= 0i32 { return 0u64 }
+    let rad = std.num.max(std.num.clamp(radius, 0.0, std.num.max(std.num.min(box.w, box.h), 0i32).to_f64() / 2.0) - inside.to_f64(), 0.0)
+    let x = box.x + inside
+    let y = box.y + inside
+    let w = box.w - 2i32 * inside
+    let h = box.h - 2i32 * inside
     let x0 = std.num.max(std.num.max(x, 0i32), clip.x)
     let y0 = std.num.max(std.num.max(y, 0i32), clip.y)
     let x1 = std.num.min(std.num.min(x + w, fb_w), clip.x + clip.w)
     let y1 = std.num.min(std.num.min(y + h, fb_h), clip.y + clip.h)
     if x1 <= x0 || y1 <= y0 { return 0u64 }
-    let w_u = fb_w.to_u64()
-    let painted: u64 = 0u64
-    let den = std.num.max(h - 1i32, 1i32)
+    // One colour for each row, or for each column
+    let first = if sideways { x0 } else { y0 }
+    let start = if sideways { box.x } else { box.y }
+    let long = (if sideways { box.w } else { box.h }).to_f64()
+    let colors: Vec<u32> = Vec.with_capacity((if sideways { x1 - x0 } else { y1 - y0 }).to_u64())
+    for p in first..(if sideways { x1 } else { y1 }) {
+        let c = ramp.color(((p - start).to_f64() + 0.5) / long)
+        colors.push((((c >> 24u32) * op_f + 127u32) / 255u32 << 24u32) | (c & 0x00FFFFFFu32))
+    }
+    let r = std.f64.ceil(rad).to_i64().to_i32()
     for py in y0..y1 {
-        let c = lerp_argb(top_col, bot_col, py - y, den, op_f)
-        let a = (c >> 24u32) & 0xFFu32
-        if a == 0u32 { continue }
-        let roff = py.to_u64() * w_u
-        if a == 255u32 {
-            fill_span_simd(mut fb, roff, x0.to_u64(), x1.to_u64(), c)
-        } else {
-            for px in x0..x1 {
-                let idx = roff + px.to_u64()
-                fb[idx] = blend_pixel(fb[idx], c, a)
+        let ly = py - y
+        let roff = py.to_u64() * fb_w.to_u64()
+        let bend = if ly < r || ly >= h - r { r - run_inside(ly, h, r, rad, 0i32, rad) } else { 0i32 }
+        let from = std.num.max(x + bend, x0)
+        let to = std.num.min(x + w - bend, x1)
+        if sideways {
+            for px in from..to {
+                let c = colors[(px - x0).to_u64()]
+                let a = c >> 24u32
+                if a > 0u32 { fb[roff + px.to_u64()] = blend_pixel(fb[roff + px.to_u64()], c, a) }
+            }
+        } else if to > from && (colors[(py - y0).to_u64()] >> 24u32) > 0u32 {
+            fill_span_simd(mut fb, roff, from.to_u64(), to.to_u64(), colors[(py - y0).to_u64()])
+        }
+        if bend == 0i32 { continue }
+        let mid = ly.to_f64() + 0.5
+        let dy = if ly < r { std.num.min(mid - rad, 0.0) } else { std.num.max(mid - (h.to_f64() - rad), 0.0) }
+        for side in 0..2 {
+            let a0 = if side == 0 { x0 } else { std.num.max(x + w - bend, std.num.max(x + bend, x0)) }
+            let a1 = if side == 0 { std.num.min(x + bend, x1) } else { x1 }
+            for px in a0..a1 {
+                let mx = (px - x).to_f64() + 0.5
+                let dx = if side == 0 { std.num.min(mx - rad, 0.0) } else { std.num.max(mx - (w.to_f64() - rad), 0.0) }
+                let c = colors[(if sideways { px - x0 } else { py - y0 }).to_u64()]
+                let a = ((c >> 24u32) * circle_cover(dx, dy, rad) + 127u32) / 255u32
+                if a > 0u32 { fb[roff + px.to_u64()] = blend_pixel(fb[roff + px.to_u64()], c, a) }
             }
         }
-        painted += (x1 - x0).to_u64()
     }
-    painted
+    (x1 - x0).to_u64() * (y1 - y0).to_u64()
 }
 
 /// Renders only the dirty region of the scene graph into the ARGB8888 framebuffer.
@@ -889,7 +891,9 @@ priv fn kawase_blur_region(
 }
 
 /// Fills and outlines one path of a Shape.
-priv fn draw_shape_path(mut c: osmund_shell.canvas.Canvas2D, n: osmund_shell.reactive.SceneNode, path: str, opacity: u32) {
+/// Everything in one ShapePath is one path: a rectangle inside another makes a ring.
+priv fn draw_shape_path(mut c: osmund_shell.canvas.Canvas2D, nodes: [osmund_shell.reactive.SceneNode], at: u64, opacity: u32) {
+    let n = nodes[at]
     c.fill_argb = n.color
     c.stroke_argb = n.stroke_color
     c.line_width = n.stroke_w
@@ -897,8 +901,25 @@ priv fn draw_shape_path(mut c: osmund_shell.canvas.Canvas2D, n: osmund_shell.rea
     c.cap = n.line_cap
     c.join = n.line_join
     c.begin_path()
-    c.add_svg_path(path)
-    if (n.color >> 24u32) > 0u32 { c.fill() }
+    if !n.svg_path.is_empty() { c.add_svg_path(n.svg_path) }
+    // The lines of a Shape's own children are paths of their own
+    let up = n.parent.to_u64()
+    let pieces = if up < nodes.len() && nodes[up].kind == .Shape { n.children.len() } else { 0u64 }
+    for i in 0..pieces {
+        let g = n.children[i].to_u64()
+        if g >= nodes.len() || !nodes[g].alive || nodes[g].kind != .Shape { continue }
+        let p = nodes[g]
+        if !p.svg_path.is_empty() { c.add_svg_path(p.svg_path) }
+        else if p.w > 0.0 && p.h > 0.0 { c.round_rect_path(p.x, p.y, p.w, p.h, p.radius) }
+    }
+    c.even_odd = !n.winding
+    if osmund_shell.gradient.is_there(nodes, n.grad) {
+        let g = nodes[n.grad.to_u64()]
+        let ramp = osmund_shell.gradient.Ramp.of(nodes, n.grad)
+        c.fill_with(ramp.table(256u64), g.x, g.y, g.w, g.h)
+        c.fill()
+        c.fill_plain()
+    } else if (n.color >> 24u32) > 0u32 { c.fill() }
     if (n.stroke_color >> 24u32) > 0u32 && n.stroke_w > 0.0 { c.stroke() }
 }
 
@@ -1153,9 +1174,11 @@ priv fn paint_item(
             if n.blur_radius > 0i32 {
                 kawase_blur_region(mut fb, fb_w, fb_h, lx, ly, cw, ch, osmund_shell.layout.at_scale(n.blur_radius, s), eff_clip)
             }
-            if n.has_grad {
-                px_count += draw_gradient_rect(mut fb, fb_w, fb_h, lx, ly, cw, ch, n.grad_top, n.grad_bottom, op_f, eff_clip)
-                if n.border_w > 0.0 && n.border_color != 0u32 {
+            if osmund_shell.gradient.is_there(nodes, n.grad) {
+                let inside = if (n.border_color >> 24u32) != 0u32 { border } else { 0i32 }
+                px_count += draw_gradient_rect(mut fb, fb_w, fb_h, osmund_shell.layout.Rect { x: lx, y: ly, w: cw, h: ch }, n.radius * sf, inside,
+                    osmund_shell.gradient.Ramp.of(nodes, n.grad), nodes[n.grad.to_u64()].grad_horiz, op_f, eff_clip)
+                if inside > 0i32 {
                     px_count += draw_rounded_rect(mut fb, fb_w, fb_h, lx, ly, cw, ch, n.radius * sf, 0u32, border, n.border_color, eff_clip)
                 }
             } else {
@@ -1235,17 +1258,11 @@ priv fn paint_item(
                 let ti = n.children[ci].to_u64()
                 if ti < nodes.len() && nodes[ti].kind == .Transform { c2d.sx *= nodes[ti].scale_x; c2d.sy *= nodes[ti].scale_y }
             }
-            if !n.svg_path.is_empty() { draw_shape_path(mut c2d, n, n.svg_path, op_f) }
+            if !n.svg_path.is_empty() { draw_shape_path(mut c2d, nodes, nid.to_u64(), op_f) }
             for ci in 0..n.children.len() {
                 let pi = n.children[ci].to_u64()
                 if pi >= nodes.len() || nodes[pi].kind != .Shape || !nodes[pi].alive { continue }
-                if !nodes[pi].svg_path.is_empty() { draw_shape_path(mut c2d, nodes[pi], nodes[pi].svg_path, op_f) }
-                for gi in 0..nodes[pi].children.len() {
-                    let g = nodes[pi].children[gi].to_u64()
-                    if g < nodes.len() && nodes[g].alive && !nodes[g].svg_path.is_empty() {
-                        draw_shape_path(mut c2d, nodes[pi], nodes[g].svg_path, op_f)
-                    }
-                }
+                draw_shape_path(mut c2d, nodes, pi, op_f)
             }
             let w_u = fb_w.to_u64()
             let x0 = std.num.max(std.num.max(lx, 0i32), eff_clip.x)
@@ -1642,5 +1659,53 @@ test "a Shape made bigger by a transform is drawn whole" {
                 std.test.assert_eq("at $at, scale $s", ren.fb[(p * w + p).to_u64()], want)
             }
         }
+    }
+}
+
+test "gradients look as they do in Quickshell" {
+    provide { std.sys.Host } {
+        let src = "ShellRoot { id: root; property string first: '#ff00ff' PanelWindow { implicitWidth: 320; implicitHeight: 220; color: '#204060'; Item { id: all; anchors.fill: parent; Rectangle { anchors.fill: parent; color: '#204060' } Rectangle { x: 10; y: 10; width: 80; height: 80; radius: 20; gradient: Gradient { GradientStop { position: 0; color: '#ff0000' } GradientStop { position: 0.3; color: '#ffff00' } GradientStop { position: 1; color: '#0000ff' } } } Rectangle { x: 110; y: 10; width: 80; height: 80; radius: 40; gradient: Gradient { orientation: Gradient.Horizontal; GradientStop { position: 0; color: 'transparent' } GradientStop { position: 0.5; color: '#ffffff' } GradientStop { position: 1; color: 'transparent' } } } Rectangle { x: 210; y: 10; width: 80; height: 80; radius: 16; border.width: 6; border.color: '#00ff00'; gradient: Gradient { GradientStop { position: 1; color: '#000000' } GradientStop { position: 0; color: '#ffffff' } } } Shape { x: 10; y: 110; width: 180; height: 90; preferredRendererType: Shape.CurveRenderer; ShapePath { strokeWidth: -1; fillRule: ShapePath.OddEvenFill; fillGradient: LinearGradient { x1: 0; y1: 0; x2: 120; y2: 90; GradientStop { position: 0; color: '#ffffff' } GradientStop { position: 0.55; color: '#20ffffff' } GradientStop { position: 1; color: '#ff8000' } } PathRectangle { width: 180; height: 90; radius: 24 } PathRectangle { x: 10; y: 10; width: 160; height: 70; radius: 14 } } } Rectangle { x: 210; y: 110; width: 80; height: 80; gradient: lone; Gradient { id: lone; GradientStop { position: 0.25; color: root.first } GradientStop { position: 0.75; color: '#00ffff' } } } } } }"
+        let eng = osmund_shell.reactive.Engine.new()
+        let rid = eng.load_qml_source("gradients.qml", src)
+        eng.flush_bindings()
+        let le = osmund_shell.layout.LayoutEngine.new()
+        le.compute(mut eng.nodes, rid, 320i32, 220i32)
+        let fonts = osmund_shell.font.FontEngine.new()
+        let ren = Renderer.new(320i32, 220i32)
+        let _ = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, true, mut fonts, eng.canvases)
+        // Read from a picture Quickshell drew of the same file
+        let want: [(i32, i32, u32); 18] = [
+            (50i32, 12i32, 0xFFFF1B00u32),
+            (50i32, 34i32, 0xFFFDFD02u32),
+            (50i32, 70i32, 0xFF5959A6u32),
+            (12i32, 12i32, 0xFF204060u32),
+            (120i32, 50i32, 0xFF5B728Au32),
+            (150i32, 50i32, 0xFFFCFDFDu32),
+            (180i32, 50i32, 0xFF556E86u32),
+            (112i32, 12i32, 0xFF204060u32),
+            (250i32, 12i32, 0xFF00FF00u32),
+            (250i32, 20i32, 0xFFDEDEDEu32),
+            (250i32, 80i32, 0xFF1E1E1Eu32),
+            (60i32, 112i32, 0xFF9CAAB9u32),
+            (12i32, 150i32, 0xFFC1CAD3u32),
+            (182i32, 150i32, 0xFFFF8000u32),
+            (100i32, 150i32, 0xFF204060u32),
+            (250i32, 115i32, 0xFFFF00FFu32),
+            (250i32, 150i32, 0xFF7C83FFu32),
+            (250i32, 185i32, 0xFF00FFFFu32),
+        ]
+        for (x, y, color) in want {
+            let got = ren.fb[(y * 320i32 + x).to_u64()]
+            for sh in [16u32, 8u32, 0u32] {
+                let off = ((got >> sh) & 255u32).to_i32() - ((color >> sh) & 255u32).to_i32()
+                std.test.assert_eq("at $x, $y", off >= -4i32 && off <= 4i32, true)
+            }
+        }
+        // One stop changes, and only what is filled with that gradient is drawn again
+        eng.set_prop(rid, "first", .Str { v: "#ffffff" })
+        eng.flush_bindings()
+        let part = ren.render_frame_rich(eng.nodes, le.paint_list, 0u32, false, mut fonts, eng.canvases)
+        std.test.assert_eq("the new color", ren.fb[115u64 * 320u64 + 250u64], 0xFFFFFFFFu32)
+        std.test.assert_eq("only there", part.x == 210i32 && part.y == 110i32 && part.w == 80i32 && part.h == 80i32, true)
     }
 }

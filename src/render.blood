@@ -1485,15 +1485,17 @@ test "transparent floating menu overlay preserves pure alpha-0 backdrop around f
     assert card_a == 0xE0u32
 }
 
-test "drawing only what changed gives the same picture as drawing all of it" {
-    provide { std.sys.Host } {
+/// Changes things at random, 90 times, and draws what changed; from change `from` up to `to` it is held
+/// against a drawing of all of it.
+priv fn draws_the_same(scale: i32, from: u64, to: u64) needs { std.sys.Fs, std.test.Asserts } {
+    {
         let src = "ShellRoot { id: root; property int n: 0; PanelWindow { implicitWidth: 240; implicitHeight: 160; color: '#101820'; Rectangle { id: page; anchors.fill: parent; radius: 18; color: '#f8fafc'; border.width: 2; border.color: '#80c8102e' } Rectangle { id: glass; x: 30; y: 20; width: 120; height: 60; radius: 14; color: '#80336699'; border.width: 1; border.color: '#ffffff' } Rectangle { id: key; x: 170; y: 110; width: 42; height: 34; radius: 8; color: '#ffffff'; property string text: 'f'; Text { id: letters; x: 14; y: 6; width: 12; text: key.text; font.pixelSize: 16; color: '#040b1c' } } Rectangle { x: 20; y: 100; width: 60; height: 40; clip: true; color: '#dddddd'; Rectangle { id: slides; x: 5; y: 5; width: 80; height: 20; radius: 10; color: '#22c55e' } } Rectangle { id: caret; x: 100; y: 90; width: 1; height: 20; color: '#c8102e' } ClippingRectangle { id: card; x: 110; y: 90; width: 50; height: 50; radius: 16; border.width: 2; border.color: '#012169'; color: '#eeeeee'; Rectangle { id: photo; width: 60; height: 34; color: '#a855f7' } } Rectangle { id: big; x: 170; y: 20; width: 30; height: 24; scale: 1.2; radius: 6; color: '#f59e0b'; Rectangle { x: 4; y: 4; width: 9; height: 9; color: '#000000' } } Rectangle { id: turned; x: 60; y: 60; width: 40; height: 10; rotation: 30; color: '#0ea5e9'; Rectangle { x: 30; width: 14; height: 6; color: '#ffffff' } } } }"
         let eng = osmund_shell.reactive.Engine.new()
         let rid = eng.load_qml_source("part.qml", src)
         let le = osmund_shell.layout.LayoutEngine.new()
         let fonts = osmund_shell.font.FontEngine.new()
         le.compute(mut eng.nodes, rid, 240i32, 160i32)
-        for scale in [120i32, 150i32, 360i32] {
+        {
             let w = osmund_shell.layout.at_scale(240i32, scale)
             let h = osmund_shell.layout.at_scale(160i32, scale)
             let part = Renderer.new(w, h)
@@ -1519,16 +1521,26 @@ test "drawing only what changed gives the same picture as drawing all of it" {
                 eng.nodes[li].implicit_w = eng.nodes[li].text.len().to_f64() * 12.0
                 le.compute(mut eng.nodes, rid, 240i32, 160i32)
                 let _ = part.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, false, 0i32, 0i32, scale, mut fonts, eng.canvases)
+                if step < from || step >= to { continue }
                 let all = Renderer.new(w, h)
                 let _ = all.render_frame_rich_scaled(eng.nodes, le.paint_list, 0u32, true, 0i32, 0i32, scale, mut fonts, eng.canvases)
                 let wrong: u64 = 0u64
                 let where: u64 = 0u64
-                for p in 0..all.fb.len() { if all.fb[p] != part.fb[p] { wrong += 1u64; where = p } }
+                if all.fb != part.fb { for p in 0..all.fb.len() { if all.fb[p] != part.fb[p] { wrong += 1u64; where = p } } }
                 std.test.assert_eq("$wrong pixels differ at $scale after change $step to $name (sort ${(seed >> 50u64) % 7u64}, value $v), last at ${where % w.to_u64()},${where / w.to_u64()}", wrong, 0u64)
             }
         }
     }
 }
+
+// One for each scale, so they run side by side
+test "drawing only what changed gives the same picture as drawing all of it, at 1" { provide { std.sys.Host } { draws_the_same(120i32, 0u64, 90u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 1.25" { provide { std.sys.Host } { draws_the_same(150i32, 0u64, 90u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 3, first half" { provide { std.sys.Host } { draws_the_same(360i32, 0u64, 45u64) } }
+
+test "drawing only what changed gives the same picture as drawing all of it, at 3, second half" { provide { std.sys.Host } { draws_the_same(360i32, 45u64, 90u64) } }
 
 test "scale, rotation and round clipping show at every screen scale" {
     provide { std.sys.Host } {

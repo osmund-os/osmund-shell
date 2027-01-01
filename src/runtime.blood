@@ -1090,6 +1090,8 @@ pub fn ShellRuntime.poll_timers(mut rt: ShellRuntime, now_ms: u64) -> u64 {
 /// A program started by a `Process` node that hasn't finished yet.
 pub linear struct RunningProc {
     pub node_id: u32
+    /// How often the shell had been read again when this started: item numbers mean others after that
+    pub era: u64
     pub child: std.sys.IoChild
     /// Output not handed over yet: everything for a collector, part of a line for a parser
     pub out: std.bytes.Bytes
@@ -1196,7 +1198,7 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
         let begun: Option<std.sys.IoChild> = try { .Some(start_process(argv, input)?) } catch { _ => .None }
         if move begun is .Some(ch) {
             if rt.idle_ms > 250u64 { rt.wants.pids.push(ch.pid()) }
-            table.items.push_linear(RunningProc { node_id: nid, child: move ch, out: std.bytes.Bytes.with_capacity(256u64) })
+            table.items.push_linear(RunningProc { node_id: nid, era: rt.hot_reload_count, child: move ch, out: std.bytes.Bytes.with_capacity(256u64) })
         } else {
             let nothing = std.bytes.Bytes.with_capacity(0u64)
             rt.finish_process(nid, mut nothing, 127i64)
@@ -1206,7 +1208,12 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
     let empty: Vec<RunningProc> = Vec.new_linear()
     let all = std.mem.replace(mut table.items, move empty)
     Vec.drain_with(move all) { move p =>
-        let RunningProc { node_id: nid, child, out } = move p
+        let RunningProc { node_id: nid, era, child, out } = move p
+        if era != rt.hot_reload_count {
+            // It belonged to the shell before; nobody here waits for it
+            std.sys.IoChild.abort(move child)
+            return
+        }
         let wanted = false
         let sn = osmund_shell.reactive.INVALID_NODE
         for i in 0..rt.eng.processes.len() {
@@ -1232,7 +1239,7 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
             if sn != osmund_shell.reactive.INVALID_NODE && rt.eng.nodes[sn.to_u64()].kind == .SplitParser {
                 rt.deliver_lines(sn, mut out, false)
             }
-            table.items.push_linear(RunningProc { node_id: nid, child: move child, out: move out })
+            table.items.push_linear(RunningProc { node_id: nid, era: era, child: move child, out: move out })
         }
     }
 
@@ -3454,5 +3461,31 @@ test "singletons load by name, both sides hear a signal, and completed waits for
         rt.eng.flush_bindings(); rt.eng.expand_repeaters(); rt.load_new_components()
         std.test.assert_eq("grown", osmund_shell.value.to_string(rt.eng.get_prop(rt.eng.root_node, "log")), "taa then tbb then ")
         std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "reading the shell again ends the programs it had started, with what they started" {
+    provide { std.sys.Host } {
+        let d = "build/reload-test"
+        std.sys.Fs.make_dir_all(d)?
+        let file = std.path.join(d, "shell.qml")
+        // The shell that is started waits for another program, and neither ever writes
+        std.sys.write_text(file, "import Quickshell\nimport Quickshell.Io\nShellRoot { Process { running: true; command: ['sh', '-c', 'sleep 41; true'] } }")?
+        let rt = ShellRuntime.new(400i32, 400i32)
+        rt.enable_processes = true
+        assert rt.boot(file, false)
+        let table = ProcTable.new()
+        let _ = rt.poll_processes(mut table)
+        assert table.items.len() == 1u64
+        let before = table.items[0u64].child.pid()
+        rt.eng.reload_requested = true
+        assert rt.poll_hot_reload()
+        let _ = rt.poll_processes(mut table)
+        let count = table.items.len()
+        let after = if count > 0u64 { table.items[0u64].child.pid() } else { 0u32 }
+        let left = std.sys.Fs.exists("/proc/$before") ?? true
+        table.close()
+        std.sys.Fs.remove_tree(d)?
+        assert count == 1u64 && after != before && !left
     }
 }

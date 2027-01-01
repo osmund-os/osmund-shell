@@ -1380,6 +1380,53 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
         e.damage_dirty = true
     }
 
+    if sym == osmund_shell.intern.SYM_VISIBLE { e.announce_seen(node_id) } else { e.announce(node_id, sym) }
+}
+
+/// Tells of a change to `visible`, here and in everything inside: for each of them it is whether it shows.
+priv fn Engine.announce_seen(mut e: Engine, node_id: u32) {
+    if !e.nodes[node_id.to_u64()].has_changed_handlers && e.connections.len() == 0u64 && e.nodes[node_id.to_u64()].children.len() == 0u64 { return }
+    // In something that is hidden already, nothing changes
+    if !e.surroundings_show(node_id) { return }
+    e.announce(node_id, osmund_shell.intern.SYM_VISIBLE)
+    if is_window_kind(e.nodes[node_id.to_u64()].kind) { return }
+    let todo: Vec<u32> = Vec.new()
+    for c in e.nodes[node_id.to_u64()].children { todo.push(c) }
+    let told: Vec<u32> = Vec.new()
+    while todo.len() > 0u64 {
+        let next: Option<u32> = try todo.pop()
+        let .Some(id) = next else { break }
+        let i = id.to_u64()
+        if !e.nodes[i].alive || !e.nodes[i].visible || is_window_kind(e.nodes[i].kind) { continue }
+        if e.nodes[i].has_changed_handlers || e.connections.len() > 0u64 { told.push(id) }
+        for c in e.nodes[i].children { todo.push(c) }
+    }
+    // What one of them does can take others away
+    for id in told { if e.nodes[id.to_u64()].alive { e.announce(id, osmund_shell.intern.SYM_VISIBLE) } }
+}
+
+priv fn is_window_kind(k: NodeKind) -> bool {
+    match k { .PanelWindow | .PopupWindow | .FloatingWindow | .WlSessionLockSurface => true, _ => false }
+}
+
+/// Whether all that an item is in shows, as far as its window. A hidden window doesn't hide what is in it, as in Qt.
+priv fn Engine.surroundings_show(mut e: Engine, node_id: u32) -> bool {
+    let at = node_id
+    let all = true
+    while !is_window_kind(e.nodes[at.to_u64()].kind) {
+        at = e.nodes[at.to_u64()].parent
+        if at.to_u64() >= e.nodes.len() { break }
+        if is_window_kind(e.nodes[at.to_u64()].kind) { break }
+        // Whoever asks hears when it changes
+        e.record_dep(at, osmund_shell.intern.SYM_VISIBLE)
+        if !e.nodes[at.to_u64()].visible { all = false; break }
+    }
+    all
+}
+
+/// Runs `on<Name>Changed`, here and in each `Connections` that waits for it.
+priv fn Engine.announce(mut e: Engine, node_id: u32, sym: u32) {
+    let ni = node_id.to_u64()
     // Fire `on<Prop>Changed` handler ONLY if this node actually has any Changed handlers or active Connections
     if e.nodes[ni].has_changed_handlers || e.connections.len() > 0u64 {
         let pname = e.intern.resolve(sym).to_owned()
@@ -1467,7 +1514,7 @@ pub fn Engine.get_prop_by_sym(mut e: Engine, node_id: u32, sym: u32) -> osmund_s
         if sym == e.content_h_sym { return .Num { v: e.nodes[ni].meas_h.to_f64() } }
     }
     if sym == osmund_shell.intern.SYM_VISIBLE {
-        return .Bool { v: e.nodes[ni].visible }
+        return .Bool { v: e.nodes[ni].visible && e.surroundings_show(node_id) }
     }
     if sym == osmund_shell.intern.SYM_TEXT {
         return .Str { v: e.nodes[ni].text.clone() }
@@ -8678,4 +8725,27 @@ test "values a script can't count with never reach the layout" {
     assert eng.nodes[n].w == 0.0 && eng.nodes[n].h == 0.0
     let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
     std.test.assert_eq("sums", osmund_shell.value.to_string(eng.invoke_method(rid, "all", none)), "NaN,Infinity,2,0.30000000000000004,2.5")
+}
+
+test "visible is whether an item shows, and it hears when what it is in is hidden" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("seen.qml", "Item { id: root; property string got: ''; Item { id: page; Item { Item { id: keys; onVisibleChanged: root.got += 'k' + visible + ' ' } Item { id: off; visible: false; onVisibleChanged: root.got += 'never ' } } } property bool follows: keys.visible; Connections { target: keys; function onVisibleChanged() { root.got += 'c '; } } function hide(v) { page.visible = v; } function inner(v) { keys.visible = v; } }")
+    eng.flush_bindings()
+    let arg: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    arg.push(.Bool { v: false })
+    eng.set_prop(rid, "got", .Str { v: "" })
+    let _ = eng.invoke_method(rid, "hide", arg)
+    eng.flush_bindings()
+    std.test.assert_eq("hidden", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "kfalse c ")
+    assert !osmund_shell.value.to_bool(eng.get_prop(rid, "follows"))
+    // Hiding it now changes nothing that shows, and it stays hidden when the page comes back
+    let _ = eng.invoke_method(rid, "inner", arg)
+    arg[0u64] = .Bool { v: true }
+    let _ = eng.invoke_method(rid, "hide", arg)
+    eng.flush_bindings()
+    std.test.assert_eq("still hidden", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "kfalse c ")
+    let _ = eng.invoke_method(rid, "inner", arg)
+    eng.flush_bindings()
+    std.test.assert_eq("back", osmund_shell.value.to_string(eng.get_prop(rid, "got")), "kfalse c ktrue c ")
+    assert osmund_shell.value.to_bool(eng.get_prop(rid, "follows"))
 }

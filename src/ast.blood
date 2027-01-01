@@ -73,6 +73,20 @@ pub struct PropEntry {
     pub val: u32          // ExprId
 }
 
+/// A function written in an expression. Apart, because every expression is as big as the biggest.
+pub struct FuncExpr {
+    pub params: Vec<str>
+    /// Its value, or else what it does
+    pub body_expr: u32
+    pub body_stmt: u32
+    /// A `function`, which has a `this` of its own
+    pub own: bool
+    /// It uses `arguments`
+    pub args: bool
+    /// What it calls itself
+    pub name: str
+}
+
 pub enum Expr {
     Null
     Undefined
@@ -92,8 +106,7 @@ pub enum Expr {
     Unary { op: UnOp, arg: u32 }
     Binary { op: BinOp, left: u32, right: u32 }
     Ternary { cond: u32, then_e: u32, else_e: u32 }
-    /// `own` is a `function`, which has a `this` of its own; `args` uses `arguments`; `name` is what it calls itself
-    Arrow { params: Vec<str>, body_expr: u32, body_stmts: Vec<u32>, own: bool, args: bool, name: str }
+    Arrow { f: std.Box<FuncExpr> }
     BlockExpr { stmts: Vec<u32> }
     Seq { items: Vec<u32> }
 }

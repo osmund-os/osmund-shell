@@ -15,27 +15,41 @@ pub enum QmlVal {
     Object { id: u32 }
     NodeRef { id: u32 }
     Date { ms: i64 }
-    /// `last` is the list that holds `lastIndex`, for one that goes on from match to match
-    RegExp { pattern: str, flags: str, last: u32 }
-    Func {
-        doc_id: u32
-        body_expr: u32
-        body_stmt: u32
-        params: Vec<str>
-        owner_node: u32
-        module_oid: u32
-        /// The item whose ids and properties it sees after its own
-        scope: u32
-        /// The variables around it where it was written
-        env: u32
-        /// A `function`, with a `this` of its own
-        own: bool
-        /// It uses `arguments`
-        args: bool
-        /// What `bind` gave it: a list of `this` and the first arguments
-        bound: u32
-    }
+    /// These two carry a lot and are few, so what they carry is kept apart: every value is as big as the biggest
+    RegExp { r: std.Box<RegexRec> }
+    Func { f: std.Box<FuncRec> }
 }
+
+/// A regular expression. `last` is the list that holds `lastIndex`, for one that goes on from match to match.
+pub struct RegexRec {
+    pub pattern: str
+    pub flags: str
+    pub last: u32
+}
+
+/// A function: what it runs, and what it sees.
+pub struct FuncRec {
+    pub doc_id: u32
+    pub body_expr: u32
+    pub body_stmt: u32
+    pub params: Vec<str>
+    pub owner_node: u32
+    pub module_oid: u32
+    /// The item whose ids and properties it sees after its own
+    pub scope: u32
+    /// The variables around it where it was written
+    pub env: u32
+    /// A `function`, with a `this` of its own
+    pub own: bool
+    /// It uses `arguments`
+    pub args: bool
+    /// What `bind` gave it: a list of `this` and the first arguments
+    pub bound: u32
+}
+
+pub fn func(move f: FuncRec) -> QmlVal { .Func { f: std.Box.new(move f) } }
+
+pub fn regex(pattern: str, flags: str, last: u32) -> QmlVal { .RegExp { r: std.Box.new(RegexRec { pattern: pattern.clone(), flags: flags.clone(), last: last }) } }
 
 /// The variables of one block or call, and those around it.
 pub struct Frame {
@@ -115,8 +129,9 @@ pub fn Marks.value(mut m: Marks, v: QmlVal) {
         .Array { id } => m.array(id)
         .Object { id } => m.object(id)
         .NodeRef { id } => m.node_ref(id)
-        .RegExp { last, .. } => m.array(last)
-        .Func { owner_node, module_oid, scope, env, bound, .. } => {
+        .RegExp { r } => m.array(r.view().last)
+        .Func { f } => {
+            let FuncRec { owner_node, module_oid, scope, env, bound, .. } = f.view()
             m.array(bound)
             m.node_ref(scope)
             m.frame_at(env)
@@ -487,7 +502,7 @@ pub fn to_string(v: QmlVal) -> str {
         .Object { .. } => "[object Object]"
         .NodeRef { id } => "[QMLNode#$id]"
         .Date { ms } => "$ms"
-        .RegExp { pattern, flags, .. } => "/$pattern/$flags"
+        .RegExp { r } => "/${r.view().pattern}/${r.view().flags}"
         .Func { .. } => "[Function]"
     }
 }
@@ -521,8 +536,11 @@ pub fn strict_eq(a: QmlVal, b: QmlVal) -> bool {
         (.Object { id: x }, .Object { id: y }) => x == y
         (.NodeRef { id: x }, .NodeRef { id: y }) => x == y
         (.Date { ms: x }, .Date { ms: y }) => x == y
-        (.Func { doc_id, body_expr, body_stmt, owner_node, env, bound, .. }, .Func { doc_id: d2, body_expr: b2, body_stmt: s2, owner_node: o2, env: e2, bound: n2, .. }) =>
-            bound == n2 && doc_id == d2 && body_expr == b2 && body_stmt == s2 && owner_node == o2 && env == e2
+        (.Func { f }, .Func { f: g }) => {
+            let a = f.view()
+            let b = g.view()
+            a.bound == b.bound && a.doc_id == b.doc_id && a.body_expr == b.body_expr && a.body_stmt == b.body_stmt && a.owner_node == b.owner_node && a.env == b.env
+        }
         _ => false
     }
 }

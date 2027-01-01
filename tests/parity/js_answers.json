@@ -438,5 +438,65 @@
  "const d = new Date(2024, 0, 31); d.setDate(d.getDate() + 1); return [d.getMonth(), d.getDate(), new Date(2024, 0, 2) - new Date(2024, 0, 1), new Date(2024, 0, 2) > new Date(2024, 0, 1)]": {
   "group": "dates",
   "want": "[[1,1,86400000,true]]"
+ },
+ "return ['né'.replace(/./g, 'x'), 'né'.match(/[^a-z]/), 'Zoë Ünal'.toLowerCase().split(/[\\s\\-_./()]+/), 'é'.match(/\\W/)[0], 'José'.search(/é/)]": {
+  "group": "patterns",
+  "want": "[[\"xx\",[\"é\"],[\"zoë\",\"ünal\"],\"é\",3]]"
+ },
+ "return ['Crème Brûlée'.replace(/[^a-z0-9]+/gi, '-'), 'ÉCOLE'.replace(/é/i, 'e'), /^[à-ü]+$/i.test('ÉÀ'), 'añb'.split(/ñ/), 'añb'.split('')]": {
+  "group": "patterns",
+  "want": "[[\"Cr-me-Br-l-e\",\"eCOLE\",true,[\"a\",\"b\"],[\"a\",\"ñ\",\"b\"]]]"
+ },
+ "return ['a😀b'.replace(/[\\uE000-\\uF8FF]|[\\uD83C-\\uDBFF][\\uDC00-\\uDFFF]/g, ''), '😀x'.search(/x/), 'ok 👍🏽!'.replace(/\\ud83d\\udc4d/, 'y')]": {
+  "group": "patterns",
+  "want": "[[\"ab\",2,\"ok y🏽!\"]]"
+ },
+ "return 'zaacbbbcac'.match(/(z)((a+)?(b+)?(c))*/)": {
+  "group": "patterns",
+  "want": "[[\"zaacbbbcac\",\"z\",\"ac\",\"a\",\"~undefined\",\"c\"]]"
+ },
+ "return ['2026-01-02'.replace(/(\\d+)-(\\d+)-(\\d+)/, '$3.$2.$1 $& $$ $4'), 'abc'.replace(/b/, \"[$`|$'|$`]\"), 'aXbX'.replaceAll(/x/gi, m => m + '!')]": {
+  "group": "patterns",
+  "want": "[[\"02.01.2026 2026-01-02 $ $4\",\"a[a|c|a]c\",\"aX!bX!\"]]"
+ },
+ "return ['a1b2'.split(/(\\d)/), 'a,b,,c'.split(/,/, 2), ''.split(/x/), ''.split(/(?:)/), 'abc'.split(/(?:)/), 'aXbx'.split(/(x)|X/)]": {
+  "group": "patterns",
+  "want": "[[[\"a\",\"1\",\"b\",\"2\",\"\"],[\"a\",\"b\"],[\"\"],[],[\"a\",\"b\",\"c\"],[\"a\",\"~undefined\",\"b\",\"x\",\"\"]]]"
+ },
+ "return ['x'.match(/(y)?x/), 'price $42 or 7'.match(/(?<=\\$)\\d+/)[0], 'price $42 or 7'.match(/(?<![\\d$])\\d+/)[0], 'abab'.match(/(ab)\\1/)[0]]": {
+  "group": "patterns",
+  "want": "[[[\"x\",\"~undefined\"],\"42\",\"7\",\"abab\"]]"
+ },
+ "const r = /(\\w)(\\d)?/g, a = []; let m; while ((m = r.exec('a1b')) !== null) a.push([m[0], m[1], m[2], m.index, r.lastIndex]); return a": {
+  "group": "patterns",
+  "want": "[[[\"a1\",\"a\",\"1\",0,2],[\"b\",\"b\",\"~undefined\",2,3]]]"
+ },
+ "let s = ''; for (let i = 0; i < 3000; i++) s += 'é,'; return [s.replace(/,/g, '').length, s.split(/,/).length, /^(?:é|,)+$/.test(s)]": {
+  "group": "patterns",
+  "want": "[[3000,3001,true]]"
+ },
+ "const a = []; for (const p of ['(', 'a**', '[b-a]', ')', '(?<n', '\\\\']) try { new RegExp(p); a.push(p) } catch (e) { a.push(e.name) } return a": {
+  "group": "patterns",
+  "want": "[[\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\",\"SyntaxError\"]]"
+ },
+ "try { new RegExp('a', 'zz') } catch (e) { return [e instanceof SyntaxError, 'still here'] }": {
+  "group": "patterns",
+  "want": "[[true,\"still here\"]]"
+ },
+ "return ['**né** and **b**'.replace(/\\*\\*(\\S(?:[^\\n]*?\\S)?)\\*\\*/g, '<b>$1</b>'), 'a_é_ _b_'.replace(/(^|[^\\w])_([^\\s_](?:[^_\\n]*[^\\s_])?)_(?!\\w)/g, '$1<i>$2</i>')]": {
+  "group": "patterns",
+  "want": "[[\"<b>né</b> and <b>b</b>\",\"a_é_ <i>b</i>\"]]"
+ },
+ "return ['one\\ntwo'.match(/^two$/m)[0], /a.b/.test('a\\nb'), /a.b/s.test('a\\nb'), 'a\\u00a0b'.split(/\\s/), 'aaa'.match(/a{2}/g), 'aaaa'.match(/a{2,3}?/)[0]]": {
+  "group": "patterns",
+  "want": "[[\"two\",false,true,[\"a\",\"b\"],[\"aa\"],\"aa\"]]"
+ },
+ "return ['1234567'.replace(/\\B(?=(\\d{3})+(?!\\d))/g, ','), '12:30'.match(/^([01]?\\d|2[0-3]):([0-5]\\d)$/), 'a-b_c'.replace(/[-_](\\w)/g, (m, c) => c.toUpperCase())]": {
+  "group": "patterns",
+  "want": "[[\"1,234,567\",[\"12:30\",\"12\",\"30\"],\"aBC\"]]"
+ },
+ "const names = ['Élodie', 'Søren', '李小龙', 'Зоя', 'Bob é', 'ﬁ', '']; return names.map(n => [n.replace(/^(.).*$/, '$1'), n.split(/\\s+/).map(w => w.charAt(0)), (n.match(/\\S+/g) || []).length, /[a-z]/i.test(n)])": {
+  "group": "patterns",
+  "want": "[[[\"É\",[\"É\"],1,true],[\"S\",[\"S\"],1,true],[\"李\",[\"李\"],1,false],[\"З\",[\"З\"],1,false],[\"B\",[\"B\",\"é\"],2,true],[\"ﬁ\",[\"ﬁ\"],1,false],[\"\",[\"\"],0,false]]]"
  }
 }

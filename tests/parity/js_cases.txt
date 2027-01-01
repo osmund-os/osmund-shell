@@ -119,3 +119,19 @@ function* g() { let i = 0; while (i < 3) yield i++ } return [...g()]
 const d = new Date(2024, 1, 29, 13, 5, 9); return [d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds()]
 const d = new Date('2026-12-31T10:20:30Z'); return [d.getTime(), d.toISOString(), new Date(NaN).getTime()]
 const d = new Date(2024, 0, 31); d.setDate(d.getDate() + 1); return [d.getMonth(), d.getDate(), new Date(2024, 0, 2) - new Date(2024, 0, 1), new Date(2024, 0, 2) > new Date(2024, 0, 1)]
+# patterns
+return ['né'.replace(/./g, 'x'), 'né'.match(/[^a-z]/), 'Zoë Ünal'.toLowerCase().split(/[\s\-_./()]+/), 'é'.match(/\W/)[0], 'José'.search(/é/)]
+return ['Crème Brûlée'.replace(/[^a-z0-9]+/gi, '-'), 'ÉCOLE'.replace(/é/i, 'e'), /^[à-ü]+$/i.test('ÉÀ'), 'añb'.split(/ñ/), 'añb'.split('')]
+return ['a😀b'.replace(/[\uE000-\uF8FF]|[\uD83C-\uDBFF][\uDC00-\uDFFF]/g, ''), '😀x'.search(/x/), 'ok 👍🏽!'.replace(/\ud83d\udc4d/, 'y')]
+return 'zaacbbbcac'.match(/(z)((a+)?(b+)?(c))*/)
+return ['2026-01-02'.replace(/(\d+)-(\d+)-(\d+)/, '$3.$2.$1 $& $$ $4'), 'abc'.replace(/b/, "[$`|$'|$`]"), 'aXbX'.replaceAll(/x/gi, m => m + '!')]
+return ['a1b2'.split(/(\d)/), 'a,b,,c'.split(/,/, 2), ''.split(/x/), ''.split(/(?:)/), 'abc'.split(/(?:)/), 'aXbx'.split(/(x)|X/)]
+return ['x'.match(/(y)?x/), 'price $42 or 7'.match(/(?<=\$)\d+/)[0], 'price $42 or 7'.match(/(?<![\d$])\d+/)[0], 'abab'.match(/(ab)\1/)[0]]
+const r = /(\w)(\d)?/g, a = []; let m; while ((m = r.exec('a1b')) !== null) a.push([m[0], m[1], m[2], m.index, r.lastIndex]); return a
+let s = ''; for (let i = 0; i < 3000; i++) s += 'é,'; return [s.replace(/,/g, '').length, s.split(/,/).length, /^(?:é|,)+$/.test(s)]
+const a = []; for (const p of ['(', 'a**', '[b-a]', ')', '(?<n', '\\']) try { new RegExp(p); a.push(p) } catch (e) { a.push(e.name) } return a
+try { new RegExp('a', 'zz') } catch (e) { return [e instanceof SyntaxError, 'still here'] }
+return ['**né** and **b**'.replace(/\*\*(\S(?:[^\n]*?\S)?)\*\*/g, '<b>$1</b>'), 'a_é_ _b_'.replace(/(^|[^\w])_([^\s_](?:[^_\n]*[^\s_])?)_(?!\w)/g, '$1<i>$2</i>')]
+return ['one\ntwo'.match(/^two$/m)[0], /a.b/.test('a\nb'), /a.b/s.test('a\nb'), 'a\u00a0b'.split(/\s/), 'aaa'.match(/a{2}/g), 'aaaa'.match(/a{2,3}?/)[0]]
+return ['1234567'.replace(/\B(?=(\d{3})+(?!\d))/g, ','), '12:30'.match(/^([01]?\d|2[0-3]):([0-5]\d)$/), 'a-b_c'.replace(/[-_](\w)/g, (m, c) => c.toUpperCase())]
+const names = ['Élodie', 'Søren', '李小龙', 'Зоя', 'Bob é', 'ﬁ', '']; return names.map(n => [n.replace(/^(.).*$/, '$1'), n.split(/\s+/).map(w => w.charAt(0)), (n.match(/\S+/g) || []).length, /[a-z]/i.test(n)])

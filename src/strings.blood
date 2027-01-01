@@ -120,30 +120,21 @@ pub fn split(s: str, sep: str) -> Vec<str> {
     out
 }
 
-/// `split` at a pattern. What its brackets catch comes in between, as in JavaScript.
-pub fn split_at(s: str, pattern: str, flags: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
+/// `split` at what a pattern found. What its brackets catch comes in between, as in JavaScript.
+pub fn split_at(s: str, found: [osmund_shell.regex.MatchSpan]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.new()
     let from = 0u64
-    let look = 0u64
-    while look < s.len() {
-        let m = osmund_shell.regex.regex_find_from(pattern, flags, s, look)
-        if !m.matched || m.start >= s.len() { break }
-        if m.end == m.start && m.start == from {
-            // Nothing found right here: on by one character
-            let b: [u8] = s
-            look += width(b[look])
-            if look < s.len() && look > from {
-                let next = osmund_shell.regex.regex_find_from(pattern, flags, s, look)
-                if next.matched && next.start == look && next.end == look { out.push(s[from..look].clone()); from = look }
-            }
-            continue
-        }
-        out.push(s[from..m.start].clone())
+    // Nothing at all, found in nothing, leaves nothing
+    if s.is_empty() && found.len() > 0u64 { return out }
+    for m in found {
+        if m.start >= s.len() { break }
+        // Nothing found right where the last one ended
+        if m.end == from { continue }
+        out.push(.Some(s[from..m.start].clone()))
         for g in 1u64..m.groups.len() { out.push(m.groups[g].clone()) }
         from = m.end
-        look = std.num.max(m.end, look + 1u64)
     }
-    out.push(s[from..s.len()].clone())
+    out.push(.Some(s[from..s.len()].clone()))
     out
 }
 
@@ -165,8 +156,9 @@ test "strings are counted and cut as JavaScript does" {
     assert last_index_of("éaéa", "éa", 99i64) == 2i64 && last_index_of("éaéa", "éa", 1i64) == 0i64 && last_index_of(s, "q", 99i64) == -1i64
     assert pad("7", 3i64, "0", true) == "007" && pad("é", 5i64, "ab", false) == "éabab" && pad("x", 4i64, "ab", true) == "abax" && pad("long", 2i64, "0", true) == "long"
     assert split("é,b", ",").len() == 2u64 && split("é😀", "").len() == 3u64
-    let words = split_at("one  two\tthree", "\\s+", "")
-    assert words.len() == 3u64 && words[1u64] == "two" && split_at("a1b2", "([0-9])", "").len() == 5u64 && split_at("éa", "", "").len() == 2u64 && split_at(" a", "\\s+", "").len() == 2u64
+    for (text, pattern, n) in [("one  two\tthree", "\\s+", 3u64), ("a1b2", "([0-9])", 5u64), ("éa", "", 2u64), (" a", "\\s+", 2u64), ("", "", 0u64), ("", "x", 1u64)] {
+        std.test.assert_eq("split '$text' at /$pattern/", split_at(text, osmund_shell.regex.compile(pattern, "g").find(text, 0u64, 99u64).list).len(), n)
+    }
 }
 
 /// `String.fromCharCode`: two halves of one character that follow each other become it.

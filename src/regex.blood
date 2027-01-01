@@ -1,621 +1,884 @@
-/// OSmund Shell — Pure Safe Bloodlang Regex Engine (ECMAScript Subset)
+/// OSmund Shell — JavaScript's regular expressions
 ///
-/// Supports `^`, `$`, `.`, `\d/\D/\w/\W/\s/\S`, escaped literals, `[a-z]`/`[^...]` classes,
-/// `*`, `+`, `?`, lazy `*?`/`+?`, alternation `|`, capture groups `(...)`, and `i`/`g` flags.
-/// Powers `RegExp.test()`, `String.match()`, and `String.replace(/.../g, rep)`.
+/// A pattern is made into a list of small steps once, and the steps are followed with a list of places to go
+/// back to. Nothing here calls itself for each letter, so a long text can't use up the stack; and a pattern that
+/// would try forever gives up after a while. Neither a pattern nor a text can stop the shell: what is wrong with
+/// them comes back as `error` or `gave_up`, and a script gets an exception.
+///
+/// Text is matched by whole characters. JavaScript counts an emoji as two places; here it is one, and a pattern
+/// for its two halves (`[\uD83C-\uDBFF][\uDC00-\uDFFF]`) finds the whole.
 namespace osmund_shell.regex
+
+/// Steps one search may take.
+const MOST_STEPS: u64 = 20_000_000u64
+/// Places to go back to at one time.
+const MOST_BACK: u64 = 4_000_000u64
+const MOST_CODE: u64 = 50_000u64
+const MOST_NESTED: u32 = 100u32
+const NO_END: u32 = 0xFFFF_FFFFu32
+const UNSET: u32 = 0xFFFF_FFFFu32
 
 pub struct MatchSpan {
     pub matched: bool
+    /// In bytes, always between two characters
     pub start: u64
     pub end: u64
-    pub groups: Vec<str>
+    /// The whole, then each bracket; none for one that took no part
+    pub groups: Vec<Option<str>>
 }
 
-@inline
-priv fn hex_val(b: u8) -> i32 {
-    if b >= 48u8 && b <= 57u8 { return (b - 48u8).to_i32() }
-    if b >= 65u8 && b <= 70u8 { return (b - 55u8).to_i32() }
-    if b >= 97u8 && b <= 102u8 { return (b - 87u8).to_i32() }
-    -1i32
+pub struct Found {
+    pub list: Vec<MatchSpan>
+    /// It took too long, and there may be more
+    pub gave_up: bool
 }
 
-/// Decodes a backslash escape starting at `pat[pi] == '\\'`.
-/// Returns `(decoded_byte, next_pi)` for `\uXXXX`, `\xXX`, `\n`, `\r`, `\t`, `\0`, or literal `\c`.
-priv fn decode_esc_lit(pat: [u8], pi: u64) -> (u8, u64) {
-    if pi + 1u64 >= pat.len() { return (92u8, pat.len()) }
-    let e = pat[pi + 1u64]
-    if e == 110u8 { return (10u8, pi + 2u64) } // \n
-    if e == 114u8 { return (13u8, pi + 2u64) } // \r
-    if e == 116u8 { return (9u8, pi + 2u64) }  // \t
-    if e == 48u8 { return (0u8, pi + 2u64) }   // \0
-    if e == 120u8 && pi + 3u64 < pat.len() {   // \xXX
-        let h1 = hex_val(pat[pi + 2u64])
-        let h2 = hex_val(pat[pi + 3u64])
-        if h1 >= 0i32 && h2 >= 0i32 {
-            return (((h1 * 16i32) + h2).to_u8(), pi + 4u64)
-        }
+@derive(Copy, Eq)
+priv enum Op { Char, Any, Set, Split, Jump, Save, LineStart, LineEnd, Edge, NoEdge, Again, Look, Done, Mark, Moved, Clear, Run }
+
+@derive(Copy)
+priv struct Step {
+    pub op: Op
+    pub a: u32
+    pub b: u32
+    /// Goes to the left: inside `(?<=…)`
+    pub back: bool
+}
+
+priv struct CharSet {
+    pub ranges: Vec<(u32, u32)>
+    pub not: bool
+    /// The answer for the first 128 characters
+    pub low: [bool; 128]
+}
+
+pub struct Program {
+    /// Why the pattern can't be used; empty when it can
+    pub error: str
+    priv code: Vec<Step>
+    priv sets: Vec<CharSet>
+    priv groups: u32
+    priv slots: u32
+    /// Names of brackets, and which they are
+    pub names: Vec<(str, u32)>
+    priv any_case: bool
+    priv many_lines: bool
+    priv dot_all: bool
+    priv sticky: bool
+}
+
+// ---- characters ----
+
+/// The small letter of a capital, for the alphabets that have both.
+priv fn lower(c: u32) -> u32 {
+    if c < 128u32 { return if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c } }
+    if c >= 0xC0u32 && c <= 0xDEu32 && c != 0xD7u32 { return c + 32u32 }
+    let even = c & 1u32 == 0u32
+    if c == 0x130u32 || c < 0x100u32 { return c }
+    if c == 0x178u32 { return 0xFFu32 }
+    if (c <= 0x137u32 || (c >= 0x14Au32 && c <= 0x177u32)) { return if even { c + 1u32 } else { c } }
+    if (c >= 0x139u32 && c <= 0x148u32) || (c >= 0x179u32 && c <= 0x17Eu32) { return if even { c } else { c + 1u32 } }
+    if c == 0x386u32 { return 0x3ACu32 }
+    if c >= 0x388u32 && c <= 0x38Au32 { return c + 37u32 }
+    if c == 0x38Cu32 { return 0x3CCu32 }
+    if c == 0x38Eu32 || c == 0x38Fu32 { return c + 63u32 }
+    if c >= 0x391u32 && c <= 0x3ABu32 && c != 0x3A2u32 { return c + 32u32 }
+    if c >= 0x400u32 && c <= 0x40Fu32 { return c + 80u32 }
+    if c >= 0x410u32 && c <= 0x42Fu32 { return c + 32u32 }
+    if (c >= 0x460u32 && c <= 0x481u32) || (c >= 0x48Au32 && c <= 0x4BFu32) || (c >= 0x4D0u32 && c <= 0x52Fu32) { return if even { c + 1u32 } else { c } }
+    if c >= 0x531u32 && c <= 0x556u32 { return c + 48u32 }
+    if (c >= 0x1E00u32 && c <= 0x1E95u32) || (c >= 0x1EA0u32 && c <= 0x1EFFu32) { return if even { c + 1u32 } else { c } }
+    c
+}
+
+/// The capital of a small letter.
+priv fn upper(c: u32) -> u32 {
+    if c < 128u32 { return if c >= 97u32 && c <= 122u32 { c - 32u32 } else { c } }
+    if c == 0xFFu32 { return 0x178u32 }
+    for d in [32u32, 1u32, 80u32, 48u32, 37u32, 38u32, 63u32, 64u32] { if lower(c - d) == c { return c - d } }
+    c
+}
+
+priv fn is_word(c: u32) -> bool { (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32 }
+priv fn is_line_end(c: u32) -> bool { c == 10u32 || c == 13u32 || c == 0x2028u32 || c == 0x2029u32 }
+
+/// What `\d`, `\w` and `\s` stand for; `\D`, `\W` and `\S` for all else.
+priv fn named_ranges(k: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.new()
+    let small = k | 32u32
+    if small == 100u32 { out.push((48u32, 57u32)) }
+    else if small == 119u32 { for r in [(48u32, 57u32), (65u32, 90u32), (95u32, 95u32), (97u32, 122u32)] { out.push(r) } }
+    else {
+        for r in [(9u32, 13u32), (32u32, 32u32), (0xA0u32, 0xA0u32), (0x1680u32, 0x1680u32), (0x2000u32, 0x200Au32), (0x2028u32, 0x2029u32), (0x202Fu32, 0x202Fu32), (0x205Fu32, 0x205Fu32), (0x3000u32, 0x3000u32), (0xFEFFu32, 0xFEFFu32)] { out.push(r) }
     }
-    if e == 117u8 && pi + 5u64 < pat.len() {   // \uXXXX
-        let h1 = hex_val(pat[pi + 2u64])
-        let h2 = hex_val(pat[pi + 3u64])
-        let h3 = hex_val(pat[pi + 4u64])
-        let h4 = hex_val(pat[pi + 5u64])
-        if h1 >= 0i32 && h2 >= 0i32 && h3 >= 0i32 && h4 >= 0i32 {
-            let cp = (h1 * 4096i32) + (h2 * 256i32) + (h3 * 16i32) + h4
-            return (if cp <= 255i32 { cp.to_u8() } else { 255u8 }, pi + 6u64)
-        }
-    }
-    (e, pi + 2u64)
+    if k == small { return out }
+    let rest: Vec<(u32, u32)> = Vec.new()
+    let from = 0u32
+    for r in out { if r.0 > from { rest.push((from, r.0 - 1u32)) }; from = r.1 + 1u32 }
+    rest.push((from, 0x10FFFFu32))
+    rest
 }
 
-/// Parses an optional quantifier (`*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`) + optional lazy `?`
-/// starting at `pos < p_end`. Returns `(has_quant, min_cnt, max_cnt, lazy, next_pi)`.
-priv fn parse_quant(pat: [u8], pos: u64, p_end: u64) -> (bool, u64, u64, bool, u64) {
-    if pos >= p_end { return (false, 1u64, 1u64, false, pos) }
-    let q = pat[pos]
-    let has = false
-    let min_c: u64 = 1u64
-    let max_c: u64 = 1u64
-    let nxt = pos
-    if q == 42u8 { // *
-        has = true; min_c = 0u64; max_c = 1000000u64; nxt = pos + 1u64
-    } else if q == 43u8 { // +
-        has = true; min_c = 1u64; max_c = 1000000u64; nxt = pos + 1u64
-    } else if q == 63u8 { // ?
-        has = true; min_c = 0u64; max_c = 1u64; nxt = pos + 1u64
-    } else if q == 123u8 { // {m}, {m,}, {m,n}
-        let j = pos + 1u64
-        let m: u64 = 0u64
-        let m_digs: u64 = 0u64
-        while j < p_end && is_digit(pat[j]) {
-            m = m * 10u64 + (pat[j] - 48u8).to_u64()
-            m_digs += 1u64
-            j += 1u64
+priv fn in_ranges(ranges: [(u32, u32)], c: u32) -> bool {
+    for r in ranges { if c >= r.0 && c <= r.1 { return true } }
+    false
+}
+
+priv fn CharSet.of(move ranges: Vec<(u32, u32)>, not: bool, any_case: bool) -> CharSet {
+    let s = CharSet { ranges: move ranges, not: not, low: [false; 128] }
+    for c in 0u32..128u32 { s.low[c.to_u64()] = s.test(c, any_case) }
+    s
+}
+
+priv fn CharSet.test(s: CharSet, c: u32, any_case: bool) -> bool {
+    let hit = in_ranges(s.ranges, c) || (any_case && (in_ranges(s.ranges, lower(c)) || in_ranges(s.ranges, upper(c))))
+    hit != s.not
+}
+
+// ---- reading a pattern ----
+
+@derive(Copy, Eq)
+priv enum Kind { Nothing, One, Row, Either, Group, Around, Times, Place, Same }
+
+/// A part of a pattern.
+priv struct Part {
+    pub kind: Kind
+    /// One, Place: the step for it. Group, Same: its number. Around: 1 for not, 2 for to the left
+    pub step: Step
+    pub parts: Vec<u32>
+    pub least: u32
+    pub most: u32
+    pub lazy: bool
+    /// The brackets inside something repeated: each round begins without them
+    pub from_group: u32
+    pub to_group: u32
+}
+
+priv struct Reader {
+    pub pat: Vec<u32>
+    pub at: u64
+    pub parts: Vec<Part>
+    pub sets: Vec<CharSet>
+    pub error: str
+    pub groups: u32
+    pub all_groups: u32
+    pub names: Vec<(str, u32)>
+    /// `\k<name>` and the part that waits for it
+    pub named: Vec<(str, u32)>
+    pub depth: u32
+    pub any_case: bool
+    pub unicode: bool
+}
+
+priv fn step(op: Op, a: u32) -> Step { Step { op: op, a: a, b: 0u32, back: false } }
+
+fn Reader.part(mut r: Reader, kind: Kind, s: Step) -> u32 {
+    r.parts.push(Part { kind: kind, step: s, parts: Vec.new(), least: 0u32, most: 0u32, lazy: false, from_group: 0u32, to_group: 0u32 })
+    (r.parts.len() - 1u64).to_u32()
+}
+
+fn Reader.peek(r: Reader, on: u64) -> u32 { if r.at + on < r.pat.len() { r.pat[r.at + on] } else { NO_END } }
+
+fn Reader.fail(mut r: Reader, why: str) { if r.error.is_empty() { r.error = why.clone() }; r.at = r.pat.len() }
+
+fn Reader.either(mut r: Reader) -> u32 {
+    r.depth += 1u32
+    if r.depth > MOST_NESTED { r.fail("Too many brackets in each other"); return 0u32 }
+    let first = r.row()
+    if r.peek(0u64) == 124u32 {
+        let all = r.part(.Either, step(.Done, 0u32))
+        r.parts[all.to_u64()].parts.push(first)
+        while r.peek(0u64) == 124u32 { r.at += 1u64; let next = r.row(); r.parts[all.to_u64()].parts.push(next) }
+        first = all
+    }
+    r.depth -= 1u32
+    first
+}
+
+fn Reader.row(mut r: Reader) -> u32 {
+    let row = r.part(.Row, step(.Done, 0u32))
+    while r.at < r.pat.len() && r.peek(0u64) != 124u32 && r.peek(0u64) != 41u32 {
+        let before = r.groups
+        let one = r.atom()
+        if !r.error.is_empty() { return row }
+        let q = r.times()
+        if q is .Some((least, most, lazy)) {
+            if r.parts[one.to_u64()].kind == .Place { r.fail("Nothing to repeat"); return row }
+            if least > most { r.fail("numbers out of order in {} quantifier"); return row }
+            let t = r.part(.Times, step(.Done, 0u32))
+            let p = t.to_u64()
+            r.parts[p].parts.push(one)
+            r.parts[p].least = least
+            r.parts[p].most = most
+            r.parts[p].lazy = lazy
+            r.parts[p].from_group = before + 1u32
+            r.parts[p].to_group = r.groups
+            one = t
         }
-        if m_digs > 0u64 && j < p_end {
-            if pat[j] == 125u8 { // {m}
-                has = true; min_c = m; max_c = m; nxt = j + 1u64
-            } else if pat[j] == 44u8 {
-                j += 1u64
-                if j < p_end && pat[j] == 125u8 { // {m,}
-                    has = true; min_c = m; max_c = 1000000u64; nxt = j + 1u64
-                } else {
-                    let n: u64 = 0u64
-                    let n_digs: u64 = 0u64
-                    while j < p_end && is_digit(pat[j]) {
-                        n = n * 10u64 + (pat[j] - 48u8).to_u64()
-                        n_digs += 1u64
-                        j += 1u64
-                    }
-                    if n_digs > 0u64 && j < p_end && pat[j] == 125u8 { // {m,n}
-                        has = true; min_c = m; max_c = n; nxt = j + 1u64
-                    }
+        r.parts[row.to_u64()].parts.push(one)
+    }
+    row
+}
+
+/// `*`, `+`, `?`, `{2}`, `{2,}` or `{2,5}`, with `?` behind it for as few as possible.
+fn Reader.times(mut r: Reader) -> Option<(u32, u32, bool)> {
+    let c = r.peek(0u64)
+    let least = 0u32
+    let most = NO_END
+    if c == 42u32 { r.at += 1u64 }
+    else if c == 43u32 { least = 1u32; r.at += 1u64 }
+    else if c == 63u32 { most = 1u32; r.at += 1u64 }
+    else if c == 123u32 {
+        let on = r.at + 1u64
+        let (n, after) = r.number(on)
+        if after == on { return .None }
+        least = n
+        most = n
+        if after < r.pat.len() && r.pat[after] == 44u32 {
+            let (m, end) = r.number(after + 1u64)
+            most = if end == after + 1u64 { NO_END } else { m }
+            after = end
+        }
+        if after >= r.pat.len() || r.pat[after] != 125u32 { return .None }
+        r.at = after + 1u64
+    } else { return .None }
+    let lazy = r.peek(0u64) == 63u32
+    if lazy { r.at += 1u64 }
+    .Some((least, most, lazy))
+}
+
+fn Reader.number(r: Reader, from: u64) -> (u32, u64) {
+    let at = from
+    let n = 0u32
+    while at < r.pat.len() && r.pat[at] >= 48u32 && r.pat[at] <= 57u32 { n = std.num.min(n, 100_000u32) * 10u32 + r.pat[at] - 48u32; at += 1u64 }
+    (std.num.min(n, 1_000_000u32), at)
+}
+
+fn Reader.hex(r: Reader, from: u64, n: u64) -> Option<u32> {
+    let v = 0u32
+    if from + n > r.pat.len() { return .None }
+    for i in from..(from + n) {
+        let c = r.pat[i]
+        v = v * 16u32 + if c >= 48u32 && c <= 57u32 { c - 48u32 } else if c >= 65u32 && c <= 70u32 { c - 55u32 } else if c >= 97u32 && c <= 102u32 { c - 87u32 } else { return .None }
+    }
+    .Some(v)
+}
+
+/// The character behind a `\`, which has been read.
+fn Reader.escaped(mut r: Reader) -> u32 {
+    let c = r.peek(0u64)
+    if c == NO_END { r.fail("\\ at end of pattern"); return 0u32 }
+    r.at += 1u64
+    match c {
+        110u32 => 10u32, 114u32 => 13u32, 116u32 => 9u32, 118u32 => 11u32, 102u32 => 12u32
+        99u32 => {
+            let k = r.peek(0u64) | 32u32
+            if r.peek(0u64) != NO_END && k >= 97u32 && k <= 122u32 { r.at += 1u64; return k - 96u32 }
+            // Only a `\` after all
+            r.at -= 1u64
+            92u32
+        }
+        120u32 => { if r.hex(r.at, 2u64) is .Some(v) { r.at += 2u64; v } else { c } }
+        117u32 => {
+            if r.peek(0u64) == 123u32 && r.unicode {
+                let end = r.at + 1u64
+                while end < r.pat.len() && r.pat[end] != 125u32 { end += 1u64 }
+                if end - r.at <= 7u64 && end > r.at + 1u64 { if r.hex(r.at + 1u64, end - r.at - 1u64) is .Some(v) { r.at = end + 1u64; return std.num.min(v, 0x10FFFFu32) } }
+                r.fail("Invalid Unicode escape")
+                return 0u32
+            }
+            let .Some(v) = r.hex(r.at, 4u64) else { return c }
+            r.at += 4u64
+            // The two halves of one character
+            if v >= 0xD800u32 && v < 0xDC00u32 && r.peek(0u64) == 92u32 && r.peek(1u64) == 117u32 {
+                if r.hex(r.at + 2u64, 4u64) is .Some(w) {
+                    if w >= 0xDC00u32 && w < 0xE000u32 { r.at += 6u64; return 0x10000u32 + ((v - 0xD800u32) << 10u32) + (w - 0xDC00u32) }
                 }
             }
+            v
+        }
+        _ => {
+            if c < 48u32 || c > 55u32 { return c }
+            // \0, or an old way to write a character: up to three digits from 0 to 7
+            let v = c - 48u32
+            while r.peek(0u64) >= 48u32 && r.peek(0u64) <= 55u32 && v * 8u32 + r.peek(0u64) - 48u32 < 256u32 { v = v * 8u32 + r.peek(0u64) - 48u32; r.at += 1u64 }
+            v
         }
     }
-    let lazy = false
-    if has && nxt < p_end && pat[nxt] == 63u8 {
-        lazy = true
-        nxt += 1u64
+}
+
+priv fn is_named(c: u32) -> bool { c == 100u32 || c == 68u32 || c == 119u32 || c == 87u32 || c == 115u32 || c == 83u32 }
+
+/// `[…]`, whose `[` has been read.
+fn Reader.ranges(mut r: Reader) -> (Vec<(u32, u32)>, bool) {
+    let out: Vec<(u32, u32)> = Vec.new()
+    let not = r.peek(0u64) == 94u32
+    if not { r.at += 1u64 }
+    while r.peek(0u64) != 93u32 {
+        if r.at >= r.pat.len() { r.fail("Unterminated character class"); return (out, not) }
+        let .Some(from) = r.in_class(mut out) else { continue }
+        let to = from
+        if r.peek(0u64) == 45u32 && r.peek(1u64) != 93u32 && r.peek(1u64) != NO_END {
+            r.at += 1u64
+            if r.in_class(mut out) is .Some(end) { to = end } else { out.push((45u32, 45u32)) }
+        }
+        if to < from { r.fail("Range out of order in character class"); return (out, not) }
+        out.push((from, to))
     }
-    (has, min_c, max_c, lazy, nxt)
+    r.at += 1u64
+    (out, not)
 }
 
-@inline
-priv fn ascii_lower(b: u8) -> u8 {
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+/// One character of a class; none when it was a `\d` or its like, which is put in `out`.
+fn Reader.in_class(mut r: Reader, mut out: Vec<(u32, u32)>) -> Option<u32> {
+    let c = r.peek(0u64)
+    r.at += 1u64
+    if c != 92u32 { return .Some(c) }
+    let e = r.peek(0u64)
+    if e != NO_END && is_named(e) { r.at += 1u64; for x in named_ranges(e) { out.push(x) }; return .None }
+    if e == 98u32 { r.at += 1u64; return .Some(8u32) }
+    if r.unicode && (e == 112u32 || e == 80u32) { r.fail("\\p is not supported"); return .None }
+    .Some(r.escaped())
 }
 
-@inline
-priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
-
-@inline
-priv fn is_word(b: u8) -> bool {
-    is_digit(b) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+fn Reader.set(mut r: Reader, move ranges: Vec<(u32, u32)>, not: bool) -> u32 {
+    r.sets.push(CharSet.of(move ranges, not, r.any_case))
+    r.part(.One, step(.Set, (r.sets.len() - 1u64).to_u32()))
 }
 
-@inline
-priv fn is_space(b: u8) -> bool {
-    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8 || b == 11u8
+priv fn all_within(ranges: [(u32, u32)], from: u32, to: u32) -> bool {
+    for r in ranges { if r.0 < from || r.1 > to { return false } }
+    ranges.len() > 0u64
 }
 
-/// Checks if a single byte `c` matches an atom starting at `pat[pi]`.
-/// Returns `(matched, next_pi)` where `next_pi` is the index past the atom (before quantifier).
-priv fn match_atom_byte(pat: [u8], pi: u64, c: u8, ci: bool) -> (bool, u64) {
-    let p = pat[pi]
-    if p == 46u8 { // '.'
-        return (c != 10u8, pi + 1u64)
-    }
-    if p == 92u8 && pi + 1u64 < pat.len() { // '\'
-        let esc = pat[pi + 1u64]
-        if esc == 100u8 { return (is_digit(c), pi + 2u64) } // \d
-        if esc == 68u8 { return (!is_digit(c), pi + 2u64) } // \D
-        if esc == 119u8 { return (is_word(c), pi + 2u64) }  // \w
-        if esc == 87u8 { return (!is_word(c), pi + 2u64) }  // \W
-        if esc == 115u8 { return (is_space(c), pi + 2u64) } // \s
-        if esc == 83u8 { return (!is_space(c), pi + 2u64) } // \S
-        let dec = decode_esc_lit(pat, pi)
-        let ok = if ci { ascii_lower(c) == ascii_lower(dec.0) } else { c == dec.0 }
-        return (ok, dec.1)
-    }
-    if p == 91u8 { // '[' character class
-        let j = pi + 1u64
-        let neg = false
-        if j < pat.len() && pat[j] == 94u8 { neg = true; j += 1u64 }
-        let hit = false
-        let cc = if ci { ascii_lower(c) } else { c }
-        while j < pat.len() && pat[j] != 93u8 {
-            let lo: u8 = pat[j]
-            let is_cls = false
-            if lo == 92u8 && j + 1u64 < pat.len() {
-                let e = pat[j + 1u64]
-                if e == 100u8 { if is_digit(c) { hit = true }; is_cls = true; j += 2u64 }
-                else if e == 68u8 { if !is_digit(c) { hit = true }; is_cls = true; j += 2u64 }
-                else if e == 119u8 { if is_word(c) { hit = true }; is_cls = true; j += 2u64 }
-                else if e == 87u8 { if !is_word(c) { hit = true }; is_cls = true; j += 2u64 }
-                else if e == 115u8 { if is_space(c) { hit = true }; is_cls = true; j += 2u64 }
-                else if e == 83u8 { if !is_space(c) { hit = true }; is_cls = true; j += 2u64 }
-                else {
-                    let dec = decode_esc_lit(pat, j)
-                    lo = dec.0
-                    j = dec.1
-                }
-            } else {
-                j += 1u64
+/// First halves of characters were read. With second halves behind them they stand for whole characters.
+fn Reader.halves(mut r: Reader, move first: Vec<(u32, u32)>) -> u32 {
+    let was = r.at
+    let second: Vec<(u32, u32)> = Vec.new()
+    if r.peek(0u64) == 91u32 { r.at += 1u64; let (got, not) = r.ranges(); if !not { second = move got } }
+    else if r.peek(0u64) == 92u32 && r.peek(1u64) == 117u32 { r.at += 1u64; let c = r.escaped(); second.push((c, c)) }
+    if !all_within(second, 0xDC00u32, 0xDFFFu32) { r.at = was; return r.set(move first, false) }
+    let whole: Vec<(u32, u32)> = Vec.new()
+    for h in first { for hi in h.0..(h.1 + 1u32) { for l in second {
+        let base = 0x10000u32 + ((hi - 0xD800u32) << 10u32)
+        let n = whole.len()
+        if n > 0u64 && whole[n - 1u64].1 + 1u32 == base + l.0 - 0xDC00u32 { whole[n - 1u64] = (whole[n - 1u64].0, base + l.1 - 0xDC00u32) }
+        else { whole.push((base + l.0 - 0xDC00u32, base + l.1 - 0xDC00u32)) }
+    } } }
+    r.set(move whole, false)
+}
+
+fn Reader.atom(mut r: Reader) -> u32 {
+    let c = r.peek(0u64)
+    r.at += 1u64
+    match c {
+        94u32 => { return r.part(.Place, step(.LineStart, 0u32)) }
+        36u32 => { return r.part(.Place, step(.LineEnd, 0u32)) }
+        46u32 => { return r.part(.One, step(.Any, 0u32)) }
+        42u32 | 43u32 | 63u32 => { r.fail("Nothing to repeat"); return 0u32 }
+        40u32 => { return r.bracket() }
+        91u32 => {
+            let (ranges, not) = r.ranges()
+            if !not && all_within(ranges, 0xD800u32, 0xDBFFu32) { return r.halves(move ranges) }
+            return r.set(move ranges, not)
+        }
+        123u32 => {
+            r.at -= 1u64
+            if r.times() is .Some(_) { r.fail("Nothing to repeat"); return 0u32 }
+            r.at += 1u64
+        }
+        92u32 => {
+            let e = r.peek(0u64)
+            if e == 98u32 || e == 66u32 { r.at += 1u64; return r.part(.Place, step(if e == 98u32 { .Edge } else { .NoEdge }, 0u32)) }
+            if e != NO_END && is_named(e) { r.at += 1u64; return r.set(named_ranges(e), false) }
+            if r.unicode && (e == 112u32 || e == 80u32) { r.fail("\\p is not supported"); return 0u32 }
+            if e >= 49u32 && e <= 57u32 {
+                let (n, after) = r.number(r.at)
+                if n <= r.all_groups { r.at = after; return r.part(.Same, step(.Again, n)) }
             }
-            if is_cls { continue }
-            if j + 1u64 < pat.len() && pat[j] == 45u8 && pat[j + 1u64] != 93u8 {
-                let hi: u8 = pat[j + 1u64]
-                if hi == 92u8 && j + 2u64 < pat.len() {
-                    let dec_hi = decode_esc_lit(pat, j + 1u64)
-                    hi = dec_hi.0
-                    j = dec_hi.1
-                } else {
-                    j += 2u64
-                }
-                let l_cmp = if ci { ascii_lower(lo) } else { lo }
-                let h_cmp = if ci { ascii_lower(hi) } else { hi }
-                if cc >= l_cmp && cc <= h_cmp { hit = true }
-            } else {
-                let l_cmp = if ci { ascii_lower(lo) } else { lo }
-                if cc == l_cmp { hit = true }
+            if e == 107u32 && r.peek(1u64) == 60u32 && r.named.len() < 1000u64 {
+                let was = r.at
+                r.at += 2u64
+                if r.name() is .Some(name) { let p = r.part(.Same, step(.Again, 0u32)); r.named.push((name, p)); return p }
+                r.at = was
             }
+            c = r.escaped()
+            if c >= 0xD800u32 && c < 0xDC00u32 { let one: Vec<(u32, u32)> = Vec.new(); one.push((c, c)); return r.halves(move one) }
         }
-        let end_cls = if j < pat.len() && pat[j] == 93u8 { j + 1u64 } else { j }
-        return (if neg { !hit } else { hit }, end_cls)
+        _ => {}
     }
-    let ok = if ci { ascii_lower(c) == ascii_lower(p) } else { c == p }
-    (ok, pi + 1u64)
+    r.part(.One, step(.Char, if r.any_case { lower(c) } else { c }))
 }
 
-/// Finds the end of a single atom starting at `pat[pi]` (without consuming a byte).
-priv fn skip_atom(pat: [u8], pi: u64) -> u64 {
-    if pi >= pat.len() { return pi }
-    let p = pat[pi]
-    if p == 92u8 && pi + 1u64 < pat.len() {
-        let e = pat[pi + 1u64]
-        if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 || e == 115u8 || e == 83u8 {
-            return pi + 2u64
-        }
-        return decode_esc_lit(pat, pi).1
+/// A name up to its `>`.
+fn Reader.name(mut r: Reader) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    while r.peek(0u64) != 62u32 {
+        let c = r.peek(0u64)
+        if c == NO_END || !(is_word(c) || c == 36u32) { return .None }
+        out.push_byte(c.to_u8())
+        r.at += 1u64
     }
-    if p == 91u8 {
-        let j = pi + 1u64
-        if j < pat.len() && pat[j] == 94u8 { j += 1u64 }
-        while j < pat.len() && pat[j] != 93u8 {
-            if pat[j] == 92u8 && j + 1u64 < pat.len() { j += 2u64 } else { j += 1u64 }
-        }
-        return if j < pat.len() { j + 1u64 } else { j }
-    }
-    pi + 1u64
+    r.at += 1u64
+    if out.len() == 0u64 { .None } else { .Some(out.to_str() ?? "") }
 }
 
-/// Finds the matching `)` for `(` at `pat[pi]`.
-priv fn find_close_paren(pat: [u8], pi: u64) -> u64 {
-    let depth: u32 = 0u32
-    let j = pi
-    while j < pat.len() {
-        let b = pat[j]
-        if b == 92u8 && j + 1u64 < pat.len() { j += 2u64; continue }
-        if b == 91u8 { j = skip_atom(pat, j); continue }
-        if b == 40u8 { depth += 1u32 }
-        else if b == 41u8 {
-            depth -= 1u32
-            if depth == 0u32 { return j }
-        }
-        j += 1u64
+/// `(…)`, whose `(` has been read.
+fn Reader.bracket(mut r: Reader) -> u32 {
+    let kind: Kind = .Group
+    let n = 0u32
+    if r.peek(0u64) == 63u32 {
+        let k = r.peek(1u64)
+        let m = r.peek(2u64)
+        r.at += 2u64
+        if k == 58u32 { kind = .Row }
+        else if k == 61u32 || k == 33u32 { kind = .Around; n = if k == 33u32 { 1u32 } else { 0u32 } }
+        else if k == 60u32 && (m == 61u32 || m == 33u32) { kind = .Around; n = 2u32 + if m == 33u32 { 1u32 } else { 0u32 }; r.at += 1u64 }
+        else if k == 60u32 {
+            let .Some(name) = r.name() else { r.fail("Invalid capture group name"); return 0u32 }
+            for x in r.names { if x.0 == name { r.fail("Duplicate capture group name"); return 0u32 } }
+            let at = r.groups + 1u32
+            r.names.push((name, at))
+        } else { r.fail("Invalid group"); return 0u32 }
     }
-    pat.len()
+    if kind == .Group { r.groups += 1u32; n = r.groups }
+    let inside = r.either()
+    if !r.error.is_empty() { return 0u32 }
+    if r.peek(0u64) != 41u32 { r.fail("Unterminated group"); return 0u32 }
+    r.at += 1u64
+    let p = r.part(kind, step(.Done, n))
+    r.parts[p.to_u64()].parts.push(inside)
+    p
 }
 
-/// Splits top-level alternation `a|b|c` inside `pat[a..b]` into `(start, end)` ranges.
-priv fn split_alts(pat: [u8], a: u64, b: u64) -> Vec<(u64, u64)> {
-    let out: Vec<(u64, u64)> = Vec.new()
-    let depth: u32 = 0u32
-    let cur = a
-    let i = a
-    while i < b {
+/// How many brackets catch something: `\3` means the third only when there are three.
+priv fn count_groups(pat: [u32]) -> u32 {
+    let n = 0u32
+    let inside = false
+    let i = 0u64
+    while i < pat.len() {
         let c = pat[i]
-        if c == 92u8 && i + 1u64 < b { i += 2u64; continue }
-        if c == 91u8 { i = skip_atom(pat, i); continue }
-        if c == 40u8 { depth += 1u32 }
-        else if c == 41u8 && depth > 0u32 { depth -= 1u32 }
-        else if c == 124u8 && depth == 0u32 {
-            out.push((cur, i))
-            cur = i + 1u64
+        if c == 92u32 { i += 2u64; continue }
+        if c == 91u32 { inside = true } else if c == 93u32 { inside = false }
+        else if c == 40u32 && !inside {
+            let k = if i + 1u64 < pat.len() { pat[i + 1u64] } else { 0u32 }
+            let m = if i + 3u64 < pat.len() { pat[i + 3u64] } else { 0u32 }
+            if k != 63u32 || (pat[std.num.min(i + 2u64, pat.len() - 1u64)] == 60u32 && m != 61u32 && m != 33u32) { n += 1u32 }
         }
         i += 1u64
     }
-    out.push((cur, b))
-    out
+    n
 }
 
-priv struct ContFrame {
-    pub pi: u64
-    pub p_end: u64
-    pub cap_idx: u64
-    pub cap_start: u64
+// ---- making the steps ----
+
+fn Program.put(mut p: Program, s: Step) -> u64 {
+    if p.code.len() >= MOST_CODE { if p.error.is_empty() { p.error = "Regular expression too large" }; return 0u64 }
+    p.code.push(s)
+    p.code.len() - 1u64
 }
 
-priv fn match_branch(
-    pat: [u8],
-    pi: u64,
-    p_end: u64,
-    txt: [u8],
-    ti: u64,
-    ci: bool,
-    mut caps: Vec<(u64, u64)>,
-    mut cont: Vec<ContFrame>,
-    depth: u32,
-) -> Option<u64> {
-    if depth > 256u32 { return .None }
-    if pi >= p_end {
-        if cont.len() == 0u64 { return .Some(ti) }
-        let frame = cont.pop() ?? ContFrame { pi: p_end, p_end: p_end, cap_idx: 0xFFFFFFFFu64, cap_start: 0u64 }
-        let prev_cap = (0u64, 0u64)
-        if frame.cap_idx != 0xFFFFFFFFu64 && frame.cap_idx < caps.len() {
-            prev_cap = caps[frame.cap_idx]
-            caps[frame.cap_idx] = (frame.cap_start, ti)
+fn Program.make(mut p: Program, parts: [Part], at: u32, back: bool) {
+    if !p.error.is_empty() { return }
+    let it = parts[at.to_u64()]
+    match it.kind {
+        .Nothing => {}
+        .One | .Place | .Same => { let s = it.step; s.back = back; let _ = p.put(s) }
+        .Row => {
+            let n = it.parts.len()
+            for i in 0..n { p.make(parts, it.parts[if back { n - 1u64 - i } else { i }], back) }
         }
-        let res = match_branch(pat, frame.pi, frame.p_end, txt, ti, ci, mut caps, mut cont, depth + 1u32)
-        if res is .Some(fin) {
-            cont.push(move frame)
-            return .Some(fin)
-        }
-        if frame.cap_idx != 0xFFFFFFFFu64 && frame.cap_idx < caps.len() {
-            caps[frame.cap_idx] = prev_cap
-        }
-        cont.push(move frame)
-        return .None
-    }
-
-    let ch = pat[pi]
-    // Start anchor ^
-    if ch == 94u8 {
-        if ti != 0u64 { return .None }
-        return match_branch(pat, pi + 1u64, p_end, txt, ti, ci, mut caps, mut cont, depth + 1u32)
-    }
-    // End anchor $
-    if ch == 36u8 && pi + 1u64 == p_end {
-        if ti != txt.len() { return .None }
-        return match_branch(pat, p_end, p_end, txt, ti, ci, mut caps, mut cont, depth + 1u32)
-    }
-    // Word boundary \b / \B
-    if ch == 92u8 && pi + 1u64 < p_end && (pat[pi + 1u64] == 98u8 || pat[pi + 1u64] == 66u8) {
-        let prev_w = ti > 0u64 && is_word(txt[ti - 1u64])
-        let cur_w = ti < txt.len() && is_word(txt[ti])
-        let at_b = prev_w != cur_w
-        let want_b = pat[pi + 1u64] == 98u8
-        if at_b != want_b { return .None }
-        return match_branch(pat, pi + 2u64, p_end, txt, ti, ci, mut caps, mut cont, depth + 1u32)
-    }
-
-    // Group `(...)`, `(?:...)`, `(?=...)`, `(?!...)`
-    if ch == 40u8 {
-        let close = find_close_paren(pat, pi)
-        let inner_start = pi + 1u64
-        let is_noncap = false
-        let is_pos_la = false
-        let is_neg_la = false
-        let body_start = inner_start
-        if inner_start + 1u64 < close && pat[inner_start] == 63u8 {
-            let k = pat[inner_start + 1u64]
-            if k == 58u8 { is_noncap = true; body_start = inner_start + 2u64 }
-            else if k == 61u8 { is_pos_la = true; is_noncap = true; body_start = inner_start + 2u64 }
-            else if k == 33u8 { is_neg_la = true; is_noncap = true; body_start = inner_start + 2u64 }
-        }
-        let after_paren = if close < p_end { close + 1u64 } else { p_end }
-        let alts = split_alts(pat, body_start, close)
-
-        if is_pos_la || is_neg_la {
-            let la_hit = false
-            for alt in alts {
-                let tmp_caps: Vec<(u64, u64)> = Vec.new()
-                let empty_cont: Vec<ContFrame> = Vec.new()
-                if match_branch(pat, alt.0, alt.1, txt, ti, ci, mut tmp_caps, mut empty_cont, depth + 1u32) is .Some(_) {
-                    la_hit = true
-                    break
-                }
+        .Either => {
+            let ends: Vec<u64> = Vec.new()
+            for i in 0..it.parts.len() {
+                if i + 1u64 == it.parts.len() { p.make(parts, it.parts[i], back); break }
+                let split = p.put(step(.Split, 0u32))
+                p.code[split].a = p.here()
+                p.make(parts, it.parts[i], back)
+                ends.push(p.put(step(.Jump, 0u32)))
+                p.code[split].b = p.here()
             }
-            if is_pos_la && !la_hit { return .None }
-            if is_neg_la && la_hit { return .None }
-            return match_branch(pat, after_paren, p_end, txt, ti, ci, mut caps, mut cont, depth + 1u32)
+            for e in ends { p.code[e].a = p.here() }
         }
+        .Group => {
+            let n = it.step.a * 2u32
+            let _ = p.put(step(.Save, if back { n + 1u32 } else { n }))
+            p.make(parts, it.parts[0u64], back)
+            let _ = p.put(step(.Save, if back { n } else { n + 1u32 }))
+        }
+        .Around => {
+            let look = p.put(Step { op: .Look, a: 0u32, b: it.step.a & 1u32, back: false })
+            p.make(parts, it.parts[0u64], it.step.a >= 2u32)
+            let _ = p.put(step(.Done, 0u32))
+            p.code[look].a = p.here()
+        }
+        .Times => p.make_times(parts, it, back)
+    }
+}
 
-        let q = parse_quant(pat, after_paren, p_end)
-        let min_c = q.1
-        let max_c = q.2
-        let lazy = q.3
-        let next_pi = q.4
+fn Program.here(p: Program) -> u32 { p.code.len().to_u32() }
 
-        let cap_idx: u64 = if is_noncap { 0xFFFFFFFFu64 } else { caps.len() }
-        if !is_noncap { caps.push((0u64, 0u64)) }
+fn Program.make_times(mut p: Program, parts: [Part], it: Part, back: bool) {
+    let what = it.parts[0u64]
+    if parts[what.to_u64()].kind == .One && !it.lazy && !back {
+        let _ = p.put(Step { op: .Run, a: it.least, b: it.most, back: false })
+        p.make(parts, what, back)
+        return
+    }
+    let clears = it.to_group >= it.from_group
+    for _k in 0u32..it.least {
+        if clears { let _ = p.put(Step { op: .Clear, a: it.from_group * 2u32, b: it.to_group * 2u32 + 2u32, back: false }) }
+        p.make(parts, what, back)
+        if !p.error.is_empty() { return }
+    }
+    let more = if it.most == NO_END { 1u32 } else { it.most - it.least }
+    let splits: Vec<u64> = Vec.new()
+    let mark = p.slots
+    p.slots += 1u32
+    for _k in 0u32..more {
+        let split = p.put(step(.Split, 0u32))
+        splits.push(split)
+        let inside = p.here()
+        if it.lazy { p.code[split].b = inside } else { p.code[split].a = inside }
+        let _ = p.put(step(.Mark, mark))
+        if clears { let _ = p.put(Step { op: .Clear, a: it.from_group * 2u32, b: it.to_group * 2u32 + 2u32, back: false }) }
+        p.make(parts, what, back)
+        let _ = p.put(step(.Moved, mark))
+        if it.most == NO_END { let _ = p.put(step(.Jump, split.to_u32())) }
+        if !p.error.is_empty() { return }
+    }
+    for s in splits { if it.lazy { p.code[s].a = p.here() } else { p.code[s].b = p.here() } }
+}
 
-        if min_c == 1u64 && max_c == 1u64 {
-            cont.push(ContFrame { pi: next_pi, p_end: p_end, cap_idx: cap_idx, cap_start: ti })
-            for alt in alts {
-                if match_branch(pat, alt.0, alt.1, txt, ti, ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                    let _ = try cont.pop()
-                    return .Some(fin)
-                }
+priv fn letters(s: str) -> (Vec<u32>, Vec<u32>) {
+    let b: [u8] = s
+    let out: Vec<u32> = Vec.with_capacity(b.len())
+    let plain = true
+    for x in b { if x >= 128u8 { plain = false; break }; out.push(x.to_u32()) }
+    // Where each begins; of plain text that is known without a list
+    let places: Vec<u32> = Vec.new()
+    if plain { return (out, places) }
+    out.clear()
+    let at = 0u64
+    while at < b.len() {
+        places.push(at.to_u32())
+        let (c, next) = osmund_shell.font.decode_utf8_at(s, at)
+        out.push(c)
+        at = std.num.max(next, at + 1u64)
+    }
+    places.push(b.len().to_u32())
+    (out, places)
+}
+
+pub fn compile(pattern: str, flags: str) -> Program {
+    let p = Program {
+        error: "", code: Vec.new(), sets: Vec.new(), groups: 0u32, slots: 0u32, names: Vec.new()
+        any_case: flags.contains("i"), many_lines: flags.contains("m"), dot_all: flags.contains("s"), sticky: flags.contains("y")
+    }
+    let seen = ""
+    for i in 0..flags.len() {
+        let f = flags[flags.floor_char_boundary(i)..flags.floor_char_boundary(i + 1u64)]
+        if f.is_empty() || !"dgimsuvy".contains(f) || seen.contains(f) { p.error = "Invalid flags supplied to RegExp constructor '$flags'"; return p }
+        seen.push(f)
+    }
+    let (pat, _places) = letters(pattern)
+    let all = count_groups(pat)
+    let r = Reader {
+        pat: move pat, at: 0u64, parts: Vec.new(), sets: Vec.new(), error: "", groups: 0u32, all_groups: all, names: Vec.new(), named: Vec.new()
+        depth: 0u32, any_case: p.any_case, unicode: flags.contains("u") || flags.contains("v")
+    }
+    let top = r.either()
+    if r.error.is_empty() && r.at < r.pat.len() { r.fail("Unmatched ')'") }
+    for (name, at) in r.named {
+        let n = 0u32
+        for x in r.names { if x.0 == name { n = x.1 } }
+        if n == 0u32 && r.error.is_empty() { r.error = "Invalid named reference" }
+        r.parts[at.to_u64()].step.a = n
+    }
+    if !r.error.is_empty() { p.error = "Invalid regular expression: /$pattern/: ${r.error}"; return p }
+    p.groups = r.groups
+    p.slots = (r.groups + 1u32) * 2u32
+    p.sets = std.mem.replace(mut r.sets, Vec.new())
+    p.names = std.mem.replace(mut r.names, Vec.new())
+    p.make(r.parts, top, false)
+    let _ = p.put(step(.Done, 0u32))
+    if !p.error.is_empty() { p.error = "Invalid regular expression: /$pattern/: ${p.error}"; p.code.clear() }
+    p
+}
+
+// ---- following the steps ----
+
+@derive(Copy, Eq)
+priv enum Return { There, Slot, Fewer }
+
+/// There: go on at `pc` from `pos`. Slot: slot `pc` was `pos`. Fewer: one less of a run, down to `least`.
+@derive(Copy)
+priv struct Back {
+    pub kind: Return
+    pub pc: u32
+    pub pos: u32
+    pub least: u32
+}
+
+priv struct Walk {
+    pub slots: Vec<u32>
+    pub back: Vec<Back>
+    pub steps: u64
+    pub gave_up: bool
+}
+
+fn Walk.set(mut w: Walk, slot: u32, v: u32) {
+    w.back.push(Back { kind: .Slot, pc: slot, pos: w.slots[slot.to_u64()], least: 0u32 })
+    w.slots[slot.to_u64()] = v
+}
+
+@inline
+fn Program.is_one(p: Program, s: Step, c: u32) -> bool {
+    match s.op {
+        .Char => c == s.a || (p.any_case && lower(c) == s.a)
+        .Any => p.dot_all || !is_line_end(c)
+        _ => if c < 128u32 { p.sets[s.a.to_u64()].low[c.to_u64()] } else { p.sets[s.a.to_u64()].test(c, p.any_case) }
+    }
+}
+
+/// Follows the steps from `pc`. Where it ended, if it did.
+fn Program.follow(p: Program, mut w: Walk, text: [u32], from_pc: u32, from: u32) -> Option<u32> {
+    let base = w.back.len()
+    let pc = from_pc
+    let pos = from
+    let len = text.len().to_u32()
+    while true {
+        w.steps += 1u64
+        if w.steps > MOST_STEPS || w.back.len() > MOST_BACK { w.gave_up = true; return .None }
+        let s = p.code[pc.to_u64()]
+        let ok = true
+        match s.op {
+            .Char | .Any | .Set => {
+                if s.back { ok = pos > 0u32 && p.is_one(s, text[pos.to_u64() - 1u64]); if ok { pos -= 1u32 } }
+                else { ok = pos < len && p.is_one(s, text[pos.to_u64()]); if ok { pos += 1u32 } }
+                pc += 1u32
             }
-            let _ = try cont.pop()
-            if !is_noncap { let _ = try caps.pop() }
-            return .None
-        }
-        if min_c == 0u64 && max_c == 1u64 {
-            if !lazy {
-                cont.push(ContFrame { pi: next_pi, p_end: p_end, cap_idx: cap_idx, cap_start: ti })
-                for alt in alts {
-                    if match_branch(pat, alt.0, alt.1, txt, ti, ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                        let _ = try cont.pop()
-                        return .Some(fin)
+            .Run => {
+                let one = p.code[pc.to_u64() + 1u64]
+                let end = pos
+                while end < len && end - pos < s.b && p.is_one(one, text[end.to_u64()]) { end += 1u32 }
+                w.steps += ((end - pos) / 8u32).to_u64()
+                ok = end - pos >= s.a
+                pc += 2u32
+                if ok && end - pos > s.a { w.back.push(Back { kind: .Fewer, pc: pc, pos: end, least: pos + s.a }) }
+                pos = end
+            }
+            .Split => { w.back.push(Back { kind: .There, pc: s.b, pos: pos, least: 0u32 }); pc = s.a }
+            .Jump => { pc = s.a }
+            .Save | .Mark => { w.set(s.a, pos); pc += 1u32 }
+            .Moved => { ok = w.slots[s.a.to_u64()] != pos; pc += 1u32 }
+            .Clear => { for k in s.a..s.b { if w.slots[k.to_u64()] != UNSET { w.set(k, UNSET) } }; pc += 1u32 }
+            .LineStart => { ok = pos == 0u32 || (p.many_lines && is_line_end(text[pos.to_u64() - 1u64])); pc += 1u32 }
+            .LineEnd => { ok = pos == len || (p.many_lines && is_line_end(text[pos.to_u64()])); pc += 1u32 }
+            .Edge | .NoEdge => {
+                let before = pos > 0u32 && is_word(text[pos.to_u64() - 1u64])
+                let after = pos < len && is_word(text[pos.to_u64()])
+                ok = (before != after) == (s.op == .Edge)
+                pc += 1u32
+            }
+            .Again => {
+                let a = w.slots[(s.a * 2u32).to_u64()]
+                let b = w.slots[(s.a * 2u32 + 1u32).to_u64()]
+                pc += 1u32
+                if a != UNSET && b != UNSET && b >= a {
+                    let n = b - a
+                    ok = if s.back { pos >= n } else { len - pos >= n }
+                    let start = if s.back && ok { pos - n } else { pos }
+                    let k = 0u32
+                    while ok && k < n {
+                        let x = text[(a + k).to_u64()]
+                        let y = text[(start + k).to_u64()]
+                        ok = x == y || (p.any_case && lower(x) == lower(y))
+                        k += 1u32
                     }
+                    w.steps += n.to_u64()
+                    if ok { pos = if s.back { start } else { pos + n } }
                 }
-                let _ = try cont.pop()
             }
-            if !is_noncap { caps[cap_idx] = (0u64, 0u64) }
-            if match_branch(pat, next_pi, p_end, txt, ti, ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                return .Some(fin)
-            }
-            if lazy {
-                cont.push(ContFrame { pi: next_pi, p_end: p_end, cap_idx: cap_idx, cap_start: ti })
-                for alt in alts {
-                    if match_branch(pat, alt.0, alt.1, txt, ti, ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                        let _ = try cont.pop()
-                        return .Some(fin)
-                    }
+            .Look => {
+                let kept = w.back.len()
+                let hit = p.follow(mut w, text, pc + 1u32, pos) is .Some(_)
+                if w.gave_up { return .None }
+                let not = s.b == 1u32
+                if hit {
+                    // It is done with: no going back into it. What its brackets caught can still be undone
+                    let to = kept
+                    for i in kept..w.back.len() { if w.back[i].kind == .Slot { w.back[to] = w.back[i]; to += 1u64 } }
+                    w.back.truncate(to)
                 }
-                let _ = try cont.pop()
+                ok = hit != not
+                pc = s.a
             }
-            if !is_noncap { let _ = try caps.pop() }
-            return .None
+            .Done => { return .Some(pos) }
         }
-
-        // Repeated group (`*`, `+`, `{m,n}`)
-        let positions: Vec<u64> = Vec.new()
-        positions.push(ti)
-        let cur = ti
-        let reps: u64 = 0u64
-        while reps < max_c && reps < 128u64 {
-            let advanced = false
-            for alt in alts {
-                let empty_cont: Vec<ContFrame> = Vec.new()
-                if match_branch(pat, alt.0, alt.1, txt, cur, ci, mut caps, mut empty_cont, depth + 1u32) is .Some(end1) {
-                    if !is_noncap { caps[cap_idx] = (cur, end1) }
-                    positions.push(end1)
-                    reps += 1u64
-                    if end1 > cur { cur = end1; advanced = true }
-                    break
-                }
-            }
-            if !advanced { break }
-        }
-        if reps < min_c {
-            if !is_noncap { let _ = try caps.pop() }
-            return .None
-        }
-        if lazy {
-            let k = min_c
-            while k < positions.len() {
-                if match_branch(pat, next_pi, p_end, txt, positions[k], ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                    return .Some(fin)
-                }
-                k += 1u64
-            }
-        } else {
-            let k = positions.len()
-            while k > min_c {
-                k -= 1u64
-                if match_branch(pat, next_pi, p_end, txt, positions[k], ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                    return .Some(fin)
+        if ok { continue }
+        // Back to the last place with another way
+        let found = false
+        while !found && w.back.len() > base {
+            let last = w.back.len() - 1u64
+            let b = w.back[last]
+            match b.kind {
+                .Slot => { w.slots[b.pc.to_u64()] = b.pos; w.back.truncate(last) }
+                .There => { pc = b.pc; pos = b.pos; w.back.truncate(last); found = true }
+                .Fewer => {
+                    pc = b.pc
+                    pos = b.pos - 1u32
+                    if pos > b.least { w.back[last].pos = pos } else { w.back.truncate(last) }
+                    found = true
                 }
             }
         }
-        if !is_noncap { let _ = try caps.pop() }
-        return .None
-    }
-
-    // Single atom + optional quantifier (*, +, ?, {m,n}, *?, +?, ??, {m,n}?)
-    let atom_end = skip_atom(pat, pi)
-    let q = parse_quant(pat, atom_end, p_end)
-    let has_q = q.0
-    let min_cnt = q.1
-    let max_limit = q.2
-    let lazy = q.3
-    let next_pi = q.4
-
-    if !has_q {
-        if ti >= txt.len() { return .None }
-        let res = match_atom_byte(pat, pi, txt[ti], ci)
-        if !res.0 { return .None }
-        return match_branch(pat, next_pi, p_end, txt, ti + 1u64, ci, mut caps, mut cont, depth + 1u32)
-    }
-
-    let max_cnt: u64 = 0u64
-    while max_cnt < max_limit && ti + max_cnt < txt.len() && match_atom_byte(pat, pi, txt[ti + max_cnt], ci).0 {
-        max_cnt += 1u64
-    }
-    if max_cnt < min_cnt { return .None }
-
-    if lazy {
-        let cnt = min_cnt
-        while cnt <= max_cnt {
-            if match_branch(pat, next_pi, p_end, txt, ti + cnt, ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                return .Some(fin)
-            }
-            cnt += 1u64
-        }
-    } else {
-        let cnt = max_cnt
-        while true {
-            if match_branch(pat, next_pi, p_end, txt, ti + cnt, ci, mut caps, mut cont, depth + 1u32) is .Some(fin) {
-                return .Some(fin)
-            }
-            if cnt == min_cnt { break }
-            cnt -= 1u64
-        }
+        if !found { return .None }
     }
     .None
 }
 
-pub fn regex_find_from(pattern: str, flags: str, text: str, start_from: u64) -> MatchSpan {
-    find_match_from(pattern, flags, text, start_from)
-}
-
-priv fn find_match_from(pattern: str, flags: str, text: str, start_from: u64) -> MatchSpan {
-    let pat: [u8] = pattern
-    let txt: [u8] = text
-    let ci = flags.contains("i")
-    let alts = split_alts(pat, 0u64, pat.len())
-    let anchored_start = pat.len() > 0u64 && pat[0u64] == 94u8 && alts.len() == 1u64
-
-    let pos = start_from
-    while pos <= txt.len() {
-        for alt in alts {
-            let caps: Vec<(u64, u64)> = Vec.new()
-            let cont: Vec<ContFrame> = Vec.new()
-            if match_branch(pat, alt.0, alt.1, txt, pos, ci, mut caps, mut cont, 0u32) is .Some(end_pos) {
-                let groups: Vec<str> = Vec.with_capacity(caps.len() + 1u64)
-                groups.push(text[pos..end_pos].clone())
-                for c in caps {
-                    if c.1 >= c.0 && c.1 <= text.len() {
-                        groups.push(text[c.0..c.1].clone())
-                    } else {
-                        groups.push("")
-                    }
-                }
-                return MatchSpan { matched: true, start: pos, end: end_pos, groups: move groups }
-            }
+/// Up to `most` matches from byte `from` on, each behind the one before.
+pub fn Program.find(p: Program, text: str, from: u64, most: u64) -> Found {
+    let out = Found { list: Vec.new(), gave_up: false }
+    if p.code.len() == 0u64 || most == 0u64 || text.len() > 0x7FFF_FFFFu64 { return out }
+    let (all, places) = letters(text)
+    let plain = places.len() == 0u64
+    let pos = from
+    if !plain { pos = 0u64; while pos < all.len() && places[pos].to_u64() < from { pos += 1u64 } }
+    let w = Walk { slots: Vec.filled(p.slots.to_u64(), UNSET), back: Vec.new(), steps: 0u64, gave_up: false }
+    let first = p.code[0u64]
+    while pos <= all.len() {
+        if first.op == .Char && !p.any_case && !p.sticky {
+            while pos < all.len() && all[pos] != first.a { pos += 1u64 }
+            if pos >= all.len() { return out }
         }
-        if anchored_start { break }
-        pos += 1u64
+        for i in 0..w.slots.len() { w.slots[i] = UNSET }
+        w.back.clear()
+        let end = p.follow(mut w, all, 0u32, pos.to_u32())
+        if w.gave_up { out.gave_up = true; return out }
+        let .Some(to) = end else {
+            if p.sticky || (first.op == .LineStart && !p.many_lines) { return out }
+            pos += 1u64
+            continue
+        }
+        w.slots[0u64] = pos.to_u32()
+        w.slots[1u64] = to
+        let groups: Vec<Option<str>> = Vec.with_capacity(p.groups.to_u64() + 1u64)
+        for g in 0..(p.groups.to_u64() + 1u64) {
+            let a = w.slots[g * 2u64]
+            let b = w.slots[g * 2u64 + 1u64]
+            if a == UNSET || b == UNSET || b < a { groups.push(.None); continue }
+            groups.push(.Some(text[byte_of(places, a)..byte_of(places, b)].clone()))
+        }
+        out.list.push(MatchSpan { matched: true, start: byte_of(places, pos.to_u32()), end: byte_of(places, to), groups: move groups })
+        if out.list.len() >= most { return out }
+        pos = if to.to_u64() > pos { to.to_u64() } else { pos + 1u64 }
     }
-    MatchSpan { matched: false, start: 0u64, end: 0u64, groups: Vec.new() }
+    out
 }
 
-pub fn regex_test(pattern: str, flags: str, text: str) -> bool {
-    find_match_from(pattern, flags, text, 0u64).matched
-}
+priv fn byte_of(places: [u32], at: u32) -> u64 { if places.len() == 0u64 { at.to_u64() } else { places[at.to_u64()].to_u64() } }
 
-pub fn regex_match(pattern: str, flags: str, text: str) -> Option<Vec<str>> {
-    if flags.contains("g") {
-        let all: Vec<str> = Vec.new()
-        let pos: u64 = 0u64
-        while pos <= text.len() {
-            let m = find_match_from(pattern, flags, text, pos)
-            if !m.matched { break }
-            if m.groups.len() > 0u64 { all.push(m.groups[0u64].clone()) }
-            pos = if m.end > pos { m.end } else { pos + 1u64 }
-        }
-        if all.len() == 0u64 { return .None }
-        return .Some(move all)
-    }
-    let m = find_match_from(pattern, flags, text, 0u64)
-    if !m.matched { return .None }
-    .Some(move m.groups)
-}
-
-priv fn expand_replacement(rep: str, groups: [str]) -> str {
-    if !rep.contains("$") { return rep.clone() }
-    let bytes: [u8] = rep
-    let out = std.bytes.Bytes.with_capacity(rep.len() + 16u64)
-    let i: u64 = 0u64
-    while i < bytes.len() {
-        if bytes[i] == 36u8 && i + 1u64 < bytes.len() {
-            let nxt = bytes[i + 1u64]
-            if nxt == 38u8 && groups.len() > 0u64 { // $&
-                out.push_str(groups[0u64])
-                i += 2u64
-                continue
+/// `with` for one match in `text`: `$&` is the match, `$1` the first bracket, `$<name>` one with a name.
+pub fn Program.fill_in(p: Program, with: str, text: str, m: MatchSpan) -> str {
+    if !with.contains("$") { return with.clone() }
+    let b: [u8] = with
+    let out = std.bytes.Bytes.with_capacity(with.len() + 16u64)
+    let i = 0u64
+    while i < b.len() {
+        let next = if b[i] == 36u8 && i + 1u64 < b.len() { b[i + 1u64] } else { 0u8 }
+        if next == 36u8 { out.push_byte(36u8); i += 2u64; continue }
+        if next == 38u8 { out.push_str(text[m.start..m.end]); i += 2u64; continue }
+        if next == 96u8 { out.push_str(text[0u64..m.start]); i += 2u64; continue }
+        if next == 39u8 { out.push_str(text[m.end..text.len()]); i += 2u64; continue }
+        let which = 0u64
+        let used = 0u64
+        if next >= 48u8 && next <= 57u8 {
+            which = (next - 48u8).to_u64()
+            used = 2u64
+            if i + 2u64 < b.len() && b[i + 2u64] >= 48u8 && b[i + 2u64] <= 57u8 {
+                let two = which * 10u64 + (b[i + 2u64] - 48u8).to_u64()
+                if two >= 1u64 && two < m.groups.len() { which = two; used = 3u64 }
             }
-            if nxt >= 49u8 && nxt <= 57u8 { // $1..$9
-                let g = (nxt - 48u8).to_u64()
-                if g < groups.len() { out.push_str(groups[g]) }
-                i += 2u64
-                continue
+        } else if next == 60u8 && p.names.len() > 0u64 {
+            let end = i + 2u64
+            while end < b.len() && b[end] != 62u8 { end += 1u64 }
+            if end < b.len() {
+                let found = false
+                for x in p.names { if x.0 == with[(i + 2u64)..end] { which = x.1.to_u64(); found = true } }
+                if !found { i = end + 1u64; continue }
+                used = end + 1u64 - i
             }
         }
-        out.push_byte(bytes[i])
+        if which > 0u64 && which < m.groups.len() {
+            if m.groups[which] is .Some(g) { out.push_str(g) }
+            i += used
+            continue
+        }
+        out.push_byte(b[i])
         i += 1u64
     }
-    out.to_str() ?? rep.clone()
+    out.to_str() ?? with.clone()
 }
 
-pub fn regex_replace(pattern: str, flags: str, text: str, replacement: str) -> str {
-    let global = flags.contains("g")
-    let out = std.bytes.Bytes.with_capacity(text.len() + 16u64)
-    let pos: u64 = 0u64
-    let guard: u32 = 0u32
-    while pos <= text.len() && guard < 1024u32 {
-        guard += 1u32
-        let m = find_match_from(pattern, flags, text, pos)
-        if !m.matched {
-            out.push_str(text[pos..text.len()])
-            break
-        }
-        if m.start > pos {
-            out.push_str(text[pos..m.start])
-        }
-        out.push_str(expand_replacement(replacement, m.groups))
-        if !global {
-            out.push_str(text[m.end..text.len()])
-            break
-        }
-        if m.end == pos {
-            if pos < text.len() {
-                let tb: [u8] = text
-                out.push_byte(tb[pos])
-            }
-            pos += 1u64
-        } else {
-            pos = m.end
-        }
+/// `text` with each match in `list` as its text in `by`.
+pub fn put_in(text: str, list: [MatchSpan], by: [str]) -> str {
+    let out = ""
+    let at = 0u64
+    for i in 0..list.len() {
+        out.push(text[at..list[i].start])
+        out.push(by[i])
+        at = list[i].end
     }
-    out.to_str() ?? text.clone()
+    out.push(text[at..text.len()])
+    out
 }
 
-test "regex engine handles all real OSmund QML patterns (timezone, digits, file://, global replace)" {
-    // TopBar.qml battery digit check
-    assert regex_test("^\\d+$", "", "98")
-    assert !regex_test("^\\d+$", "", "98%")
-
-    // TopBar.qml world clock offset capture groups
-    let m = regex_match("^([+-])(\\d\\d)(\\d\\d)$", "", "+0530")
-    assert m is .Some(_)
-    if m is .Some(gs) {
-        assert gs.len() == 4u64
-        assert gs[0u64] == "+0530"
-        assert gs[1u64] == "+"
-        assert gs[2u64] == "05"
-        assert gs[3u64] == "30"
+priv fn all_of(pattern: str, flags: str, text: str) -> str {
+    let p = compile(pattern, flags)
+    if !p.error.is_empty() { return "error" }
+    let f = p.find(text, 0u64, if flags.contains("g") { 1000u64 } else { 1u64 })
+    if f.gave_up { return "gave up" }
+    let out = ""
+    for m in f.list {
+        for g in 0..m.groups.len() { out.push(if g == 0u64 { "[" } else { "," }); if m.groups[g] is .Some(t) { out.push(t) } else { out.push("-") } }
+        out.push("]")
     }
+    out
+}
 
-    // spacedock/shell.qml file:// strip & TopBar.qml underscore replace
-    assert regex_replace("^file:\\/\\/", "", "file:///usr/share/obuntu", "") == "/usr/share/obuntu"
-    assert regex_replace("_", "g", "America/New_York_City", " ") == "America/New York City"
-    assert regex_replace(" · lock off$", "", "firefox · lock off", "") == "firefox"
-    assert regex_test("hello|world", "i", "say WORLD now")
+test "patterns find whole characters" {
+    for (pattern, flags, text, want) in [
+        (".", "g", "né😀", "[n][é][😀]"), ("[^a-z]", "g", "né", "[é]"), ("\\W", "", "é", "[é]"), ("[é-ü]+", "", "aéü", "[éü]"), ("É", "i", "né", "[é]"), ("[À-Ý]", "i", "é", "[é]")
+        ("[\\u0300-\\u036f]", "g", "e\u{301}x", "[\u{301}]"), ("[\\uD83C-\\uDBFF][\\uDC00-\\uDFFF]", "g", "a😀b", "[😀]"), ("\\uD83D\\uDE00", "", "a😀", "[😀]"), ("x*", "g", "éx", "[][x][]"), ("я", "i", "Я", "[Я]")
+    ] { std.test.assert_eq("/$pattern/$flags on $text", all_of(pattern, flags, text), want) }
+}
+
+test "patterns do what JavaScript's do" {
+    for (pattern, flags, text, want) in [
+        ("^([+-])(\\d\\d)(\\d\\d)$", "", "+0530", "[+0530,+,05,30]"), ("(a*)*b", "", "aab", "[aab,aa]"), ("(a|ab)(c|bcd)(d*)", "", "abcd", "[abcd,a,bcd,]")
+        ("(z)((a+)?(b+)?(c))*", "", "zaacbbbcac", "[zaacbbbcac,z,ac,a,-,c]"), ("(?=(a+))a*b\\1", "", "baaabac", "[aba,a]"), ("(.*?)a(?!(a+)b\\2c)\\2(.*)", "", "baaabaac", "[baaabaac,ba,-,abaac]")
+        ("(?<=\\$)\\d+", "", "a5 $42", "[42]"), ("(?<!\\$)\\b\\d+", "", "$42 7", "[7]"), ("(?<y>\\d{4})-\\k<y>", "", "2026-2026", "[2026-2026,2026]"), ("a{2,3}?", "", "aaaa", "[aa]"), ("^b", "gm", "a\nb\nb", "[b][b]")
+        ("[\\]a-]+", "", "x]-a", "[]-a]"), ("a{,2}", "", "a{,2}", "[a{,2}]"), ("(?:)", "", "x", "[]"), ("(", "", "x", "error"), ("a**", "", "x", "error"), ("[b-a]", "", "x", "error"), (")", "", "x", "error")
+    ] { std.test.assert_eq("/$pattern/$flags on $text", all_of(pattern, flags, text), want) }
+}
+
+test "no pattern and no text stops the shell" {
+    assert all_of("(a+)+$", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!") == "gave up"
+    assert all_of("((a{1000}){1000}){1000}", "", "a") == "error"
+    let deep = ""
+    for _i in 0..5000 { deep.push("(") }
+    assert all_of(deep, "", "a") == "error"
+    let long = ""
+    for _i in 0..20000 { long.push("é ") }
+    assert compile("(?:é| )*", "").find(long, 0u64, 1u64).list[0u64].end == long.len()
+    // Pieces of patterns put together at random, on text with every width of character
+    let bits = ["(", ")", "[", "]", "^", "$", "|", "*", "+", "?", "{2}", "{1,}", "\\", "\\1", "\\k<a>", "(?<a>", "(?=", "(?<!", "(?:", "é", "😀", "a", "-", ".", "\\w", "\\b", "\\u00e9", "\\uD83D", "\\uDE00", "[^", "\\S", "\\x", ","]
+    let seed = 7u64
+    for _round in 0..4000 {
+        let pattern = ""
+        for _k in 0..9 { seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64); pattern.push(bits[(seed >> 33u64) % bits.len()]) }
+        for flags in ["", "giu"] { let _ = all_of(pattern, flags, "aé😀-é ñ\u{301}a\n€") }
+    }
 }

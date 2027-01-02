@@ -1766,7 +1766,8 @@ pub fn Engine.get_prop(mut e: Engine, node_id: u32, name: str) -> osmund_shell.v
 // =========================================================================
 
 priv fn dir_of(path: str) -> str {
-    std.path.parent(path) ?? "."
+    let norm = path.replace("\\", "/")
+    std.path.parent(norm) ?? "."
 }
 
 pub fn Engine.load_document(mut e: Engine, path: str) -> u32 needs { std.sys.Fs } {
@@ -9977,4 +9978,10 @@ test "TextInput copy, cut, and paste work and password fields never leak real ch
     let _ = eng.invoke_method(pw, "selectAll", none)
     let _ = eng.invoke_method(pw, "copy", none)
     std.test.assert_eq("password not copied", eng.clipboard_text, "Hello")
+}
+
+test "dir_of handles Windows backslash paths cleanly for sibling qs.* imports" {
+    assert dir_of("C:\\Users\\Jordan\\AppData\\Local\\OSmund\\quickshell\\shell.qml") == "C:/Users/Jordan/AppData/Local/OSmund/quickshell"
+    assert dir_of("C:/Users/Jordan/AppData/Local/OSmund/quickshell/shell.qml") == "C:/Users/Jordan/AppData/Local/OSmund/quickshell"
+    assert dir_of("/usr/share/osmund/quickshell/shell.qml") == "/usr/share/osmund/quickshell"
 }

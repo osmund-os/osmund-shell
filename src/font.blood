@@ -27,6 +27,8 @@ pub struct FontEngine {
     priv named: Vec<NamedFace>
     /// The first one in `named` that still has to be found
     priv found: u64
+    /// Optional per-user Windows fonts directory (`%LOCALAPPDATA%\Microsoft\Windows\Fonts`)
+    pub user_fonts_dir: str
     priv letters: Map<u64, osmund_shell.opentype.Drawn>
 }
 
@@ -56,6 +58,7 @@ pub fn FontEngine.new() -> FontEngine {
         faces: Vec.new()
         named: Vec.new()
         found: 0u64
+        user_fonts_dir: ""
         letters: Map.new()
     }
 }
@@ -177,28 +180,42 @@ priv fn read_face(path: str) -> Option<osmund_shell.opentype.Face> needs { std.s
     if move data is .Some(d) { osmund_shell.opentype.Face.open(move d) } else { .None }
 }
 
+priv fn read_win_font(user_dir: str, filenames: [str]) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs } {
+    for name in filenames {
+        if !user_dir.is_empty() {
+            if read_face(std.path.join(user_dir, name)) is .Some(f) { return .Some(move f) }
+        }
+        if read_face("C:\\Windows\\Fonts\\${name}") is .Some(f) { return .Some(move f) }
+    }
+    .None
+}
+
 /// The font the system uses for a name.
-priv fn match_face(pattern: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs, std.sys.Process } {
+priv fn match_face(pattern: str, user_dir: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs, std.sys.Process } {
     if std.os.windows() {
         if pattern.starts_with(ICON_FAMILY) {
-            for p in ["C:\\Windows\\Fonts\\SymbolsNerdFontMono-Regular.ttf", "C:\\Windows\\Fonts\\seguisym.ttf"] {
-                if read_face(p) is .Some(f) { return .Some(move f) }
-            }
-            return .None
+            return read_win_font(user_dir, [
+                "SymbolsNerdFontMono-Regular.ttf",
+                "SymbolsNerdFont-Regular.ttf",
+                "JetBrainsMonoNerdFontMono-Regular.ttf",
+                "JetBrainsMonoNerdFont-Regular.ttf",
+                "seguisym.ttf",
+            ])
         }
         if pattern.starts_with(EMOJI_FAMILY) {
-            return read_face("C:\\Windows\\Fonts\\seguiemj.ttf")
+            return read_win_font(user_dir, ["seguiemj.ttf"])
         }
         if pattern.starts_with(SYMBOL_FAMILY) {
-            for p in ["C:\\Windows\\Fonts\\seguisym.ttf", "C:\\Windows\\Fonts\\seguiemj.ttf"] {
-                if read_face(p) is .Some(f) { return .Some(move f) }
-            }
-            return .None
+            return read_win_font(user_dir, ["seguisym.ttf", "SymbolsNerdFontMono-Regular.ttf", "seguiemj.ttf"])
         }
         if is_mono_family(pattern) {
-            return read_face("C:\\Windows\\Fonts\\consola.ttf")
+            return read_win_font(user_dir, [
+                "JetBrainsMonoNerdFontMono-Regular.ttf",
+                "JetBrainsMono-Regular.ttf",
+                "consola.ttf",
+            ])
         }
-        return read_face("C:\\Windows\\Fonts\\segoeui.ttf")
+        return read_win_font(user_dir, ["Inter-Regular.ttf", "segoeui.ttf"])
     }
     let cmd = std.sys.command("fc-match")
     cmd.args.push("-f")
@@ -225,14 +242,14 @@ pub fn FontEngine.find_faces(mut fe: FontEngine) -> bool needs { std.sys.Fs, std
                 read_face("/usr/share/fonts/${FACE_FILES[own]}")
             }
             // Where that isn't installed, the system says what stands in for it
-            fe.faces[own] = if face is .Some(_) { move face } else { match_face(OWN_NAMES[own]) }
+            fe.faces[own] = if face is .Some(_) { move face } else { match_face(OWN_NAMES[own], fe.user_fonts_dir) }
             continue
         }
         let face = if fe.named[i].family == EMOJI_FAMILY && !std.os.windows() {
             let direct = read_face("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf")
-            if direct is .Some(_) { move direct } else { match_face(EMOJI_FAMILY) }
+            if direct is .Some(_) { move direct } else { match_face(EMOJI_FAMILY, fe.user_fonts_dir) }
         } else {
-            match_face("${fe.named[i].family}:${weights[fe.named[i].step]}")
+            match_face("${fe.named[i].family}:${weights[fe.named[i].step]}", fe.user_fonts_dir)
         }
         if face is .Some(_) {
             let spare = if fe.named[i].family == ICON_FAMILY { ICONS }

@@ -230,11 +230,12 @@ jobs:
           "$binDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           & "$binDir\blood.exe" --version
 
-      - name: Typecheck and build Windows release binary
+      - name: Typecheck, test, and build Windows release binary
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
           blood check
+          blood test
           blood build --release --opt 3 -o build/osmund-shell.exe
           .\build\osmund-shell.exe --version
           $qml = "$env:RUNNER_TEMP\smoke.qml"

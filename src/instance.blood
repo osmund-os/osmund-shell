@@ -12,13 +12,18 @@ priv fn hash_str(s: str) -> str {
     "$h"
 }
 
-/// The last part of a path.
+/// The last part of a path (handles both POSIX `/` and Windows `\`).
 pub fn leaf(path: str) -> str {
-    let parts = path.split("/")
+    let norm = path.replace("\\", "/")
+    let parts = norm.split("/")
     parts[parts.len() - 1u64].clone()
 }
 
 pub fn runtime_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("TEMP") ?? "."
+        return std.path.join(base, "osmund-shell")
+    }
     std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp", "osmund-shell")
 }
 
@@ -37,21 +42,45 @@ priv fn config_key(entry: str) -> str needs { std.sys.Fs } {
 }
 
 pub fn socket_name(entry: str, disp: str, pid: u32) -> str needs { std.sys.Fs } {
-    "inst-${config_key(entry)}-${hash_str(disp)}-${pid}.sock"
+    let ext = if std.os.windows() { "tcp" } else { "sock" }
+    "inst-${config_key(entry)}-${hash_str(disp)}-${pid}.${ext}"
 }
 
 /// The process a socket's name belongs to; none for the names older versions used.
 pub fn pid_of(name: str) -> Option<u64> {
-    if !name.starts_with("inst-") || !name.ends_with(".sock") { return .None }
+    if !name.starts_with("inst-") { return .None }
+    let suf_len = if name.ends_with(".sock") { 5u64 } else if name.ends_with(".tcp") { 4u64 } else { return .None }
     let parts = name.split("-")
     if parts.len() != 4u64 { return .None }
     let tail = parts[3u64]
-    let pid: Option<u64> = try std.num.parse_u64(tail[0u64..tail.len() - 5u64])
+    if tail.len() <= suf_len { return .None }
+    let pid: Option<u64> = try std.num.parse_u64(tail[0u64..tail.len() - suf_len])
     pid
+}
+
+/// Resolves a loopback TCP port from a `"tcp://127.0.0.1:<port>"` string or a `.tcp` pointer file.
+pub fn tcp_port_of(sock: str) -> Option<u16> needs { std.sys.Fs } {
+    if sock.starts_with("tcp://") {
+        return osmund_shell.hyprland.parse_tcp_port(sock)
+    }
+    if sock.ends_with(".tcp") {
+        let txt: Option<str> = try std.sys.Fs.read_text(sock)
+        if txt is .Some(t) {
+            return osmund_shell.hyprland.parse_tcp_port(t.trim())
+        }
+    }
+    .None
 }
 
 /// Whether the shell behind this socket still runs.
 pub fn is_live(sock: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    if tcp_port_of(sock) is .Some(port) {
+        return try {
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            std.sys.Net.close_quiet(move fd)
+            true
+        } catch { _ => false }
+    }
     if !(std.sys.Fs.exists(sock) ?? false) { return false }
     if pid_of(osmund_shell.instance.leaf(sock)) is .Some(pid) && (std.sys.Fs.exists("/proc/self") ?? false) {
         if !(std.sys.Fs.exists("/proc/$pid") ?? false) { return false }
@@ -96,7 +125,7 @@ pub fn sweep() needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net } {
     let listed: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
     let .Some(entries) = listed else { return }
     for ent in entries {
-        if !ent.name.starts_with("inst-") || !ent.name.ends_with(".sock") { continue }
+        if !ent.name.starts_with("inst-") || (!ent.name.ends_with(".sock") && !ent.name.ends_with(".tcp")) { continue }
         let sock = std.path.join(dir, ent.name)
         if !is_live(sock) { try { std.sys.Fs.remove(sock)? } catch { _ => {} } }
     }

@@ -696,7 +696,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
         osmund_shell.instance.sweep()
         let ipc_fd_opt: Option<std.os.Fd> = try {
             std.sys.Fs.make_dir_all(osmund_shell.instance.runtime_dir())?
-            let lfd = std.sys.Unix.listen_with_mode(sock_path, 16i32, 0o600u32)?
+            let lfd = if std.os.windows() {
+                let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+                errdefer std.sys.Net.close_quiet(move fd)
+                let port = std.sys.Net.local_port(fd)?
+                std.sys.write_text(sock_path, "tcp://127.0.0.1:$port")?
+                move fd
+            } else {
+                std.sys.Unix.listen_with_mode(sock_path, 16i32, 0o600u32)?
+            }
             errdefer std.sys.Net.close_quiet(move lfd)
             std.sys.Net.set_nonblocking(lfd, true)?
             osmund_shell.instance.claim_default(sock_path, entry)

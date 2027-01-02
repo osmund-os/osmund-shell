@@ -711,6 +711,7 @@ pub struct PendingFileWrite {
 
 pub struct ShellLayoutState {
     pub preset: str
+    pub flea_layout: str
     pub top_bar_visible: bool
     pub top_bar_height: i32
     pub dock_visible: bool
@@ -722,41 +723,61 @@ pub struct ShellLayoutState {
     pub right_tray: bool
 }
 
+/// Maps a layout preset or alias to its canonical Flea / Files layout mode
+/// matching `core/crates/osmund-core/src/layout.rs` (`FleaLayoutMode`).
+pub fn canonical_flea_layout(raw: str) -> str {
+    let s = raw.trim().lower()
+    if s == "macos" || s == "mac" || s == "apple" || s == "ios" || s == "finder" { return "finder" }
+    if s == "windows-11" || s == "win11" || s == "windows" || s == "explorer" { return "explorer" }
+    if s == "ubuntu" || s == "android" || s == "files" || s == "nautilus" { return "files" }
+    if s == "omarchy" || s == "commander" || s == "dual-pane" { return "commander" }
+    "osmund"
+}
+
 pub fn ShellLayoutState.from_preset(preset: str) -> ShellLayoutState {
-    if preset == "windows-11" || preset == "win11" {
+    let p = preset.trim().lower()
+    if p == "windows-11" || p == "win11" || p == "windows" {
         return ShellLayoutState {
-            preset: "windows-11"
+            preset: "windows-11", flea_layout: "explorer"
             top_bar_visible: false, top_bar_height: 0i32
             dock_visible: true, dock_edge: "bottom", dock_height: 48i32, dock_width: 0i32
             taskbar_mode: true, start_menu_button: true, right_tray: true
         }
     }
-    if preset == "omarchy" {
+    if p == "omarchy" {
         return ShellLayoutState {
-            preset: "omarchy"
+            preset: "omarchy", flea_layout: "commander"
             top_bar_visible: true, top_bar_height: 28i32
             dock_visible: false, dock_edge: "none", dock_height: 0i32, dock_width: 0i32
             taskbar_mode: false, start_menu_button: false, right_tray: true
         }
     }
-    if preset == "ubuntu" {
+    if p == "ubuntu" {
         return ShellLayoutState {
-            preset: "ubuntu"
+            preset: "ubuntu", flea_layout: "files"
             top_bar_visible: true, top_bar_height: 28i32
             dock_visible: true, dock_edge: "left", dock_height: 0i32, dock_width: 56i32
             taskbar_mode: false, start_menu_button: false, right_tray: true
         }
     }
-    if preset == "macos" {
+    if p == "macos" || p == "apple" || p == "ios" {
         return ShellLayoutState {
-            preset: "macos"
+            preset: "macos", flea_layout: "finder"
             top_bar_visible: true, top_bar_height: 26i32
             dock_visible: true, dock_edge: "bottom", dock_height: 58i32, dock_width: 0i32
             taskbar_mode: false, start_menu_button: false, right_tray: true
         }
     }
+    if p == "android" {
+        return ShellLayoutState {
+            preset: "android", flea_layout: "files"
+            top_bar_visible: true, top_bar_height: 28i32
+            dock_visible: true, dock_edge: "bottom", dock_height: 56i32, dock_width: 0i32
+            taskbar_mode: false, start_menu_button: false, right_tray: true
+        }
+    }
     ShellLayoutState {
-        preset: "osmund"
+        preset: "osmund", flea_layout: "osmund"
         top_bar_visible: true, top_bar_height: 24i32
         dock_visible: true, dock_edge: "bottom", dock_height: 54i32, dock_width: 0i32
         taskbar_mode: false, start_menu_button: false, right_tray: true
@@ -6550,6 +6571,8 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             e.record_dep(0u32, lsym)
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "preset", .Str { v: e.shell_layout.preset.clone() })
+            e.heap.obj_set(oid, "fleaLayout", .Str { v: e.shell_layout.flea_layout.clone() })
+            e.heap.obj_set(oid, "flea_layout", .Str { v: e.shell_layout.flea_layout.clone() })
             e.heap.obj_set(oid, "topBarVisible", .Bool { v: e.shell_layout.top_bar_visible })
             e.heap.obj_set(oid, "topBarHeight", .Int { v: e.shell_layout.top_bar_height.to_i64() })
             e.heap.obj_set(oid, "dockVisible", .Bool { v: e.shell_layout.dock_visible })
@@ -6566,6 +6589,7 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         let lsym = e.intern.intern("__osmund_layout")
         e.record_dep(0u32, lsym)
         if prop == "preset" { return .Str { v: e.shell_layout.preset.clone() } }
+        if prop == "fleaLayout" || prop == "flea_layout" { return .Str { v: e.shell_layout.flea_layout.clone() } }
         if prop == "topBarVisible" { return .Bool { v: e.shell_layout.top_bar_visible } }
         if prop == "topBarHeight" { return .Int { v: e.shell_layout.top_bar_height.to_i64() } }
         if prop == "dockVisible" { return .Bool { v: e.shell_layout.dock_visible } }

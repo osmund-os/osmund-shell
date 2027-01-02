@@ -507,7 +507,9 @@ test "a live picture's header is believed only when all of it can be true" {
 
 test "a live picture is taken once, keeps its shape or fills its box, and is given back" {
     provide { std.sys.Host } {
-        let path = "/tmp/osmund-frame-${std.perf.now_ns()}"
+        let tmp = std.r#test.TempDir.with_prefix("osmund-frame")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let path = std.path.join(tmp.path(), "frame.bin")
         let src = "frame://$path"
         let p = Pictures.new()
         // Not there yet
@@ -528,10 +530,12 @@ test "a live picture is taken once, keeps its shape or fills its box, and is giv
             assert cut == [9u32, 0xFF00FF00u32, 0xFF0000FFu32, 0xFFFF0000u32, 9u32]
         }
         assert p.bytes() == 800u64
-        // A link is not followed
+        // A link is not followed (POSIX symlinks)
         let link = "$path-link"
-        std.sys.Fs.symlink(path, link)?
-        assert !p.look(4u32, "frame://$link", 2100u64)
+        if !std.os.windows() {
+            std.sys.Fs.symlink(path, link)?
+            assert !p.look(4u32, "frame://$link", 2100u64)
+        }
         // Gone with its item
         let none: Vec<osmund_shell.reactive.SceneNode> = Vec.new()
         p.tidy(none)
@@ -543,7 +547,9 @@ test "a live picture is taken once, keeps its shape or fills its box, and is giv
 
 test "an Image keeps its shape when asked, and with cache off holds one picture at a time" {
     provide { std.sys.Host } {
-        let base = "/tmp/osmund-pic-${std.perf.now_ns()}"
+        let tmp = std.r#test.TempDir.with_prefix("osmund-pic")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let base = std.path.join(tmp.path(), "pic")
         for i in 0..5u64 { std.sys.Fs.write_atomic("$base-$i.svg", "<svg viewBox=\"0 0 20 10\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"10\" fill=\"#ff0000\"/></svg>")? }
         let eng = osmund_shell.reactive.Engine.new()
         let rid = eng.load_qml_source("pic.qml", "ShellRoot { PanelWindow { implicitWidth: 40; implicitHeight: 40; color: '#000000'; Image { id: pic; width: 40; height: 40; cache: false; fillMode: Image.PreserveAspectFit; source: '$base-0.svg' } } }")

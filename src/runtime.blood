@@ -859,11 +859,16 @@ pub fn ShellRuntime.purge_layout_package_caches(mut rt: ShellRuntime) {
 /// plus modular install-on-switch / uninstall-on-change layout packages (`osmund-layout-windows`,
 /// `osmund-layout-macos`), purging previous package caches on switch.
 pub fn ShellRuntime.poll_layout_config(mut rt: ShellRuntime) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let home = std.sys.Env.var("HOME") ?? std.sys.Env.var("USERPROFILE") ?? "/tmp"
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
     let p_osmund = std.path.join(std.path.join(std.path.join(xdg, "osmund"), "current"), "layout.json")
     let p_legacy = std.path.join(std.path.join(std.path.join(xdg, "obuntu"), "current"), "layout.json")
+    let p_win = if std.os.windows() {
+        let appdata = std.sys.Env.var("APPDATA") ?? xdg.clone()
+        std.path.join(std.path.join(std.path.join(appdata, "osmund"), "current"), "layout.json")
+    } else { "" }
     let target = if std.sys.Fs.exists(p_osmund) ?? false { p_osmund }
+        else if !p_win.is_empty() && (std.sys.Fs.exists(p_win) ?? false) { p_win }
         else if std.sys.Fs.exists(p_legacy) ?? false { p_legacy }
         else { return false }
 
@@ -878,9 +883,18 @@ pub fn ShellRuntime.poll_layout_config(mut rt: ShellRuntime) -> bool needs { std
         rt.layout_cfg_size = st.len
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Object { id } {
-            let p_str = osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "preset"))
+            let p_str = if rt.eng.heap.obj_has(id, "preset") {
+                osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "preset"))
+            } else if rt.eng.heap.obj_has(id, "id") {
+                osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "id"))
+            } else { "" }
             let eff_preset = if p_str.is_empty() || p_str == "undefined" { "osmund" } else { p_str }
             let next = osmund_shell.reactive.ShellLayoutState.from_preset(eff_preset.clone())
+            if rt.eng.heap.obj_has(id, "flea_layout") {
+                next.flea_layout = osmund_shell.reactive.canonical_flea_layout(osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "flea_layout")))
+            } else if rt.eng.heap.obj_has(id, "fleaLayout") {
+                next.flea_layout = osmund_shell.reactive.canonical_flea_layout(osmund_shell.value.to_string(rt.eng.heap.obj_get(id, "fleaLayout")))
+            }
             if rt.eng.heap.obj_has(id, "topBarVisible") { next.top_bar_visible = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "topBarVisible")) }
             if rt.eng.heap.obj_has(id, "topBarHeight") { next.top_bar_height = osmund_shell.value.to_i64(rt.eng.heap.obj_get(id, "topBarHeight")).to_i32() }
             if rt.eng.heap.obj_has(id, "dockVisible") { next.dock_visible = osmund_shell.value.to_bool(rt.eng.heap.obj_get(id, "dockVisible")) }
@@ -2317,9 +2331,13 @@ pub fn ShellRuntime.present_wayland(
 /// The longest request or answer; `ui describe` and a clipboard's worth of text are long
 const IPC_MAX_BYTES: u64 = 16_777_216u64
 
-/// Sends a single IPC request line to a running `osmund-shell` instance over Unix socket.
-pub fn ipc_client_request(sock_path: str, req_line: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
-    let fd = std.sys.Unix.connect(sock_path)?
+/// Sends a single IPC request line to a running `osmund-shell` instance over Unix socket or loopback TCP.
+pub fn ipc_client_request(sock_path: str, req_line: str) -> str needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = if osmund_shell.instance.tcp_port_of(sock_path) is .Some(port) {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    } else {
+        std.sys.Unix.connect(sock_path)?
+    }
     defer std.sys.Net.close_quiet(move fd)
     let payload = "${req_line}\n"
     let bytes: [u8] = payload
@@ -2486,17 +2504,7 @@ pub fn ShellRuntime.poll_ipc_listener(
 }
 
 priv fn hypr_ipc_query(sock: str, query: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
-    try {
-        let fd = std.sys.Unix.connect(sock)?
-        defer std.sys.Net.close_quiet(move fd)
-        let cmd: [u8] = query
-        std.sys.Net.send(fd, cmd)?
-        let buf = std.bytes.Bytes.with_capacity(1024u64)
-        let _ = std.sys.Net.recv_upto(fd, mut buf, 131072u64)?
-        Option.Some(buf.to_str()?)
-    } catch {
-        _ => Option.None
-    }
+    osmund_shell.hyprland.hypr_request_sock(sock, query)
 }
 
 /// Applies drained Hyprland `.socket2.sock` reactive events onto engine state.
@@ -2710,12 +2718,21 @@ pub fn ShellRuntime.poll_live_services(mut rt: ShellRuntime) needs { std.sys.Env
     }
 }
 
-/// Queries live Hyprland / osmund-wm active workspace, workspaces, monitors, and toplevel clients
-/// over Unix IPC socket (graceful no-op if unavailable).
+/// Queries live Hyprland / osmund-wm / osmund-wm-win active workspace, workspaces, monitors,
+/// and toplevel clients over Unix IPC socket or Windows loopback TCP (graceful no-op if unavailable).
 pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net } {
     if rt.hypr_sock_cmd.is_empty() {
-        if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(osock) && (std.sys.Fs.exists(osock) ?? false) {
-            rt.hypr_sock_cmd = move osock
+        if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(osock) && !osock.is_empty() {
+            if osock.starts_with("tcp://") || (std.sys.Fs.exists(osock) ?? false) {
+                rt.hypr_sock_cmd = move osock
+            }
+        }
+    }
+    if rt.hypr_sock_cmd.is_empty() {
+        if std.sys.Env.var("OSMUND_WM_TCP_PORT") is .Some(tp) && !tp.trim().is_empty() {
+            rt.hypr_sock_cmd = "tcp://127.0.0.1:${tp.trim()}"
+        } else if std.os.windows() {
+            rt.hypr_sock_cmd = "tcp://127.0.0.1:49200"
         } else if std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") is .Some(sig) {
             let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/1000"
             let s1 = "$xdg/hypr/$sig/.socket.sock"
@@ -2929,28 +2946,48 @@ test "runtime Unix-domain socket IPC listener serves live ipc call requests" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("osmund-shell-ipc")?
         defer { try { tmp.close()? } catch { _ => {} } }
-        let sock = std.path.join(tmp.path(), "ipc.sock")
 
         let src = "ShellRoot {\n  id: root\n  property int n: 10\n  IpcHandler {\n    target: \"demo\"\n    function add(x: int): int { root.n = root.n + x; return root.n; }\n  }\n}"
         let rt = ShellRuntime.new(800i32, 600i32)
         let _ = rt.eng.load_qml_source("ipc.qml", src)
 
-        let lfd = std.sys.Unix.listen(sock, 8i32)?
-        defer std.sys.Net.close_quiet(move lfd)
-        std.sys.Net.set_nonblocking(lfd, true)?
+        if !std.os.windows() {
+            let sock = std.path.join(tmp.path(), "ipc.sock")
+            let lfd = std.sys.Unix.listen(sock, 8i32)?
+            defer std.sys.Net.close_quiet(move lfd)
+            std.sys.Net.set_nonblocking(lfd, true)?
 
-        // Connect client, send CALL, poll listener on server, read reply
-        let cfd = std.sys.Unix.connect(sock)?
-        defer std.sys.Net.close_quiet(move cfd)
-        let req: [u8] = "CALL\tdemo\tadd\t32\n"
-        std.sys.Net.send(cfd, req)?
-        let handled = rt.poll_ipc_listener(lfd)
-        assert handled == 1u64
+            // Connect client, send CALL, poll listener on server, read reply
+            let cfd = std.sys.Unix.connect(sock)?
+            defer std.sys.Net.close_quiet(move cfd)
+            let req: [u8] = "CALL\tdemo\tadd\t32\n"
+            std.sys.Net.send(cfd, req)?
+            let handled = rt.poll_ipc_listener(lfd)
+            assert handled == 1u64
 
-        let resp_buf = std.bytes.Bytes.with_capacity(64u64)
-        let _ = std.sys.Net.recv_upto(cfd, mut resp_buf, 1024u64)?
-        let resp = resp_buf.to_str()?
-        assert resp.trim() == "42"
+            let resp_buf = std.bytes.Bytes.with_capacity(64u64)
+            let _ = std.sys.Net.recv_upto(cfd, mut resp_buf, 1024u64)?
+            let resp = resp_buf.to_str()?
+            assert resp.trim() == "42"
+        }
+
+        // Loopback TCP IPC (used natively on Windows and cross-platform)
+        let tfd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move tfd)
+        std.sys.Net.set_nonblocking(tfd, true)?
+        let port = std.sys.Net.local_port(tfd)?
+        let ptr_file = std.path.join(tmp.path(), "inst-1-2-3.tcp")
+        std.sys.write_text(ptr_file, "tcp://127.0.0.1:$port")?
+        assert osmund_shell.instance.tcp_port_of(ptr_file) is .Some(p) && p == port
+        let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        let req2: [u8] = "CALL\tdemo\tadd\t7\n"
+        std.sys.Net.send(c2, req2)?
+        assert rt.poll_ipc_listener(tfd) == 1u64
+        let rbuf2 = std.bytes.Bytes.with_capacity(64u64)
+        let _ = std.sys.Net.recv_upto(c2, mut rbuf2, 64u64)?
+        let expected = if std.os.windows() { "17" } else { "49" }
+        assert (rbuf2.to_str() ?? "").trim() == expected
     }
 }
 
@@ -3406,21 +3443,25 @@ test "runtime dynamic Repeater, ListView, Loader(PolkitAgent), Qt.atob, PowerPro
     }
 }
 
-test "runtime hot-reloads ~/.config/osmund/current/layout.json across osmund, windows-11, omarchy, ubuntu, and macos presets" {
+test "runtime hot-reloads ~/.config/osmund/current/layout.json across osmund, windows-11, omarchy, ubuntu, macos, and android presets with flea_layout" {
     let w11 = osmund_shell.reactive.ShellLayoutState.from_preset("windows-11")
-    assert !w11.top_bar_visible && w11.dock_visible && w11.dock_edge == "bottom" && w11.dock_height == 48i32 && w11.taskbar_mode && w11.start_menu_button
+    assert !w11.top_bar_visible && w11.dock_visible && w11.dock_edge == "bottom" && w11.dock_height == 48i32 && w11.taskbar_mode && w11.start_menu_button && w11.flea_layout == "explorer"
     let om = osmund_shell.reactive.ShellLayoutState.from_preset("omarchy")
-    assert om.top_bar_visible && !om.dock_visible && om.dock_edge == "none"
+    assert om.top_bar_visible && !om.dock_visible && om.dock_edge == "none" && om.flea_layout == "commander"
     let ub = osmund_shell.reactive.ShellLayoutState.from_preset("ubuntu")
-    assert ub.top_bar_visible && ub.dock_visible && ub.dock_edge == "left" && ub.dock_width == 56i32
+    assert ub.top_bar_visible && ub.dock_visible && ub.dock_edge == "left" && ub.dock_width == 56i32 && ub.flea_layout == "files"
     let mac = osmund_shell.reactive.ShellLayoutState.from_preset("macos")
-    assert mac.top_bar_visible && mac.dock_visible && mac.dock_edge == "bottom"
+    assert mac.top_bar_visible && mac.dock_visible && mac.dock_edge == "bottom" && mac.flea_layout == "finder"
+    let andr = osmund_shell.reactive.ShellLayoutState.from_preset("android")
+    assert andr.top_bar_visible && andr.dock_visible && andr.dock_edge == "bottom" && andr.flea_layout == "files"
 
-    let src = "ShellRoot {\n  id: root\n  property string activePreset: OSmundLayout.preset\n  property bool showTop: OSmundLayout.topBarVisible\n  property int dockH: Quickshell.layout.dockHeight\n}"
+    let src = "ShellRoot {\n  id: root\n  property string activePreset: OSmundLayout.preset\n  property string activeFlea: OSmundLayout.fleaLayout\n  property string qsFlea: Quickshell.layout.fleaLayout\n  property bool showTop: OSmundLayout.topBarVisible\n  property int dockH: Quickshell.layout.dockHeight\n}"
     let rt = ShellRuntime.new(1920i32, 1080i32)
     let rid = rt.eng.load_qml_source("layout_preset.qml", src)
     rt.eng.flush_bindings()
     assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "activePreset")) == "osmund"
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "activeFlea")) == "osmund"
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "qsFlea")) == "osmund"
     assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "showTop")) == true
     assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "dockH")) == 54i64
 
@@ -3430,6 +3471,8 @@ test "runtime hot-reloads ~/.config/osmund/current/layout.json across osmund, wi
     rt.eng.mark_dependents_dirty(0u32, lsym)
     rt.eng.flush_bindings()
     assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "activePreset")) == "windows-11"
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "activeFlea")) == "explorer"
+    assert osmund_shell.value.to_string(rt.eng.get_prop(rid, "qsFlea")) == "explorer"
     assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "showTop")) == false
     assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "dockH")) == 48i64
 }
@@ -3487,6 +3530,7 @@ test "display safe area dead-zone masking shifts TopBar, Dock, and overlays out 
 }
 
 test "Process reports real exit codes and passes stdinText" {
+    if std.os.windows() { return }
     provide { std.sys.Host } {
         let src = "ShellRoot {\n  id: root\n  property int bad: -1\n  property int gone: -1\n  property int good: -1\n  property string got: \"\"\n  Process { running: true; command: [\"false\"]; onExited: (code, st) => root.bad = code }\n  Process { running: true; command: [\"/nonexistent/program\"]; onExited: (code, st) => root.gone = code }\n  Process { running: true; command: [\"cat\"]; stdinText: \"2468\"; stdout: StdioCollector { onStreamFinished: root.got = text }\n    onExited: (code, st) => root.good = code }\n}"
         let rt = ShellRuntime.new(800i32, 600i32)
@@ -3512,6 +3556,7 @@ priv fn run_all_processes(mut rt: ShellRuntime) needs { std.sys.Process, std.sys
 }
 
 test "Process doesn't hold up the screen, streams lines, and stops when asked" {
+    if std.os.windows() { return }
     provide { std.sys.Host } {
         let src = "ShellRoot {\n  id: root\n  property string seen: \"\"\n  property int code: -1\n  Process { id: p; running: true; command: [\"sh\", \"-c\", \"echo one; sleep 30\"]\n    stdout: SplitParser { onRead: data => root.seen += data }\n    onExited: (code, st) => root.code = code }\n}"
         let rt = ShellRuntime.new(800i32, 600i32)
@@ -3538,10 +3583,13 @@ test "Process doesn't hold up the screen, streams lines, and stops when asked" {
 
 test "components inside components and imported folders load, and long text wraps" {
     provide { std.sys.Host } {
-        let d = "/tmp/oss-nested-test"
+        let tmp = std.r#test.TempDir.with_prefix("oss-nested")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let d = std.path.join(tmp.path(), "app")
+        let parts = std.path.join(tmp.path(), "oss-nested-parts")
         let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
-        let _ = try { std.sys.Fs.create_dir("/tmp/oss-nested-parts")? } catch { _ => {} }
-        let _ = try { std.sys.write_text("/tmp/oss-nested-parts/Inner.qml", "import QtQuick\nText { objectName: \"deep\"; text: \"inner\" }")? } catch { _ => {} }
+        let _ = try { std.sys.Fs.create_dir(parts)? } catch { _ => {} }
+        let _ = try { std.sys.write_text(std.path.join(parts, "Inner.qml"), "import QtQuick\nText { objectName: \"deep\"; text: \"inner\" }")? } catch { _ => {} }
         let _ = try { std.sys.write_text(std.path.join(d, "Outer.qml"), "import QtQuick\nimport \"../oss-nested-parts\"\nItem { id: me; signal done(int code); property int marks: 0; readonly property int twice: marks * 2; property int seen: 0; function go() { part.width = 37; marks += 1; seen = twice; tell.sendIt() } Item { id: tell; function sendIt() { done(5) } } Column { Inner { id: part } } }")? } catch { _ => {} }
         let main = std.path.join(d, "shell.qml")
         let _ = try { std.sys.write_text(main, "ShellRoot { PanelWindow { width: 400; height: 400\n Outer { onDone: code => { outside.text = \"got \" + code + \" \" + out.marks + \" \" + out.seen } id: out }\n Text { id: outside; text: \"nothing\" }\n function start() { out.go() } Component.onCompleted: start()\n Text { objectName: \"long\"; width: 100; wrapMode: Text.WordWrap; font.pixelSize: 16; text: \"one two three four five six seven eight\" } } }")? } catch { _ => {} }
@@ -3567,8 +3615,9 @@ test "components inside components and imported folders load, and long text wrap
 
 test "a list that fills up later loads its components" {
     provide { std.sys.Host } {
-        let d = "/tmp/oss-late-test"
-        let _ = try { std.sys.Fs.create_dir(d)? } catch { _ => {} }
+        let tmp = std.r#test.TempDir.with_prefix("oss-late")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let d = tmp.path()
         let _ = try { std.sys.write_text(std.path.join(d, "Tile.qml"), "import QtQuick\nItem { property string label: \"\"; Text { text: \"tile \" + label } }")? } catch { _ => {} }
         let main = std.path.join(d, "shell.qml")
         let _ = try { std.sys.write_text(main, "ShellRoot { id: r; property var names: []; PanelWindow { width: 400; height: 400\n Repeater { model: r.names; delegate: Tile { required property var modelData; label: modelData } } } }")? } catch { _ => {} }
@@ -3820,7 +3869,9 @@ test "a press goes to what lies in front in the window touched, however new what
 
 test "a folder of any name is imported, and a Loader finds its file beside the one that names it" {
     provide { std.sys.Host } {
-        let dir = "/tmp/osmund-import-${std.perf.now_ns()}"
+        let tmp = std.r#test.TempDir.with_prefix("osmund-import")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let dir = tmp.path()
         std.sys.Fs.make_dir_all("$dir/home/deep")?
         std.sys.write_text("$dir/home/Tile.qml", "import QtQuick\nItem { property string said: 'tile'; property int loads: 0; property alias inner: box.item; Loader { id: box; source: 'Piece.qml'; onLoaded: loads = loads + 1 } }")?
         std.sys.write_text("$dir/home/Piece.qml", "import QtQuick\nItem { property string said: 'piece' }")?
@@ -3879,16 +3930,18 @@ test "font: other.font takes all of it over and follows it" {
 
 test "what a script saves is on the disk at once, and a write that fails is said" {
     provide { std.sys.Host } {
-        let path = "/tmp/osmund-save-${std.perf.now_ns()}"
+        let tmp = std.r#test.TempDir.with_prefix("osmund-save")?
+        defer { try { tmp.close()? } catch { _ => {} } }
+        let path = std.path.join(tmp.path(), "saved.txt").replace("\\", "/")
+        let bad = tmp.path().replace("\\", "/")
         let rt = ShellRuntime.new(320i32, 200i32)
-        let rid = rt.eng.load_qml_source("save.qml", "ShellRoot { FileView { id: f; path: '$path' } FileView { id: g; path: '/proc/no/such' } function save() { f.setText('é1'); f.setText('é2'); g.setText('x'); } }")
+        let rid = rt.eng.load_qml_source("save.qml", "ShellRoot { FileView { id: f; path: '$path' } FileView { id: g; path: '$bad' } function save() { f.setText('é1'); f.setText('é2'); g.setText('x'); } }")
         rt.eng.flush_bindings()
         let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
         let _ = rt.eng.invoke_method(rid, "save", none)
         rt.write_files()
         std.test.assert_eq("saved", std.sys.Fs.read_text(path)?, "é2")
-        assert rt.eng.console.len() == 1u64 && rt.eng.console[0u64].contains("could not write /proc/no/such")
-        let _ = try std.sys.Fs.remove(path)
+        assert rt.eng.console.len() == 1u64 && rt.eng.console[0u64].contains("could not write ")
     }
 }
 

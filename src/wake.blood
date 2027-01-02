@@ -697,6 +697,7 @@ priv fn settle(mut w: Wake, want: u32) -> bool needs { std.os.EpollSys, std.os.L
 }
 
 test "A changed file, a folder that appears later and a finished program each wake the shell" {
+    if !std.os.linux() { return }
     provide { std.sys.Host, std.os.EpollSys, std.os.Libc, Kernel } {
         let base = "/tmp/osmund-wake-${std.sys.Process.pid()}"
         std.sys.Fs.create_dir(base)?

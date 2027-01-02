@@ -146,6 +146,11 @@ const FACE_FILES: [str; 8] = [
     "truetype/dejavu/DejaVuSans.ttf"
 ]
 
+const WIN_FACE_FILES: [str; 8] = [
+    "segoeuil.ttf", "segoeui.ttf", "seguisb.ttf", "seguisb.ttf", "segoeuib.ttf"
+    "consola.ttf", "consolab.ttf", "arial.ttf"
+]
+
 /// After those come an icon font and a symbol font, then families asked for by name
 const ICONS: u64 = 8u64
 const SYMBOLS: u64 = 9u64
@@ -172,6 +177,24 @@ priv fn read_face(path: str) -> Option<osmund_shell.opentype.Face> needs { std.s
 
 /// The font the system uses for a name.
 priv fn match_face(pattern: str) -> Option<osmund_shell.opentype.Face> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.windows() {
+        if pattern.starts_with(ICON_FAMILY) {
+            for p in ["C:\\Windows\\Fonts\\SymbolsNerdFontMono-Regular.ttf", "C:\\Windows\\Fonts\\seguisym.ttf"] {
+                if read_face(p) is .Some(f) { return .Some(move f) }
+            }
+            return .None
+        }
+        if pattern.starts_with(SYMBOL_FAMILY) {
+            for p in ["C:\\Windows\\Fonts\\seguisym.ttf", "C:\\Windows\\Fonts\\seguiemj.ttf"] {
+                if read_face(p) is .Some(f) { return .Some(move f) }
+            }
+            return .None
+        }
+        if is_mono_family(pattern) {
+            return read_face("C:\\Windows\\Fonts\\consola.ttf")
+        }
+        return read_face("C:\\Windows\\Fonts\\segoeui.ttf")
+    }
     let cmd = std.sys.command("fc-match")
     cmd.args.push("-f")
     cmd.args.push("%{file}")
@@ -191,7 +214,11 @@ pub fn FontEngine.find_faces(mut fe: FontEngine) -> bool needs { std.sys.Fs, std
         fe.found += 1u64
         let own = fe.named[i].at
         if fe.named[i].family.is_empty() {
-            let face = read_face("/usr/share/fonts/${FACE_FILES[own]}")
+            let face = if std.os.windows() {
+                read_face("C:\\Windows\\Fonts\\${WIN_FACE_FILES[own]}")
+            } else {
+                read_face("/usr/share/fonts/${FACE_FILES[own]}")
+            }
             // Where that isn't installed, the system says what stands in for it
             fe.faces[own] = if face is .Some(_) { move face } else { match_face(OWN_NAMES[own]) }
             continue

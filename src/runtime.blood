@@ -196,7 +196,7 @@ pub fn resolve_entry_path(path_arg: str, config_name: str) -> str needs { std.sy
         if std.sys.Fs.exists(joined) ?? false { return joined }
         return path_arg.clone()
     }
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let home = std.sys.Env.var("HOME") ?? (std.sys.Env.var("USERPROFILE") ?? "/tmp")
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
     let osmund_qs = std.path.join(std.path.join(xdg, "osmund"), "quickshell")
     let qs_dir = std.path.join(xdg, "quickshell")
@@ -205,12 +205,17 @@ pub fn resolve_entry_path(path_arg: str, config_name: str) -> str needs { std.sy
         if std.sys.Fs.exists(p_osmund) ?? false { return p_osmund }
         return std.path.join(std.path.join(qs_dir, config_name), "shell.qml")
     }
-    let candidates = [
+    let candidates: Vec<str> = [
         std.path.join(osmund_qs, "shell.qml"),
         std.path.join(qs_dir, "shell.qml"),
         "/usr/share/osmund/quickshell/shell.qml",
         "/usr/share/obuntu/quickshell/shell.qml",
     ]
+    if std.os.windows() {
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(la) && !la.is_empty() {
+            candidates.push(std.path.join(std.path.join(std.path.join(la, "OSmund"), "quickshell"), "shell.qml"))
+        }
+    }
     for c in candidates {
         if std.sys.Fs.exists(c) ?? false { return c.clone() }
     }
@@ -2532,7 +2537,7 @@ pub fn ShellRuntime.poll_changes(mut rt: ShellRuntime, now_ms: u64, woke: u32) n
         let b = osmund_shell.services.read_battery_info()
         if b.percentage != rt.eng.battery.percentage || b.state != rt.eng.battery.state || b.present != rt.eng.battery.present {
             rt.eng.battery = move b
-            rt.eng.power_devices = osmund_shell.services_live.read_all_power_devices()
+            rt.eng.power_devices = osmund_shell.services_live.probe_power_devices()
             rt.eng.service_changed("UPower")
         }
     }

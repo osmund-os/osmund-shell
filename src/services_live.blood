@@ -198,6 +198,7 @@ test "wpctl status gives the audio devices" {
 
 /// The audio devices now. Empty when PipeWire isn't running.
 pub fn probe_audio(known: [AudioNode]) -> Vec<AudioNode> needs { std.sys.Process } {
+    if std.os.windows() { return Vec.new() }
     let argv: [str; 2] = ["wpctl", "status"]
     let .Some(out) = run_cmd_capture(argv, 400u64) else { return Vec.new() }
     let nodes = parse_wpctl_status(out)
@@ -227,6 +228,7 @@ pub fn probe_bluetooth() -> BluetoothState needs { std.sys.Process } {
         enabled: false, powered: false, discovering: false,
         adapter_name: "hci0", devices: Vec.new()
     }
+    if std.os.windows() { return st }
     let show_argv: [str; 2] = ["bluetoothctl", "show"]
     if run_cmd_capture(show_argv, 400u64) is .Some(so) {
         if so.contains("Powered: yes") { st.enabled = true; st.powered = true }
@@ -250,7 +252,32 @@ pub fn probe_bluetooth() -> BluetoothState needs { std.sys.Process } {
 // 3. NetworkManager (`Quickshell.Networking`)
 // =========================================================================
 
+/// Parses `netsh wlan show interfaces` output on Windows into a `NetworkState`.
+pub fn parse_netsh_wlan(txt: str) -> NetworkState {
+    let st = NetworkState { wifi_enabled: true, connected: false, ssid: "", device_type: "wifi", signal: 0i64 }
+    for raw in txt.lines() {
+        let ln = raw.trim()
+        let col: Option<u64> = try ln.find(":")
+        let .Some(c) = col else { continue }
+        let k = ln[0u64..c].trim()
+        let v = ln[(c + 1u64)..ln.len()].trim()
+        if k == "State" && v == "connected" { st.connected = true }
+        else if k == "SSID" && st.ssid.is_empty() { st.ssid = v.clone() }
+        else if k == "Signal" {
+            let pct_s = if v.ends_with("%") { v[0u64..(v.len() - 1u64)].trim() } else { v }
+            let sig_opt: Option<i64> = try std.num.parse_i64(pct_s)
+            if sig_opt is .Some(sig) { st.signal = sig }
+        }
+    }
+    st
+}
+
 pub fn probe_network() -> NetworkState needs { std.sys.Process } {
+    if std.os.windows() {
+        let argv: [str; 4] = ["netsh", "wlan", "show", "interfaces"]
+        if run_cmd_capture(argv, 600u64) is .Some(out) { return parse_netsh_wlan(out) }
+        return NetworkState { wifi_enabled: true, connected: false, ssid: "", device_type: "wifi", signal: 0i64 }
+    }
     let st = NetworkState { wifi_enabled: true, connected: false, ssid: "", device_type: "", signal: 0i64 }
     let argv: [str; 5] = ["nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "dev"]
     if run_cmd_capture(argv, 400u64) is .Some(out) {
@@ -273,6 +300,7 @@ pub fn probe_network() -> NetworkState needs { std.sys.Process } {
 
 pub fn probe_mpris() -> Vec<MprisPlayer> needs { std.sys.Process } {
     let out: Vec<MprisPlayer> = Vec.new()
+    if std.os.windows() { return out }
     let argv: [str; 5] = ["playerctl", "-a", "metadata", "--format", "{{playerName}}\t{{status}}\t{{title}}\t{{artist}}\t{{album}}\t{{mpris:artUrl}}"]
     if run_cmd_capture(argv, 350u64) is .Some(txt) {
         for ln in txt.lines() {
@@ -438,6 +466,39 @@ pub fn greetd_send_request(json_body: str) -> Option<str> needs { std.sys.Env, s
 // =========================================================================
 // 6. Multi-Device UPower (`/sys/class/power_supply/*`)
 // =========================================================================
+
+/// Parses Windows `Win32_Battery` readout (`"percent|status"`).
+pub fn parse_win_battery(txt: str) -> Option<PowerDevice> {
+    let ln = txt.trim()
+    let bar: Option<u64> = try ln.find("|")
+    let .Some(b) = bar else { return .None }
+    let pct_v = std.num.clamp((std.num.parse_f64(ln[0u64..b].trim()) ?? 100.0) / 100.0, 0.0, 1.0)
+    let code = std.num.parse_i64(ln[(b + 1u64)..ln.len()].trim()) ?? 0i64
+    // Win32_Battery BatteryStatus: 1=Discharging, 2=AC/Charging, 3=Fully Charged, 6..9=Charging
+    let st: i64 = if code == 3i64 { 4i64 }
+        else if code == 2i64 || (code >= 6i64 && code <= 9i64) { 1i64 }
+        else if code == 1i64 { 2i64 }
+        else { 0i64 }
+    .Some(PowerDevice {
+        name: "BAT0", is_battery: true, percentage: pct_v, state: st,
+        time_to_empty: 0i64, time_to_full: 0i64
+    })
+}
+
+pub fn probe_power_devices() -> Vec<PowerDevice> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.windows() {
+        let out: Vec<PowerDevice> = Vec.new()
+        let argv: [str; 4] = [
+            "powershell", "-NoProfile", "-Command",
+            "Get-CimInstance Win32_Battery | Select-Object -First 1 | ForEach-Object { \"$$($$_.EstimatedChargeRemaining)|$$($$_.BatteryStatus)\" }",
+        ]
+        if run_cmd_capture(argv, 1200u64) is .Some(txt) {
+            if parse_win_battery(txt) is .Some(dev) { out.push(move dev) }
+        }
+        return out
+    }
+    read_all_power_devices()
+}
 
 pub fn read_all_power_devices() -> Vec<PowerDevice> needs { std.sys.Fs } {
     let out: Vec<PowerDevice> = Vec.new()
@@ -608,7 +669,11 @@ pub fn capture_screencopy_region_png(output_name: str, geom: str, out_path: str)
     std.sys.Fs.exists(out_path) ?? false
 }
 
-test "services_live parses wpctl volume, encodes Greetd binary frames, and reads power devices" {
+test "services_live parses wpctl volume, netsh wlan, win battery, encodes Greetd binary frames, and reads power devices" {
+    let nw = parse_netsh_wlan("    Name                   : Wi-Fi\n    State                  : connected\n    SSID                   : OSmund-5G\n    BSSID                  : 00:11:22:33:44:55\n    Signal                 : 87%\n")
+    assert nw.connected && nw.ssid == "OSmund-5G" && nw.signal == 87i64 && nw.device_type == "wifi"
+    let wb = parse_win_battery("74|2\n")
+    assert wb is .Some(b) && b.is_battery && b.state == 1i64 && b.percentage > 0.73 && b.percentage < 0.75
 
     let payload = "{\"type\":\"create_session\",\"username\":\"jordan\"}"
     let frame = greetd_encode_frame(payload)

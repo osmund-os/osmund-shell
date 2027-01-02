@@ -238,6 +238,7 @@ priv fn sync_direct_outputs(mut ctx: OssCtx) -> bool {
 
 /// Shows windows through `wl_shm` on the compositor at `path`, without a graphics library.
 pub fn open_direct(mut ctx: OssCtx, path: str) -> bool needs { osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if !(std.os.target() is .Linux) { return false }
     let got = osmund_shell.wl_shm.Client.open(path)
     let .Some(c) = got else { return false }
     ctx.direct.push(c)
@@ -353,10 +354,17 @@ pub fn create_layer_surface(
             host_h = win.detach()
         }
         if host_h != 0u64 {
-            let nf_spec: [u8] = "/usr/local/share/fonts/NerdFonts/SymbolsNerdFontMono-Regular.ttf"
-            let _ = ui.WindowHost.font(host_h, ui.FACE_USER.to_u64(), nf_spec, 0u64)
-            let sym_spec: [u8] = "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"
-            let _ = ui.WindowHost.font(host_h, 19u64, sym_spec, 0u64)
+            if std.os.windows() {
+                let nf_win: [u8] = "C:\\Windows\\Fonts\\SymbolsNerdFontMono-Regular.ttf"
+                let _ = ui.WindowHost.font(host_h, ui.FACE_USER.to_u64(), nf_win, 0u64)
+                let sym_win: [u8] = "C:\\Windows\\Fonts\\seguisym.ttf"
+                let _ = ui.WindowHost.font(host_h, 19u64, sym_win, 0u64)
+            } else {
+                let nf_spec: [u8] = "/usr/local/share/fonts/NerdFonts/SymbolsNerdFontMono-Regular.ttf"
+                let _ = ui.WindowHost.font(host_h, ui.FACE_USER.to_u64(), nf_spec, 0u64)
+                let sym_spec: [u8] = "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf"
+                let _ = ui.WindowHost.font(host_h, 19u64, sym_spec, 0u64)
+            }
             let dm: [ui.DisplayMetrics; 1] = [ui.DisplayMetrics.zero()]
             if ui.WindowHost.window_display(host_h, mut dm) != 0u64 {
                 let d = dm[0u64]

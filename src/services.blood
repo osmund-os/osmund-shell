@@ -93,10 +93,41 @@ pub fn parse_desktop_file(file_id: str, text: str) -> Option<DesktopEntry> {
     })
 }
 
-/// Scans standard XDG application directories for `.desktop` entries (capped for fast startup).
+/// Scans standard XDG application directories (or Windows Start Menu `.lnk` entries) for applications.
 pub fn scan_desktop_entries() -> Vec<DesktopEntry> needs { std.sys.Fs, std.sys.Env } {
     let out: Vec<DesktopEntry> = Vec.with_capacity(128u64)
     let seen: Set<str> = Set.new()
+    if std.os.windows() {
+        let dirs: Vec<str> = Vec.new()
+        if std.sys.Env.var("APPDATA") is .Some(ad) && !ad.is_empty() {
+            dirs.push(std.path.join(ad, "Microsoft\\Windows\\Start Menu\\Programs"))
+        }
+        if std.sys.Env.var("PROGRAMDATA") is .Some(pd) && !pd.is_empty() {
+            dirs.push(std.path.join(pd, "Microsoft\\Windows\\Start Menu\\Programs"))
+        }
+        for dir in dirs {
+            if !(std.sys.Fs.exists(dir) ?? false) { continue }
+            try {
+                let entries = std.sys.Fs.list(dir)?
+                for ent in entries {
+                    if !ent.name.ends_with(".lnk") && !ent.name.ends_with(".LNK") { continue }
+                    let name = ent.name[0u64..(ent.name.len() - 4u64)].clone()
+                    let id = ascii_low(name)
+                    if seen.contains(id) { continue }
+                    let _ = seen.insert(id.clone())
+                    let full = std.path.join(dir, ent.name)
+                    out.push(DesktopEntry {
+                        id: move id, name: name.clone(), generic_name: "", comment: ""
+                        icon: "", icon_path: "", exec_cmd: "cmd /c start \"\" \"$full\""
+                        wm_class: move name, categories: "", keywords: ""
+                        no_display: false, run_in_terminal: false
+                    })
+                    if out.len() >= 1024u64 { return out }
+                }
+            } catch { _ => {} }
+        }
+        return out
+    }
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let dirs: [str; 3] = [
         std.path.join(home, ".local/share/applications"),

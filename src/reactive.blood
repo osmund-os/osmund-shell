@@ -853,6 +853,7 @@ pub struct Engine {
     pub greetd_user: str
     pub greetd_launched: bool
     pub greetd_cmds: Vec<GreetdCmd>
+    pub screencopy_requests: Vec<u32>
     pub canvases: Map<u32, osmund_shell.canvas.Canvas2D>
     /// Animations that are playing
     pub plays: Vec<osmund_shell.animation.Play>
@@ -1042,6 +1043,7 @@ pub fn Engine.new() -> Engine {
         greetd_user: ""
         greetd_launched: false
         greetd_cmds: Vec.new()
+        screencopy_requests: Vec.new()
         canvases: Map.new()
         plays: Vec.new()
         behaviors: Map.new()
@@ -2080,6 +2082,17 @@ priv fn Engine.instantiate_object(
     if kind == .WlSessionLock {
         let sec_sym = e.intern.intern("secure")
         if !e.nodes[nid.to_u64()].props.contains(sec_sym) { e.nodes[nid.to_u64()].props.insert(sec_sym, .Bool { v: false }) }
+    }
+    if kind == .ScreencopyView {
+        let hc_sym = e.intern.intern("hasContent")
+        let ss_sym = e.intern.intern("sourceSize")
+        if !e.nodes[nid.to_u64()].props.contains(hc_sym) { e.nodes[nid.to_u64()].props.insert(hc_sym, .Bool { v: false }) }
+        if !e.nodes[nid.to_u64()].props.contains(ss_sym) {
+            let soid = e.heap.alloc_object()
+            e.heap.obj_set(soid, "width", .Int { v: 0i64 })
+            e.heap.obj_set(soid, "height", .Int { v: 0i64 })
+            e.nodes[nid.to_u64()].props.insert(ss_sym, .Object { id: soid })
+        }
     }
 
     // 4. Instantiate child objects (skipping Repeater/Variants/WlSessionLock direct templates handled later)
@@ -5490,6 +5503,10 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         }
         e.layout_dirty = true
         e.damage_dirty = true
+        return .Undefined
+    }
+    if e.nodes[ni].kind == .ScreencopyView && method_name == "captureFrame" {
+        e.screencopy_requests.push(node_id)
         return .Undefined
     }
     if e.nodes[ni].kind == .PamContext {

@@ -590,13 +590,19 @@ pub fn probe_system_tray() -> Vec<str> needs { std.sys.Process } {
     out
 }
 
-/// Captures a live Wayland output thumbnail into `out_path` for `ScreencopyView` (`grim`),
+/// Captures a live Wayland output or window-region thumbnail into `out_path` for `ScreencopyView` (`grim`),
 /// decoded afterwards by our 100% pure-Bloodlang `osmund_shell.png.decode_png`.
 pub fn capture_screencopy_png(output_name: str, out_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
-    let argv: Vec<str> = if output_name.is_empty() {
-        ["grim", "-s", "0.25", out_path.clone()]
+    capture_screencopy_region_png(output_name, "", out_path)
+}
+
+pub fn capture_screencopy_region_png(output_name: str, geom: str, out_path: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let argv: Vec<str> = if !geom.is_empty() {
+        ["grim", "-g", geom.clone(), "-s", "0.5", out_path.clone()]
+    } else if !output_name.is_empty() {
+        ["grim", "-o", output_name.clone(), "-s", "0.5", out_path.clone()]
     } else {
-        ["grim", "-o", output_name.clone(), "-s", "0.25", out_path.clone()]
+        ["grim", "-s", "0.5", out_path.clone()]
     }
     let _ = run_cmd_capture(argv, 1_500_000_000u64)
     std.sys.Fs.exists(out_path) ?? false

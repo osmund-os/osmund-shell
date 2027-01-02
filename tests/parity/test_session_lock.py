@@ -11,8 +11,19 @@ Tests (all hidden headless, using a stand-in test password, never a real user pa
 
 Needs osmund-wm, hyprctl, and grim; skips without them, unless OSMUND_REQUIRE_INPUT=1.
 """
-import os, shutil, signal, struct, subprocess, sys, tempfile, time, zlib
+import os, shutil, signal, socket, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
+
+def hypr_ipc(env, cmd):
+    p = os.path.join(env["XDG_RUNTIME_DIR"], "hypr", env["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(p)
+        s.sendall(cmd.encode("utf-8"))
+        out = bytearray()
+        while chunk := s.recv(65536):
+            out.extend(chunk)
+        return out.decode("utf-8", errors="replace")
 
 LOCK_QML = """import QtQuick
 import Quickshell
@@ -111,7 +122,7 @@ def wait_pixel(env, mon, shot, pred, desc, timeout=10):
 
 def main():
     prog = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else str(Path(__file__).resolve().parents[2] / "build" / "osmund-shell")
-    missing = [t for t in ("osmund-wm", "hyprctl", "grim") if not shutil.which(t)]
+    missing = [t for t in ("osmund-wm", "grim") if not shutil.which(t)]
     if missing:
         if os.environ.get("OSMUND_REQUIRE_INPUT") == "1":
             sys.exit(f"FAIL: not installed: {', '.join(missing)}")
@@ -151,7 +162,7 @@ def main():
                 wait_pixel(env, "HEADLESS-1", os.path.join(tmp, "h1.png"), is_lock_blue, "HEADLESS-1 lock surface")
 
                 # 2. Hotplug 2nd monitor while locked -> also gets a lock surface
-                subprocess.run(["hyprctl", "output", "create", "RIGHT-1, 1600x1200@60, auto, 2"], env=env, check=True, stdout=log, stderr=log)
+                hypr_ipc(env, "output create RIGHT-1, 1600x1200@60, auto, 2")
                 end = time.time() + 15
                 while not (st2 := ipc("lock", "state")).startswith("true|true|2|"):
                     assert time.time() < end, f"2nd monitor not seen while locked: {st2!r}"
@@ -159,7 +170,7 @@ def main():
                 wait_pixel(env, "RIGHT-1", os.path.join(tmp, "r1.png"), is_lock_blue, "RIGHT-1 lock surface")
 
                 # 3. Safearea change while locked -> acks and stays locked
-                subprocess.run(["hyprctl", "dispatch", "safearea", "HEADLESS-1", "0", "0", "150", "0"], env=env, stdout=log, stderr=log)
+                hypr_ipc(env, "dispatch safearea HEADLESS-1 0 0 150 0")
                 time.sleep(0.3)
                 wait_pixel(env, "HEADLESS-1", os.path.join(tmp, "h1_sa.png"), is_lock_blue, "HEADLESS-1 after safearea")
 

@@ -3,8 +3,19 @@
 
 Needs osmund-wm and hyprctl; skips without them, unless OSMUND_REQUIRE_INPUT=1.
 """
-import json, os, shutil, struct, subprocess, sys, tempfile, time, zlib
+import json, os, shutil, socket, struct, subprocess, sys, tempfile, time, zlib
 from pathlib import Path
+
+def hypr_ipc(env, cmd):
+    p = os.path.join(env["XDG_RUNTIME_DIR"], "hypr", env["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(p)
+        s.sendall(cmd.encode("utf-8"))
+        out = bytearray()
+        while chunk := s.recv(65536):
+            out.extend(chunk)
+        return out.decode("utf-8", errors="replace")
 
 def png_rgb_at(path, x, y):
     data = Path(path).read_bytes()
@@ -81,7 +92,7 @@ ShellRoot {
 
 def main():
     prog = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else str(Path(__file__).resolve().parents[2] / "build" / "osmund-shell")
-    missing = [t for t in ("osmund-wm", "hyprctl") if not shutil.which(t)]
+    missing = [t for t in ("osmund-wm",) if not shutil.which(t)]
     if missing:
         if os.environ.get("OSMUND_REQUIRE_INPUT") == "1":
             sys.exit(f"FAIL: not installed: {', '.join(missing)}")
@@ -115,11 +126,11 @@ def main():
                     time.sleep(0.1)
                 assert "1000x800" in got, f"unexpected primary screen: {got!r}"
 
-                # 2. FloatingWindow appears as a real xdg_toplevel in hyprctl clients
+                # 2. FloatingWindow appears as a real xdg_toplevel in hypr clients
                 end = time.time() + 15
                 found_float = False
                 while time.time() < end:
-                    raw = subprocess.run(["hyprctl", "-j", "clients"], env=env, capture_output=True, text=True).stdout
+                    raw = hypr_ipc(env, "j/clients")
                     try:
                         clients = json.loads(raw) if raw.strip() else []
                     except json.JSONDecodeError:
@@ -128,10 +139,10 @@ def main():
                         found_float = True
                         break
                     time.sleep(0.1)
-                assert found_float, f"FloatingWindow 'DirectFloat' not found in hyprctl clients: {raw!r}"
+                assert found_float, f"FloatingWindow 'DirectFloat' not found in hypr clients: {raw!r}"
 
                 # 3. Hotplug a second monitor at scale 2 and verify Quickshell.screens updates live
-                subprocess.run(["hyprctl", "output", "create", "RIGHT-1, 1600x1200@60, auto, 2"], env=env, check=True, stdout=log, stderr=log)
+                hypr_ipc(env, "output create RIGHT-1, 1600x1200@60, auto, 2")
                 end = time.time() + 15
                 while "RIGHT-1" not in (got2 := ipc("t", "screens")):
                     assert time.time() < end, f"second screen RIGHT-1 did not appear: {got2!r}"

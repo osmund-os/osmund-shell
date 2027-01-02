@@ -101,6 +101,8 @@ pub struct ShellRuntime {
     pub ipc_socket_path: str
     pub running: bool
     pub session_locked: bool
+    priv greetd_launching: bool
+    priv greetd_exit_on_launch: bool
     pub enable_processes: bool
     /// The request just answered prints nothing
     pub ipc_silent: bool
@@ -163,6 +165,8 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         ipc_socket_path: ""
         running: true
         session_locked: false
+        greetd_launching: false
+        greetd_exit_on_launch: true
         enable_processes: false
         ai_mcp_enabled: false
         ipc_silent: false
@@ -1621,6 +1625,123 @@ priv fn ShellRuntime.text_runs(
         }
     }
     (move runs, move bytes)
+}
+
+/// Sends any queued `Greetd` commands over `gconn`.
+priv fn ShellRuntime.flush_greetd_cmds(
+    mut rt: ShellRuntime,
+    mut gconn: osmund_shell.services_live.GreetdConn,
+) needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if rt.eng.greetd_cmds.len() == 0u64 { return }
+    let cmds = std.mem.replace(mut rt.eng.greetd_cmds, Vec.new())
+    for cmd in move cmds {
+        if cmd.kind == "create_session" {
+            rt.greetd_launching = false
+            let u = osmund_shell.services_live.greetd_json_escape(cmd.arg1)
+            let body = "{\"type\":\"create_session\",\"username\":\"$u\"}"
+            if !gconn.send_json(body) {
+                rt.eng.greetd_state = 0i64
+                let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+                args.push(.Str { v: "Cannot connect to greetd" })
+                rt.eng.dispatch_global_signal("Greetd", "onError", args)
+            }
+        } else if cmd.kind == "respond" {
+            let r = osmund_shell.services_live.greetd_json_escape(cmd.arg1)
+            let body = "{\"type\":\"post_auth_message_response\",\"response\":\"$r\"}"
+            if !gconn.send_json(body) {
+                rt.eng.greetd_state = 0i64
+                let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+                args.push(.Str { v: "greetd connection lost" })
+                rt.eng.dispatch_global_signal("Greetd", "onError", args)
+            }
+        } else if cmd.kind == "launch" {
+            rt.greetd_launching = true
+            rt.greetd_exit_on_launch = cmd.exit_after
+            let b = std.bytes.Bytes.with_capacity(128u64)
+            b.push_str("{\"type\":\"start_session\",\"cmd\":[")
+            for i in 0..cmd.list1.len() {
+                if i > 0u64 { b.push_str(",") }
+                b.push_str("\"${osmund_shell.services_live.greetd_json_escape(cmd.list1[i])}\"")
+            }
+            b.push_str("],\"env\":[")
+            for i in 0..cmd.list2.len() {
+                if i > 0u64 { b.push_str(",") }
+                b.push_str("\"${osmund_shell.services_live.greetd_json_escape(cmd.list2[i])}\"")
+            }
+            b.push_str("]}")
+            if !gconn.send_json(b.to_str() ?? "{}") {
+                rt.greetd_launching = false
+                let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+                args.push(.Str { v: "greetd failed to start session" })
+                rt.eng.dispatch_global_signal("Greetd", "onError", args)
+            }
+        } else if cmd.kind == "cancel" {
+            rt.greetd_launching = false
+            if gconn.connected { let _ = gconn.send_json("{\"type\":\"cancel_session\"}") }
+            gconn.disconnect()
+        }
+    }
+    rt.eng.flush_bindings()
+}
+
+/// Drives `Quickshell.Services.Greetd` over the persistent `$GREETD_SOCK` connection.
+pub fn ShellRuntime.poll_greetd(
+    mut rt: ShellRuntime,
+    mut gconn: osmund_shell.services_live.GreetdConn,
+) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    if std.sys.Env.var("GREETD_SOCK") is .Some(sp) && !sp.is_empty() {
+        rt.eng.greetd_available = std.sys.Fs.exists(sp) ?? false
+    } else {
+        rt.eng.greetd_available = false
+    }
+    rt.flush_greetd_cmds(mut gconn)
+    if !gconn.connected { return }
+    let msgs = gconn.poll_messages()
+    if msgs.len() == 0u64 { return }
+    for m in msgs {
+        let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, m)
+        let .Object { id: oid } = v else { continue }
+        let kind = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "type"))
+        if kind == "auth_message" {
+            let mtype = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "auth_message_type"))
+            let text = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "auth_message"))
+            let is_err = mtype == "error"
+            let req = mtype == "visible" || mtype == "secret"
+            let echo = mtype == "visible"
+            let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(4u64)
+            args.push(.Str { v: move text })
+            args.push(.Bool { v: is_err })
+            args.push(.Bool { v: req })
+            args.push(.Bool { v: echo })
+            rt.eng.dispatch_global_signal("Greetd", "onAuthMessage", args)
+        } else if kind == "success" {
+            if rt.greetd_launching {
+                rt.greetd_launching = false
+                rt.eng.greetd_launched = true
+                if rt.greetd_exit_on_launch { rt.eng.exit_requested = true }
+            } else if rt.eng.greetd_state == 2i64 {
+                rt.eng.greetd_state = 1i64 // ReadyToLaunch
+                let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                rt.eng.dispatch_global_signal("Greetd", "onReadyToLaunch", none)
+            }
+        } else if kind == "error" {
+            let etype = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "error_type"))
+            let desc = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "description"))
+            rt.eng.greetd_state = 0i64
+            rt.greetd_launching = false
+            gconn.disconnect()
+            let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+            args.push(.Str { v: move desc })
+            if etype == "auth_error" {
+                rt.eng.dispatch_global_signal("Greetd", "onAuthFailure", args)
+            } else {
+                rt.eng.dispatch_global_signal("Greetd", "onError", args)
+            }
+        }
+    }
+    rt.eng.flush_bindings()
+    // Send follow-up commands queued by `onAuthMessage` / `onReadyToLaunch` immediately
+    rt.flush_greetd_cmds(mut gconn)
 }
 
 /// Spawns and polls asynchronous PAM authentication checks for `PamContext` without blocking the UI

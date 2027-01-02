@@ -718,6 +718,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
         defer { procs.close() }
         let pam = osmund_shell.runtime.PamTable.new()
         defer { pam.close() }
+        let greetd = osmund_shell.services_live.GreetdConn.new()
+        defer { greetd.close() }
         let touch = if direct_mode {
             osmund_shell.touch.TouchInput.open(opts.fb_scale, opts.width, opts.height, opts.fb_rotate)
         } else {
@@ -745,6 +747,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             }
             let pre_ms = (std.perf.now_ns() / 1_000_000u64)
             let wake_ms = if opts.headless && opts.max_frames > 0u64 { 0i32 } else { rt.next_wake_ms(pre_ms) }
+            if greetd.connected || pam.procs.len() > 0u64 { wake_ms = std.num.min(wake_ms, 20i32) }
             let ipc_raw = if ipc_fd_opt is .Some(lfd) { lfd.borrow().raw_fd() } else { -1i32 }
             let hypr_raw = hypr_ev.raw_evt_fd()
             let touch_raw = touch.raw_fd()
@@ -844,6 +847,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
 
             let now_ms = (std.perf.now_ns() / 1_000_000u64)
             rt.poll_pam(mut pam, now_ms)
+            rt.poll_greetd(mut greetd)
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
             rt.write_files()

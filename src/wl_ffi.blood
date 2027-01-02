@@ -238,6 +238,7 @@ priv fn sync_direct_outputs(mut ctx: OssCtx) -> bool {
 
 /// Shows windows through `wl_shm` on the compositor at `path`, without a graphics library.
 pub fn open_direct(mut ctx: OssCtx, path: str) -> bool needs { osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
+    if !(std.os.target() is .Linux) { return false }
     let got = osmund_shell.wl_shm.Client.open(path)
     let .Some(c) = got else { return false }
     ctx.direct.push(c)

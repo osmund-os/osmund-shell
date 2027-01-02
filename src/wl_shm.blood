@@ -257,6 +257,7 @@ fn Client.new_id(mut c: Client) -> u32 { let id = c.next; c.next += 1u32; id }
 
 /// Sends what is waiting. The compositor reads quickly; a full pipe is waited for.
 pub fn Client.flush(mut c: Client) needs { Kernel, std.sys.Clock } {
+    if !(std.os.target() is .Linux) { c.out.clear(); return }
     let at = 0u64
     let tries = 0u32
     while at < c.out.len() && !c.broken {
@@ -272,6 +273,7 @@ pub fn Client.flush(mut c: Client) needs { Kernel, std.sys.Clock } {
 
 /// A file in memory that the kernel has mapped too: what is written to one can be read in the other.
 fn shared_pages(nr: Calls, size: i64, access: i64) -> (i64, i64) needs { Kernel } {
+    if !(std.os.target() is .Linux) { return (-1i64, -1i64) }
     let name: [u8] = "osmund-note\0"
     let fd: i64 = try { Kernel.named(nr.memfd, name, 1i64)? } catch { _ => -1i64 }
     if fd < 0i64 { return (-1i64, -1i64) }
@@ -337,7 +339,10 @@ pub fn Client.close(mut c: Client) needs { Kernel, osmund_shell.keyboard.Xkb } {
     c.broken = true
 }
 
-fn shut(nr: Calls, fd: i64) needs { Kernel } { try { let _ = Kernel.call2(nr.close, fd, 0i64)? } catch { _ => {} } }
+fn shut(nr: Calls, fd: i64) needs { Kernel } {
+    if !(std.os.target() is .Linux) { return }
+    try { let _ = Kernel.call2(nr.close, fd, 0i64)? } catch { _ => {} }
+}
 
 /// Waits until the compositor has answered everything sent so far.
 fn Client.round_trip(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
@@ -354,6 +359,7 @@ fn Client.round_trip(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock, 
 
 /// One reading from the socket. Files come beside the bytes, which only a message with room for them gets.
 fn Client.take_mail(mut c: Client) -> i64 needs { Kernel } {
+    if !(std.os.target() is .Linux) { return -1i64 }
     let at = c.mail_at.to_u64()
     let head: Vec<u8> = Vec.with_capacity(80u64)
     // msghdr: no address, one buffer (described at 64), 256 bytes for files at 128
@@ -426,6 +432,7 @@ fn Client.say_key(mut c: Client, p: osmund_shell.keyboard.Press) {
 }
 
 fn Client.hear_keyboard(mut c: Client, op: u32, d: [u8], now: u64) needs { Kernel, osmund_shell.keyboard.Xkb } {
+    if !(std.os.target() is .Linux) { return }
     if op == 0u32 {
         // The keymap comes as a file: whatever is wrong with it, that has to be closed
         let f: Option<i64> = try c.files.remove(0u64)
@@ -1098,6 +1105,7 @@ fn Client.drop_buffer(mut c: Client, i: u64, b: u64) needs { Kernel } {
 
 /// wl_shm.create_pool, the one request here that carries a file.
 fn Client.send_pool(mut c: Client, pool: u32, fd: i64, bytes: i64) -> bool needs { Kernel, std.sys.Clock } {
+    if !(std.os.target() is .Linux) { return false }
     // Everything before it has to be on its way first
     c.flush()
     let at = c.note_at.to_u64()
@@ -1124,6 +1132,7 @@ fn Client.send_pool(mut c: Client, pool: u32, fd: i64, bytes: i64) -> bool needs
 
 /// Makes shared memory for one picture and tells the compositor about it.
 fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Kernel, std.sys.Clock } {
+    if !(std.os.target() is .Linux) { return .None }
     let bytes = w.to_i64() * h.to_i64() * 4i64
     let name: [u8] = "osmund-shell\0"
     let fd: i64 = try { Kernel.named(c.nr.memfd, name, 1i64)? } catch { _ => -1i64 }
@@ -1140,6 +1149,7 @@ fn Client.new_buffer(mut c: Client, w: i32, h: i32) -> Option<Buffer> needs { Ke
 
 /// Shows a window's new picture. Only what changed is copied.
 pub fn Client.show(mut c: Client, id: u32, pixels: [u32], w: i32, h: i32, scale: i32, changed: osmund_shell.layout.Region) -> bool needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
+    if !(std.os.target() is .Linux) { return false }
     let i = 0u64
     while i < c.windows.len() && c.windows[i].id != id { i += 1u64 }
     if i >= c.windows.len() || w <= 0i32 || h <= 0i32 || pixels.len() < w.to_u64() * h.to_u64() { return false }

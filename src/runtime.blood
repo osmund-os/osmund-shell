@@ -1634,6 +1634,46 @@ priv fn ShellRuntime.text_runs(
     (move runs, move bytes)
 }
 
+/// Flushes system clipboard writes (`wl-copy` / PowerShell) and fulfills live paste requests (`wl-paste` / PowerShell).
+pub fn ShellRuntime.poll_clipboard(mut rt: ShellRuntime, headless: bool) needs { std.sys.Process } {
+    rt.eng.clipboard_paste_live = !headless
+    if rt.eng.clipboard_write is .Some(_) {
+        let pending = std.mem.replace(mut rt.eng.clipboard_write, .None)
+        if !headless && pending is .Some(txt) {
+            let argv: Vec<str> = if std.os.windows() {
+                ["powershell", "-NoProfile", "-Command", "Set-Clipboard"]
+            } else {
+                ["wl-copy"]
+            }
+            let spawned: Option<std.sys.IoChild> = try start_process(argv, .Some(txt))
+            if move spawned is .Some(child) {
+                let _ = try child.try_wait()
+                std.sys.IoChild.abort(move child)
+            }
+        }
+    }
+    if rt.eng.clipboard_paste_node != osmund_shell.reactive.INVALID_NODE {
+        let nid = rt.eng.clipboard_paste_node
+        rt.eng.clipboard_paste_node = osmund_shell.reactive.INVALID_NODE
+        let got = ""
+        if !headless {
+            let argv: Vec<str> = if std.os.windows() {
+                ["powershell", "-NoProfile", "-Command", "Get-Clipboard -Raw"]
+            } else {
+                ["wl-paste", "--no-newline"]
+            }
+            if osmund_shell.services_live.run_cmd_capture(argv, 300u64) is .Some(s) && !s.is_empty() {
+                got = move s
+            }
+        }
+        if got.is_empty() { got = rt.eng.clipboard_text.clone() }
+        if !got.is_empty() {
+            rt.eng.paste_into(nid, got)
+            rt.eng.flush_bindings()
+        }
+    }
+}
+
 /// Captures live or requested `ScreencopyView` frames (with CE+ privacy blur when `layer.enabled` is true).
 /// Temporary PNGs are deleted immediately after decoding so no window contents remain on disk.
 pub fn ShellRuntime.poll_screencopy(mut rt: ShellRuntime, now_ms: u64) needs { std.sys.Process, std.sys.Fs } {

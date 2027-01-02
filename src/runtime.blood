@@ -1641,7 +1641,7 @@ pub fn ShellRuntime.poll_pam(mut rt: ShellRuntime, mut pam: PamTable, now_ms: u6
                 let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
                 rt.eng.invoke_handler(req.node_id, "onPamMessage", none)
                 let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
-                args.push(.Int { v: 3i64 }) // PamResult.MaxTries
+                args.push(.Int { v: 2i64 }) // PamResult.MaxTries
                 rt.eng.invoke_handler(req.node_id, "onCompleted", args)
                 rt.eng.flush_bindings()
                 continue
@@ -1665,7 +1665,7 @@ pub fn ShellRuntime.poll_pam(mut rt: ShellRuntime, mut pam: PamTable, now_ms: u6
                 rt.eng.set_prop(req.node_id, "message", .Str { v: "Authentication helper unavailable" })
                 rt.eng.set_prop(req.node_id, "messageIsError", .Bool { v: true })
                 let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
-                args.push(.Int { v: 2i64 }) // PamResult.Error
+                args.push(.Int { v: 1i64 }) // PamResult.Error
                 rt.eng.invoke_handler(req.node_id, "onError", args)
                 rt.eng.flush_bindings()
             }
@@ -1693,7 +1693,7 @@ pub fn ShellRuntime.poll_pam(mut rt: ShellRuntime, mut pam: PamTable, now_ms: u6
                 rt.eng.invoke_handler(node_id, "onPamMessage", none)
             }
             let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
-            args.push(.Int { v: if ok { 0i64 } else { 1i64 } }) // PamResult.Success / Failed
+            args.push(.Int { v: if ok { 0i64 } else { 3i64 } }) // PamResult.Success / Failed
             rt.eng.invoke_handler(node_id, "onCompleted", args)
             rt.eng.flush_bindings()
         } else {
@@ -1790,7 +1790,7 @@ test "PamContext enforces wrong-password failure and 10-attempt lockout asynchro
             rt.poll_pam(mut pam, 10_000u64 + tries.to_u64() * 10u64)
             tries += 1u32
         }
-        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "res")) == 1i64 // PamResult.Failed
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "res")) == 3i64 // PamResult.Failed
         assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "errs")) >= 1i64
     }
 }

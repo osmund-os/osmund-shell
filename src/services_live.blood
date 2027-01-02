@@ -322,6 +322,100 @@ pub fn greetd_encode_frame(json_body: str) -> Vec<u8> {
     out
 }
 
+pub fn greetd_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    let bs: [u8] = s
+    for b in bs {
+        if b == 34u8 { out.push_str("\\\"") }
+        else if b == 92u8 { out.push_str("\\\\") }
+        else if b == 10u8 { out.push_str("\\n") }
+        else if b == 13u8 { out.push_str("\\r") }
+        else if b == 9u8 { out.push_str("\\t") }
+        else if b >= 32u8 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+/// Persistent non-blocking Unix socket connection to `$GREETD_SOCK` (4-byte LE length-prefixed JSON).
+pub struct GreetdConn {
+    pub connected: bool
+    priv fd: Option<std.os.Fd>
+    priv read_buf: Vec<u8>
+}
+
+pub fn GreetdConn.new() -> GreetdConn {
+    GreetdConn { connected: false, fd: Option.None, read_buf: Vec.with_capacity(1024u64) }
+}
+
+pub fn GreetdConn.disconnect(mut g: GreetdConn) needs { std.sys.Net } {
+    let old = std.mem.replace(mut g.fd, Option.None)
+    if move old is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    g.connected = false
+    g.read_buf.clear()
+}
+
+pub fn GreetdConn.close(move g: GreetdConn) needs { std.sys.Net } {
+    let GreetdConn { connected: _, fd, read_buf: _ } = move g
+    if move fd is .Some(f) { std.sys.Net.close_quiet(move f) }
+}
+
+pub fn GreetdConn.ensure_connected(mut g: GreetdConn) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if g.connected && g.fd is .Some(_) { return true }
+    let .Some(sock) = std.sys.Env.var("GREETD_SOCK") else { return false }
+    if sock.is_empty() { return false }
+    try {
+        let fd = std.sys.Unix.connect(sock)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let prev = std.mem.replace(mut g.fd, Option.Some(move fd))
+        if move prev is .Some(old_fd) { std.sys.Net.close_quiet(move old_fd) }
+        g.connected = true
+        true
+    } catch {
+        _ => {
+            g.connected = false
+            false
+        }
+    }
+}
+
+pub fn GreetdConn.send_json(mut g: GreetdConn, json_body: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    if !g.ensure_connected() { return false }
+    let frame = greetd_encode_frame(json_body)
+    if g.fd is .Some(fd) {
+        let ok: Option<()> = try std.sys.Net.send(fd, frame)
+        if ok is .Some(_) { return true }
+    }
+    g.disconnect()
+    false
+}
+
+pub fn GreetdConn.poll_messages(mut g: GreetdConn) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = Vec.new()
+    if g.fd is .Some(fd) {
+        let tmp = std.bytes.Bytes.with_capacity(1024u64)
+        let got: Option<u64> = try std.sys.Net.recv_upto(fd, mut tmp, 16384u64)
+        if got is .Some(n) && n > 0u64 {
+            let bs: [u8] = tmp
+            for i in 0..n { g.read_buf.push(bs[i]) }
+        }
+    }
+    while g.read_buf.len() >= 4u64 {
+        let flen = g.read_buf[0u64].to_u64()
+            | (g.read_buf[1u64].to_u64() << 8u64)
+            | (g.read_buf[2u64].to_u64() << 16u64)
+            | (g.read_buf[3u64].to_u64() << 24u64)
+        if flen > 65536u64 { g.read_buf.clear(); break }
+        if g.read_buf.len() < 4u64 + flen { break }
+        let msg = std.text.from_utf8_slice(g.read_buf[4u64..(4u64 + flen)]) ?? ""
+        out.push(move msg)
+        let rest: Vec<u8> = Vec.with_capacity(g.read_buf.len() - 4u64 - flen)
+        for i in (4u64 + flen)..g.read_buf.len() { rest.push(g.read_buf[i]) }
+        g.read_buf = move rest
+    }
+    out
+}
+
 pub fn greetd_send_request(json_body: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
     let .Some(sock) = std.sys.Env.var("GREETD_SOCK") else { return .None }
     let frame = greetd_encode_frame(json_body)

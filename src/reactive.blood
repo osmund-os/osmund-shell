@@ -770,6 +770,14 @@ pub struct PamRequest {
     pub secret: str
 }
 
+pub struct GreetdCmd {
+    pub kind: str
+    pub arg1: str
+    pub list1: Vec<str>
+    pub list2: Vec<str>
+    pub exit_after: bool
+}
+
 pub struct Engine {
     pub intern: osmund_shell.intern.Interner
     pub heap: osmund_shell.value.ValueHeap
@@ -840,6 +848,11 @@ pub struct Engine {
     pub polkit_flow: osmund_shell.services_live.PolkitFlowState
     pub pam_flow: osmund_shell.services_live.PamFlowState
     pub pam_requests: Vec<PamRequest>
+    pub greetd_available: bool
+    pub greetd_state: i64
+    pub greetd_user: str
+    pub greetd_launched: bool
+    pub greetd_cmds: Vec<GreetdCmd>
     pub canvases: Map<u32, osmund_shell.canvas.Canvas2D>
     /// Animations that are playing
     pub plays: Vec<osmund_shell.animation.Play>
@@ -1024,6 +1037,11 @@ pub fn Engine.new() -> Engine {
             response_required: false, message: "", last_result: 0i64
         }
         pam_requests: Vec.new()
+        greetd_available: false
+        greetd_state: 0i64
+        greetd_user: ""
+        greetd_launched: false
+        greetd_cmds: Vec.new()
         canvases: Map.new()
         plays: Vec.new()
         behaviors: Map.new()
@@ -2682,6 +2700,26 @@ priv fn Engine.dispatch_connections(mut e: Engine, target_node: u32, handler_nam
                     } else if e.nodes[ci].methods.contains(handler_name) {
                         let _ = e.invoke_method(cid, handler_name, args)
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches a signal handler on any `Connections` node whose `target` is a named global singleton (e.g. `Greetd`).
+pub fn Engine.dispatch_global_signal(mut e: Engine, gname: str, handler_name: str, args: [osmund_shell.value.QmlVal]) {
+    let n = e.connections.len()
+    for i in 0..n {
+        let cid = e.connections[i]
+        let ci = cid.to_u64()
+        if ci >= e.nodes.len() || !e.nodes[ci].alive { continue }
+        let tv = e.nodes[ci].props.get_view(osmund_shell.intern.SYM_TARGET)
+        if tv is .Some(v) {
+            if v is .Str { v: s } && s == "__GLOBAL__$gname" {
+                if e.nodes[ci].handlers.contains(handler_name) {
+                    e.invoke_handler(cid, handler_name, args)
+                } else if e.nodes[ci].methods.contains(handler_name) {
+                    let _ = e.invoke_method(cid, handler_name, args)
                 }
             }
         }
@@ -6738,6 +6776,12 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "Limited" { return .Int { v: 3i64 } }
         if prop == "Full" { return .Int { v: 4i64 } }
     }
+    if gname == "Greetd" {
+        if prop == "available" { return .Bool { v: e.greetd_available } }
+        if prop == "state" { return .Int { v: e.greetd_state } }
+        if prop == "user" { return .Str { v: e.greetd_user.clone() } }
+        if prop == "launched" { return .Bool { v: e.greetd_launched } }
+    }
     if gname == "GreetdState" {
         if prop == "Inactive" { return .Int { v: 0i64 } }
         if prop == "ReadyToLaunch" { return .Int { v: 1i64 } }
@@ -7100,6 +7144,38 @@ priv fn Engine.eval_builtin_call(
         if method == "exit" {
             e.exit_requested = true
             e.exit_code = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]).to_u8() } else { 0u8 }
+            return .Undefined
+        }
+    }
+    if gname == "Greetd" {
+        if method == "createSession" && args.len() >= 1u64 {
+            let u = osmund_shell.value.to_string(args[0u64])
+            e.greetd_user = u.clone()
+            e.greetd_state = 2i64 // Authenticating
+            e.greetd_cmds.push(GreetdCmd { kind: "create_session", arg1: move u, list1: Vec.new(), list2: Vec.new(), exit_after: false })
+            return .Undefined
+        }
+        if method == "respond" {
+            let r = if args.len() >= 1u64 { osmund_shell.value.to_string(args[0u64]) } else { "" }
+            e.greetd_cmds.push(GreetdCmd { kind: "respond", arg1: move r, list1: Vec.new(), list2: Vec.new(), exit_after: false })
+            return .Undefined
+        }
+        if method == "launch" && args.len() >= 1u64 {
+            let cmd: Vec<str> = Vec.new()
+            if args[0u64] is .Array { id } {
+                for k in 0..e.heap.arr_len(id) { cmd.push(osmund_shell.value.to_string(e.heap.arr_get(id, k))) }
+            }
+            let env_v: Vec<str> = Vec.new()
+            if args.len() >= 2u64 && (args[1u64] is .Array { id }) {
+                for k in 0..e.heap.arr_len(id) { env_v.push(osmund_shell.value.to_string(e.heap.arr_get(id, k))) }
+            }
+            let exit_after = if args.len() >= 3u64 { osmund_shell.value.to_bool(args[2u64]) } else { true }
+            e.greetd_cmds.push(GreetdCmd { kind: "launch", arg1: "", list1: move cmd, list2: move env_v, exit_after })
+            return .Undefined
+        }
+        if method == "cancelSession" {
+            e.greetd_state = 0i64
+            e.greetd_cmds.push(GreetdCmd { kind: "cancel", arg1: "", list1: Vec.new(), list2: Vec.new(), exit_after: false })
             return .Undefined
         }
     }

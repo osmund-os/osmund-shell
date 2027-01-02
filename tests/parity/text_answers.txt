@@ -1,0 +1,33 @@
+start José 😀 Smith|13|13|13|
+page one two three four five six seven eight
+moved José 😀 Smith|2|2|2|
+insert-at-cursor Joxysé 😀 Smith|4|4|4|
+insert-before AJoxysé 😀 Smith|5|5|5|
+insert-after AJoxysé 😀 SmithZ|5|5|5|
+remove-before Joxysé 😀 SmithZ|4|4|4|
+remove José 😀 SmithZ|2|2|2|
+steady c2 c4 c5 c4 c2
+select José 😀 SmithZ|4|1|4|osé
+select-back José 😀 SmithZ|1|1|4|osé
+deselect José 😀 SmithZ|1|1|1|
+all José 😀 SmithZ|14|0|14|José 😀 SmithZ
+word José 😀 SmithZ|14|8|14|SmithZ
+drag José 😀 SmithZ|3|1|3|os
+drag-words José 😀 SmithZ|0|0|14|José 😀 SmithZ
+part José|😀
+length 14 44 3
+given abc|3|3|3||false
+undone abctrue
+redone abcd
+page-moved one two three four five six seven eight
+page-insert zero one two three four five six seven eight
+password 12 false
+limit a12bc|5|5|5|
+there-and-back true
+on-a-page true,true,true,true,true,true,true,true,true
+lines-down true
+caret 0 true
+caret-moved true
+right-to-left false
+beyond 4 0
+cleared |0|0|0|

@@ -1,0 +1,216 @@
+/// OSmund Shell — what is being edited in a text field: the cursor, what is selected, and the way back
+///
+/// Places are bytes here, always at the edge of a letter as a person sees it: an emoji, a flag or an e with its
+/// accent is one. Scripts count as JavaScript does (`osmund_shell.strings`).
+namespace osmund_shell.edit
+
+/// Steps that can be undone.
+const MOST_PAST: u64 = 200u64
+
+priv struct Past {
+    pub text: str
+    pub cursor: u64
+    pub anchor: u64
+}
+
+pub struct Edit {
+    pub node: u32
+    pub cursor: u64
+    /// Where the selection began; the same as `cursor` when nothing is selected
+    pub anchor: u64
+    undo: Vec<Past>
+    redo: Vec<Past>
+    /// Letters typed one after another are undone together
+    typing: bool
+    /// The place along the line that going up and down keeps to; -1 when it is the cursor's own
+    pub along: i32
+}
+
+pub fn Edit.new(node: u32, at: u64) -> Edit { Edit { node: node, cursor: at, anchor: at, undo: Vec.new(), redo: Vec.new(), typing: false, along: -1i32 } }
+
+pub fn Edit.first(e: Edit) -> u64 { std.num.min(e.cursor, e.anchor) }
+pub fn Edit.last(e: Edit) -> u64 { std.num.max(e.cursor, e.anchor) }
+pub fn Edit.can_undo(e: Edit) -> bool { e.undo.len() > 0u64 }
+pub fn Edit.can_redo(e: Edit) -> bool { e.redo.len() > 0u64 }
+
+/// Another text was put in from outside: nothing of before counts.
+pub fn Edit.restart(mut e: Edit, at: u64) {
+    e.cursor = at
+    e.anchor = at
+    e.undo.clear()
+    e.redo.clear()
+    e.typing = false
+    e.along = -1i32
+}
+
+/// Moves the cursor; with `select` the selection follows it.
+pub fn Edit.go(mut e: Edit, text: str, to: u64, select: bool) {
+    e.cursor = edge_before(text, to)
+    if !select { e.anchor = e.cursor }
+    e.typing = false
+    e.along = -1i32
+}
+
+/// The text with `from..to` replaced. The cursor goes behind what came in.
+pub fn Edit.change(mut e: Edit, text: str, from: u64, to: u64, with: str, typed: bool) -> str {
+    let a = std.num.min(text.floor_char_boundary(from), text.len())
+    let b = std.num.max(std.num.min(text.floor_char_boundary(to), text.len()), a)
+    let goes_on = typed && e.typing && a == b && a == e.cursor && !with.starts_with(" ") && !with.starts_with("\n")
+    if !goes_on {
+        if e.undo.len() >= MOST_PAST { let _ = try e.undo.remove(0u64) }
+        e.undo.push(Past { text: text.clone(), cursor: e.cursor, anchor: e.anchor })
+    }
+    e.redo.clear()
+    e.typing = typed
+    e.along = -1i32
+    let out = text[0u64..a].clone()
+    out.push(with)
+    e.cursor = out.len()
+    e.anchor = e.cursor
+    out.push(text[b..text.len()])
+    out
+}
+
+/// One step back, or forward again with `again`. None when there is none.
+pub fn Edit.step(mut e: Edit, text: str, again: bool) -> Option<str> {
+    let now = Past { text: text.clone(), cursor: e.cursor, anchor: e.anchor }
+    let was: Option<Past> = if again { try e.redo.pop() } else { try e.undo.pop() }
+    let .Some(p) = move was else { return .None }
+    if again { e.undo.push(move now) } else { e.redo.push(move now) }
+    e.cursor = p.cursor
+    e.anchor = p.anchor
+    e.typing = false
+    e.along = -1i32
+    .Some(p.text.clone())
+}
+
+// ---- letters ----
+
+/// Belongs to the letter before it: accents of their own, joiners, skin tones, keycaps.
+priv fn is_tail(c: u32) -> bool {
+    (c >= 0x300u32 && c <= 0x36Fu32) || c == 0x200Du32 || (c >= 0xFE00u32 && c <= 0xFE0Fu32) || c == 0x20E3u32 || (c >= 0x1F3FBu32 && c <= 0x1F3FFu32) || (c >= 0xE0020u32 && c <= 0xE007Fu32)
+}
+priv fn is_flag(c: u32) -> bool { c >= 0x1F1E6u32 && c <= 0x1F1FFu32 }
+
+/// Where the letter at `at` ends.
+pub fn next_letter(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let (c, to) = osmund_shell.font.decode_utf8_at(s, at)
+    if c == 10u32 { return to }
+    let half = is_flag(c)
+    let open = false
+    while to < s.len() {
+        let (n, after) = osmund_shell.font.decode_utf8_at(s, to)
+        if n == 10u32 || !(open || is_tail(n) || (half && is_flag(n))) { break }
+        open = n == 0x200Du32
+        half = false
+        to = after
+    }
+    to
+}
+
+/// The nearest edge of a letter at or before `at`.
+pub fn edge_before(s: str, at: u64) -> u64 {
+    if at >= s.len() { return s.len() }
+    let b: [u8] = s
+    // Letters don't go past the end of a line, so that is a good place to begin
+    let from = at
+    while from > 0u64 && b[from - 1u64] != 10u8 { from -= 1u64 }
+    while from < s.len() {
+        let to = next_letter(s, from)
+        if to > at { return from }
+        from = to
+    }
+    from
+}
+
+/// Where the letter before `at` begins.
+pub fn letter_before(s: str, at: u64) -> u64 { if at == 0u64 { 0u64 } else { edge_before(s, std.num.min(at, s.len()) - 1u64) } }
+
+priv fn is_word_at(s: str, at: u64) -> bool {
+    if at >= s.len() { return false }
+    let c = osmund_shell.font.decode_utf8_at(s, at).0
+    (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32
+        || (c >= 0xC0u32 && c != 0xD7u32 && c != 0xF7u32 && (c < 0x2000u32 || c > 0x2BFFu32) && !(c >= 0x3000u32 && c <= 0x303Fu32) && !(c >= 0xFE00u32 && c <= 0xFE0Fu32) && c < 0x1F000u32)
+}
+
+/// The word around a place; what lies between two words when it is in none.
+pub fn word_at(s: str, at: u64) -> (u64, u64) {
+    let here = edge_before(s, at)
+    // At the very end of a word it is that word
+    if here > 0u64 && !is_word_at(s, here) && is_word_at(s, letter_before(s, here)) { here = letter_before(s, here) }
+    let kind = is_word_at(s, here)
+    let from = here
+    while from > 0u64 && is_word_at(s, letter_before(s, from)) == kind { from = letter_before(s, from) }
+    let to = here
+    while to < s.len() && is_word_at(s, to) == kind { to = next_letter(s, to) }
+    (from, to)
+}
+
+/// Where Ctrl with an arrow goes: the next beginning of a word, or the one before.
+pub fn word_step(s: str, at: u64, forward: bool) -> u64 {
+    let p = at
+    if forward {
+        while p < s.len() && is_word_at(s, p) { p = next_letter(s, p) }
+        while p < s.len() && !is_word_at(s, p) { p = next_letter(s, p) }
+    } else {
+        while p > 0u64 && !is_word_at(s, letter_before(s, p)) { p = letter_before(s, p) }
+        while p > 0u64 && is_word_at(s, letter_before(s, p)) { p = letter_before(s, p) }
+    }
+    p
+}
+
+/// Whether a text runs from right to left: its first letter that has a direction does.
+pub fn is_right_to_left(s: str) -> bool {
+    let at = 0u64
+    while at < s.len() {
+        let (n, next) = osmund_shell.font.decode_utf8_at(s, at)
+        at = std.num.max(next, at + 1u64)
+        if (n >= 0x590u32 && n <= 0x8FFu32) || (n >= 0xFB1Du32 && n <= 0xFDFFu32) || (n >= 0xFE70u32 && n <= 0xFEFCu32) { return true }
+        if (n >= 65u32 && n <= 90u32) || (n >= 97u32 && n <= 122u32) || (n >= 0xC0u32 && n < 0x590u32) || (n >= 0x900u32 && n < 0x2000u32) || (n >= 0x3040u32 && n < 0xD800u32) { return false }
+    }
+    false
+}
+
+test "a cursor steps over whole letters" {
+    let s = "ae\u{301}🇬🇧👨‍👩‍👧👍🏽x"
+    let at = 0u64
+    let n = 0u64
+    while at < s.len() { at = next_letter(s, at); n += 1u64 }
+    assert n == 6u64
+    while at > 0u64 { at = letter_before(s, at); n -= 1u64 }
+    assert n == 0u64
+    for i in 0..s.len() { let p = edge_before(s, i); assert p <= i && (p == 0u64 || next_letter(s, letter_before(s, p)) == p) }
+    assert next_letter("🇬🇧🇫🇷", 0u64) == 8u64
+    assert next_letter("a\n\u{301}", 0u64) == 1u64
+}
+
+test "words are found in any alphabet" {
+    let s = "né à-b, Зоя 😀!"
+    assert word_at(s, 1u64) == (0u64, 3u64)
+    assert word_at(s, 3u64) == (0u64, 3u64)
+    let found: Option<u64> = try s.find("З")
+    let z = found ?? 0u64
+    assert word_at(s, z + 2u64) == (z, z + 6u64)
+    assert word_step(s, 0u64, true) == 4u64
+    assert word_step(s, s.len(), false) == z
+    assert is_right_to_left("12 עברית") && !is_right_to_left("abc עברית") && !is_right_to_left("")
+}
+
+test "typing is undone by words, and done again" {
+    let e = Edit.new(0u32, 0u64)
+    let t = ""
+    for c in ["h", "é", " ", "y", "o"] { t = e.change(t, e.cursor, e.cursor, c, true) }
+    assert t == "hé yo" && e.cursor == 6u64
+    t = e.step(t, false) ?? "?"
+    assert t == "hé"
+    t = e.step(t, false) ?? "?"
+    assert t == "" && !e.can_undo()
+    t = e.step(t, true) ?? "?"
+    t = e.step(t, true) ?? "?"
+    assert t == "hé yo" && e.cursor == 6u64 && !e.can_redo()
+    e.go(t, 2u64, true)
+    assert e.first() == 1u64 && e.last() == 6u64
+    t = e.change(t, e.first(), e.last(), "", false)
+    assert t == "h" && e.cursor == 1u64
+}

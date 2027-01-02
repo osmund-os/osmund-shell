@@ -40,7 +40,6 @@ pub struct ShellRuntime {
     pub eng: osmund_shell.reactive.Engine
     pub layout: osmund_shell.layout.LayoutEngine
     pub renderer: osmund_shell.render.Renderer
-    pub font_eng: osmund_shell.font.FontEngine
     pub laid_out: bool
     pub hypr_sock_cmd: str
     priv hypr_seen: str
@@ -106,7 +105,6 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         eng: move eng
         layout: osmund_shell.layout.LayoutEngine.new()
         renderer: osmund_shell.render.Renderer.new_lazy()
-        font_eng: osmund_shell.font.FontEngine.new()
         laid_out: false
         hypr_sock_cmd: ""
         hypr_seen: ""
@@ -817,7 +815,7 @@ pub fn ShellRuntime.purge_layout_package_caches(mut rt: ShellRuntime) {
     rt.qml_path_cache.clear()
     rt.loaded_qmldirs.clear()
     rt.opened.clear()
-    rt.font_eng.clear_asset_caches()
+    rt.eng.fonts.clear_asset_caches()
 }
 
 /// Watches `~/.config/osmund/current/layout.json` (with `~/.config/obuntu/current/layout.json` fallback)
@@ -995,9 +993,9 @@ pub fn ShellRuntime.poll_frames(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_f
         rt.live = true
         let under = rt.show_below(mut ctx, i, now_ms)
         // What was shown last isn't what there is now
-        if !under && rt.eng.nodes[i].hole { let _ = rt.font_eng.pictures.forget(id) }
+        if !under && rt.eng.nodes[i].hole { let _ = rt.eng.fonts.pictures.forget(id) }
         if under { below.push(id) }
-        else if rt.font_eng.pictures.look(id, rt.eng.nodes[i].picture, now_ms) {
+        else if rt.eng.fonts.pictures.look(id, rt.eng.nodes[i].picture, now_ms) {
             rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
             rt.eng.damage_dirty = true
         }
@@ -1006,7 +1004,7 @@ pub fn ShellRuntime.poll_frames(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_f
             rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
             rt.eng.damage_dirty = true
         }
-        let stale = rt.font_eng.pictures.is_stale(id, now_ms)
+        let stale = rt.eng.fonts.pictures.is_stale(id, now_ms)
         rt.eng.set_prop(id, "stale", .Bool { v: stale })
         // What a program has to write for nobody to have to scale it
         let fine = std.num.max(osmund_shell.wl_ffi.fine_scale(ctx), osmund_shell.layout.WHOLE)
@@ -1044,7 +1042,7 @@ priv fn ShellRuntime.show_below(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_f
             return false
         }
         if osmund_shell.wl_ffi.show_under(mut ctx, rt.eng.nodes[win].surface_id, rt.eng.nodes[i].id, move found, place) {
-            if rt.font_eng.pictures.note(rt.eng.nodes[i].id, rt.eng.nodes[i].picture, head, now_ms) {
+            if rt.eng.fonts.pictures.note(rt.eng.nodes[i].id, rt.eng.nodes[i].picture, head, now_ms) {
                 rt.eng.nodes[i].paint_no = rt.eng.nodes[i].paint_no.wrapping_add(1u32)
                 rt.eng.damage_dirty = true
             }
@@ -1053,7 +1051,7 @@ priv fn ShellRuntime.show_below(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_f
     }
     // Missing, or just being made again: the last picture stays for a moment
     rt.eng.nodes[i].hole && osmund_shell.wl_ffi.has_under(ctx, rt.eng.nodes[i].id)
-        && !osmund_shell.picture.has_ended(rt.eng.nodes[i].picture) && !rt.font_eng.pictures.is_stale(rt.eng.nodes[i].id, now_ms)
+        && !osmund_shell.picture.has_ended(rt.eng.nodes[i].picture) && !rt.eng.fonts.pictures.is_stale(rt.eng.nodes[i].id, now_ms)
 }
 
 /// Fires due `Timer` nodes based on monotonic millisecond clock.
@@ -1434,25 +1432,26 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) {
             let kind = rt.eng.nodes[i].kind
             if (kind != .Text && kind != .TextInput) || !rt.eng.nodes[i].alive { continue }
             let id = rt.eng.nodes[i].id
-            let mode = if kind == .Text { rt.eng.nodes[i].wrap } else { 0i32 }
+            let mode = if kind == .Text || rt.eng.nodes[i].many_lines { rt.eng.nodes[i].wrap } else { 0i32 }
             // The width to wrap to is only known after the first pass
             let wrap_w = if mode != 0i32 { rt.eng.nodes[i].seen_w } else { 0i32 }
             let key = ((rt.eng.nodes[i].text_hash ^ rt.eng.nodes[i].font_px.to_u64())
                 .wrapping_mul(1099511628211u64) ^ wrap_w.to_u64()).wrapping_mul(1099511628211u64) | 1u64
             if rt.eng.nodes[i].text_key == key { continue }
             rt.eng.nodes[i].text_key = key
+            rt.eng.nodes[i].mark_key = 0u64
             let px = rt.eng.nodes[i].font_px
             let weight = rt.eng.nodes[i].font_weight
-            let lines = rt.font_eng.break_lines(rt.eng.nodes[i].font_family, px, weight, rt.eng.nodes[i].text, wrap_w, mode)
+            let lines = rt.eng.fonts.break_lines(rt.eng.nodes[i].font_family, px, weight, rt.eng.nodes[i].text, wrap_w, mode)
             let most = rt.eng.nodes[i].max_lines
             let cut = most > 0i32 && lines.len().to_i32() > most
             if cut { lines.truncate(most.to_u64()) }
             // As wide as its longest line would be without wrapping
             let tw: i32 = 0i32
             for ln in rt.eng.nodes[i].text.split("\n") {
-                tw = std.num.max(tw, rt.font_eng.measure_text(rt.eng.nodes[i].font_family, px, weight, ln).0)
+                tw = std.num.max(tw, rt.eng.fonts.measure_text(rt.eng.nodes[i].font_family, px, weight, ln).0)
             }
-            let (_w, th, _a, _d) = rt.font_eng.measure_text(rt.eng.nodes[i].font_family, px, weight, "")
+            let (_w, th, _a, _d) = rt.eng.fonts.measure_text(rt.eng.nodes[i].font_family, px, weight, "")
             rt.eng.nodes[i].implicit_w = tw.to_f64()
             rt.eng.nodes[i].implicit_h = (th * lines.len().to_i32()).to_f64()
             rt.eng.nodes[i].wrapped = ""
@@ -1469,6 +1468,15 @@ pub fn ShellRuntime.settle_layout(mut rt: ShellRuntime) {
             rt.eng.mark_dependents_dirty(id, osmund_shell.intern.SYM_IMPLICIT_HEIGHT)
         }
         rt.layout.compute_with(mut rt.eng.nodes, rt.eng.kinds, rt.eng.shape_no, rt.eng.root_node, rt.vp_width, rt.vp_height)
+        for at in 0..rt.eng.kinds.texts.len() {
+            let i = rt.eng.kinds.texts[at].to_u64()
+            if rt.eng.nodes[i].kind != .TextInput || !rt.eng.nodes[i].alive { continue }
+            // Another font or another size puts the cursor somewhere else
+            let now = (rt.eng.nodes[i].text_key ^ rt.eng.nodes[i].comp_w.to_u64() ^ (rt.eng.nodes[i].comp_h.to_u64() << 24u64)) ^ ((rt.eng.nodes[i].echo_mode + rt.eng.nodes[i].h_align * 8i32 + rt.eng.nodes[i].v_align * 1024i32).to_u64() << 40u64)
+            if rt.eng.nodes[i].mark_key == now { continue }
+            rt.eng.nodes[i].mark_key = now
+            rt.eng.sync_edit(rt.eng.nodes[i].id)
+        }
         // A popup's place depends on where what it's anchored to has come to lie
         let moved = rt.eng.place_popups(rt.vp_width, rt.vp_height)
         // Only what shows has been given a place, and only what is as big as its contents a size
@@ -1543,8 +1551,8 @@ priv fn ShellRuntime.text_runs(
         if i >= rt.eng.nodes.len() { continue }
         let kind = rt.eng.nodes[i].kind
         if (kind != .Text && kind != .TextInput) || !rt.eng.nodes[i].computed_visible || rt.eng.nodes[i].text.is_empty() { continue }
-        let c = rt.eng.nodes[i].color
-        let a = std.num.clamp((((c >> 24u32) & 0xFFu32).to_f64() * rt.eng.nodes[i].eff_opacity).to_i64(), 0i64, 255i64).to_u8()
+        let c = osmund_shell.text.ink(rt.eng.nodes[i])
+        let a = (c >> 24u32).to_u8()
         if a == 0u8 { continue }
         let clip = osmund_shell.layout.Rect { x: 0i32, y: 0i32, w: win_w, h: win_h }
         if rt.eng.nodes[i].has_clip {
@@ -1552,24 +1560,34 @@ priv fn ShellRuntime.text_runs(
                 x: rt.eng.nodes[i].clip_x - win_x, y: rt.eng.nodes[i].clip_y - win_y, w: rt.eng.nodes[i].clip_w, h: rt.eng.nodes[i].clip_h
             })
         }
+        if rt.eng.nodes[i].clip {
+            clip = osmund_shell.layout.Rect.intersect(clip, osmund_shell.layout.Rect { x: rt.eng.nodes[i].abs_x - win_x, y: rt.eng.nodes[i].abs_y - win_y, w: rt.eng.nodes[i].comp_w, h: rt.eng.nodes[i].comp_h })
+        }
         if clip.is_empty() { continue }
         let clip_r = ui.Rect.new(clip.x.to_f32(), clip.y.to_f32(), clip.w.to_f32(), clip.h.to_f32())
         let fam = rt.eng.nodes[i].font_family.clone()
         let weight = rt.eng.nodes[i].font_weight
         let px = std.num.clamp(rt.eng.nodes[i].font_px, 6i32, 160i32)
         let base = osmund_shell.wl_ffi.face_for(mut ctx, fam, weight)
-        for ln in osmund_shell.text.lines(rt.eng.nodes[i], mut rt.font_eng) {
+        for ln in osmund_shell.text.lines(rt.eng.nodes[i], mut rt.eng.fonts) {
             if osmund_shell.text.is_covered(rt.eng.nodes, rt.win_paint, pi, ln) { continue }
+            for (from, to, picked) in osmund_shell.text.stretches(rt.eng.nodes[i], ln) {
+            let clip_r = if picked || from > ln.x || to < ln.x + ln.w {
+                let c = osmund_shell.layout.Rect.intersect(clip, osmund_shell.layout.Rect { x: from - win_x, y: ln.y - win_y, w: to - from, h: ln.h })
+                ui.Rect.new(c.x.to_f32(), c.y.to_f32(), c.w.to_f32(), c.h.to_f32())
+            } else { clip_r }
+            let c = if picked { rt.eng.nodes[i].mark_text } else { c }
             let x = ln.x - win_x
             for p in osmund_shell.text.pieces(ln.text, base) {
                 let part = ln.text[p.from..p.to].clone()
-                let w = rt.font_eng.measure_text(fam, px, weight, part).0
+                let w = rt.eng.fonts.measure_text(fam, px, weight, part).0
                 let off = bytes.len().to_u32()
                 bytes.push_str(part)
                 let r = ui.Rect.new(x.to_f32(), (ln.y - win_y).to_f32(), std.num.max(w, 1i32).to_f32() + 2.0f32, ln.h.to_f32())
                 runs.push(ui.engine.text_run(r, clip_r, off, part.len().to_u32(), px.to_f32(), p.face, 0u8,
                     ((c >> 16u32) & 0xFFu32).to_u8(), ((c >> 8u32) & 0xFFu32).to_u8(), (c & 0xFFu32).to_u8(), a))
                 x += w
+            }
             }
         }
     }
@@ -1611,18 +1629,18 @@ test "WlSessionLock refuses instead of pretending" {
 
 /// Loads the fonts the layout asked for by name, for a shell that draws its own text.
 priv fn ShellRuntime.find_faces(mut rt: ShellRuntime) -> bool needs { std.sys.Fs, std.sys.Process } {
-    if rt.font_eng.live || !rt.font_eng.find_faces() { return false }
+    if rt.eng.fonts.live || !rt.eng.fonts.find_faces() { return false }
     for i in 0..rt.eng.nodes.len() { rt.eng.nodes[i].text_key = 0u64 }
     true
 }
 
 /// Asks the host for the text widths the layout guessed at. True when it answered any.
 priv fn ShellRuntime.learn_widths(mut rt: ShellRuntime, mut ctx: osmund_shell.wl_ffi.OssCtx) -> bool needs { ui.WindowHost } {
-    let wants = std.mem.replace(mut rt.font_eng.wants, Vec.new())
+    let wants = std.mem.replace(mut rt.eng.fonts.wants, Vec.new())
     let learned = false
     for w in wants {
         if osmund_shell.wl_ffi.measure(mut ctx, w.family, w.weight, w.px, w.text) is .Some(got) {
-            rt.font_eng.learn_width(w.key, got)
+            rt.eng.fonts.learn_width(w.key, got)
             learned = true
         }
     }
@@ -1637,7 +1655,7 @@ pub fn ShellRuntime.present_wayland(
     mut ctx: osmund_shell.wl_ffi.OssCtx,
 ) needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, std.sys.Process, osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.os.Libc, std.sys.Clock } {
     rt.unsent = false
-    rt.font_eng.live = !osmund_shell.wl_ffi.draws_text(ctx)
+    rt.eng.fonts.live = !osmund_shell.wl_ffi.draws_text(ctx)
     let fine_now = osmund_shell.wl_ffi.fine_scale(ctx)
     if fine_now > 0i32 && fine_now != rt.eng.screen_scale {
         rt.eng.screen_scale = fine_now
@@ -1646,7 +1664,7 @@ pub fn ShellRuntime.present_wayland(
     if rt.eng.layout_dirty || !rt.laid_out { rt.settle_layout() } else { rt.eng.paint_canvases() }
     // Eliding and wrapping try one width after another, so it takes a few rounds
     let round: u32 = 0u32
-    while round < 6u32 && ((rt.font_eng.wants.len() > 0u64 && rt.learn_widths(mut ctx)) || rt.find_faces()) {
+    while round < 6u32 && ((rt.eng.fonts.wants.len() > 0u64 && rt.learn_widths(mut ctx)) || rt.find_faces()) {
         rt.settle_layout()
         round += 1u32
     }
@@ -1839,7 +1857,7 @@ pub fn ShellRuntime.present_wayland(
             rt.surfaces[s_idx].renderer.skip_text = !osmund_shell.wl_ffi.draws_text(ctx)
             let dmg = rt.surfaces[s_idx].renderer.render_frame_rich_scaled(
                 rt.eng.nodes, rt.win_paint, 0x00000000u32, false,
-                win_x, win_y, rt.surfaces[s_idx].scale, mut rt.font_eng, rt.eng.canvases,
+                win_x, win_y, rt.surfaces[s_idx].scale, mut rt.eng.fonts, rt.eng.canvases,
             )
             if !dmg.is_empty() {
                 if !osmund_shell.wl_ffi.draws_text(ctx) {
@@ -1864,9 +1882,9 @@ pub fn ShellRuntime.present_wayland(
             }
         }
     }
-    rt.font_eng.pictures.tidy(rt.eng.nodes)
+    rt.eng.fonts.pictures.tidy(rt.eng.nodes)
     // Drawing asked for widths nobody had measured yet: draw once more when they are
-    if rt.font_eng.wants.len() > 0u64 && rt.surfaces.len() > 0u64 { rt.eng.layout_dirty = true }
+    if rt.eng.fonts.wants.len() > 0u64 && rt.surfaces.len() > 0u64 { rt.eng.layout_dirty = true }
 }
 
 // =========================================================================
@@ -2734,7 +2752,7 @@ test "runtime full feature parity: Canvas2D paint, ListModel, TextInput typing, 
         rt.renderer.resize(320i32, 200i32)
         let _ = rt.renderer.render_frame_rich(
             rt.eng.nodes, rt.layout.paint_list, 0xFF040B1Cu32, true,
-            mut rt.font_eng, rt.eng.canvases,
+            mut rt.eng.fonts, rt.eng.canvases,
         )
         assert rt.renderer.fb[4u64 * 320u64 + 4u64] == 0xFFC8102Eu32
 
@@ -3000,7 +3018,7 @@ test "renderer visual parity: LinearGradient, PathSvg Shape, Dual-Kawase Backdro
         rt.renderer.resize(120i32, 80i32)
         let _ = rt.renderer.render_frame_rich(
             rt.eng.nodes, rt.layout.paint_list, 0xFF040B1Cu32, true,
-            mut rt.font_eng, rt.eng.canvases,
+            mut rt.eng.fonts, rt.eng.canvases,
         )
         // Gradient top row is red, bottom row is blue; each row has the colour of its middle
         assert rt.renderer.fb[0u64 * 120u64 + 10u64] == 0xFFFC0003u32
@@ -3265,7 +3283,7 @@ test "modular layout package switch loads active package QML and purges uninstal
         assert rt.eng.tz_off_ms == 3_600_000i64
         assert rt.eng.tz_steps.len() == 1u64
         assert rt.resolve_local_qml(0u32, "Taskbar") is .None
-        assert rt.font_eng.cached_image_count() == 0u64
+        assert rt.eng.fonts.cached_image_count() == 0u64
         assert rt.hot_reload_count == 1u64
     }
 }

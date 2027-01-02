@@ -101,7 +101,7 @@ jobs:
           OSMUND_SHELL_DISPLAY: direct
           OSMUND_REQUIRE_INPUT: "1"
         run: |
-          sudo apt-get install -y --no-install-recommends wlrctl wtype grim
+          sudo apt-get install -y --no-install-recommends wlrctl wtype grim foot
           git init -q /tmp/osmund-wm
           git -C /tmp/osmund-wm fetch -q --depth 1 https://github.com/osmund-os/osmund-wm "$OSMUND_WM_REF"
           git -C /tmp/osmund-wm checkout -q FETCH_HEAD
@@ -112,6 +112,8 @@ jobs:
           python3 tests/parity/test_js.py
           python3 tests/parity/test_edges.py
           python3 tests/parity/test_good_part.py
+          python3 tests/parity/test_text.py
+          python3 tests/parity/test_windows.py
 
       - name: Benchmark base branch for PR delta comparison
         if: github.event_name == 'pull_request'

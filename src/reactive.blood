@@ -442,6 +442,14 @@ pub struct SceneNode {
     /// The Component a Loader's item was made from
     pub made_from: u32
     pub focus_scope: bool
+    /// A TextEdit: Return makes a new line, and lines are wrapped
+    pub many_lines: bool
+    /// In a field, from its corner: the cursor, then what is selected, and the colours of that
+    pub marks: Vec<osmund_shell.layout.Rect>
+    pub mark_color: u32
+    /// What `marks` was worked out from
+    pub mark_key: u64
+    pub mark_text: u32
     /// What is in it is cut off at its round corners (`ClippingRectangle`)
     pub round_clip: bool
     /// Its contents begin inside its border, not under it (`contentInsideBorder`)
@@ -624,6 +632,11 @@ pub fn SceneNode.new(id: u32, kind: NodeKind, type_name: str, doc_id: u32, scope
         plan: .None
         made_from: INVALID_NODE
         focus_scope: false
+        many_lines: false
+        marks: Vec.new()
+        mark_color: 0xFF000080u32
+        mark_key: 0u64
+        mark_text: 0xFFFFFFFFu32
         round_clip: false
         content_inside: true
         turned_by: INVALID_NODE
@@ -831,6 +844,15 @@ pub struct Engine {
     /// Patterns made ready, by their flags and text
     programs: Vec<osmund_shell.regex.Program>
     program_at: Map<str, u32>
+    pub fonts: osmund_shell.font.FontEngine
+    /// What is being edited, one for each field, and where each field's is
+    edits: Vec<osmund_shell.edit.Edit>
+    edit_at: Map<u32, u32>
+    /// The next change to a field comes from its own editing
+    editing: bool
+    /// The field a mouse button went down on
+    pressed_text: u32
+    sym_cursor: u32
     sym_scale: u32
     sym_gradient: u32
     sym_fill_gradient: u32
@@ -1000,6 +1022,12 @@ pub fn Engine.new() -> Engine {
         playing: false
         programs: Vec.new()
         program_at: Map.new()
+        fonts: osmund_shell.font.FontEngine.new()
+        edits: Vec.new()
+        edit_at: Map.new()
+        editing: false
+        pressed_text: INVALID_NODE
+        sym_cursor: 0u32
         sym_scale: 0u32
         sym_gradient: 0u32
         sym_fill_gradient: 0u32
@@ -1080,6 +1108,7 @@ pub fn Engine.new() -> Engine {
     }
     e.content_h_sym = e.intern.intern("contentHeight")
     e.sym_scale = e.intern.intern("scale")
+    e.sym_cursor = e.intern.intern("cursorPosition")
     e.sym_gradient = e.intern.intern("gradient")
     e.sym_fill_gradient = e.intern.intern("fillGradient")
     e.sym_fill_rule = e.intern.intern("fillRule")
@@ -1383,6 +1412,13 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     if ni >= e.nodes.len() { return }
     if !e.playing && e.nodes[ni].behaves && e.behave(node_id, sym, val) { return }
     if e.nodes[ni].aliased && e.aliases.get_view(dep_key(node_id, sym)) is .Some(to) { e.set_prop_by_sym(to.0, to.1, move val); return }
+    let own = e.editing
+    e.editing = false
+    if sym == e.sym_cursor && !own && e.nodes[ni].kind == .TextInput {
+        let at = osmund_shell.strings.cut(e.nodes[ni].text, std.num.max(osmund_shell.value.to_i64(val), 0i64).to_u64())
+        e.move_cursor(node_id, at, false)
+        return
+    }
 
     // `font: other.font` and `font: Qt.font({...})` give all of a font at once
     // (and an item may have a property of its own called font, as a theme does)
@@ -1456,6 +1492,7 @@ pub fn Engine.set_prop_by_sym(mut e: Engine, node_id: u32, sym: u32, move val: o
     if turn { e.control_animation(node_id, if on { "start" } else { "stop" }) }
     if holder { e.apply_hold(node_id) }
     e.mark_dependents_dirty(node_id, sym)
+    if sym == osmund_shell.intern.SYM_TEXT && !own && nk == .TextInput { e.text_given(node_id) }
     // A caret blinking on a page that isn't open is nothing to draw
     if !(sym == osmund_shell.intern.SYM_VISIBLE && e.is_unseen_change(ni)) {
         if nk == .PopupWindow || sym == e.sym_scale || sym == e.sym_origin || moves_things(sym) { e.layout_dirty = true }
@@ -1839,6 +1876,7 @@ priv fn Engine.instantiate_object(
     let node = SceneNode.new(nid, kind, tname, doc_id, around, parent)
     node.own_scope = own
     if tname == "FocusScope" { node.focus_scope = true }
+    node.many_lines = tname == "TextEdit" || tname == "TextArea"
     if tname == "IconImage" { node.fill_mode = osmund_shell.picture.FIT }
     if is_clipping_type(tname) { node.round_clip = true; node.clip = true }
     node.qml_id = qid.clone()
@@ -2105,6 +2143,8 @@ pub fn Engine.remove_node(mut e: Engine, nid: u32) {
         e.nodes[ni].computed_visible = false
         e.dead_nodes.push(id)
         if e.active_focus_node == id { e.active_focus_node = INVALID_NODE }
+        if e.pressed_text == id { e.pressed_text = INVALID_NODE }
+        e.forget_edit(id)
         if e.pressed_mouse_area == id { e.pressed_mouse_area = INVALID_NODE }
         if e.drag_list == id { e.drag_list = INVALID_NODE }
         if e.last_click_node == id { e.last_click_node = INVALID_NODE }
@@ -2357,6 +2397,7 @@ priv fn Engine.hydrate_node_from_ast(mut e: Engine, nid: u32, comp_doc_id: u32, 
         if makes_items(base_kind) && !makes_items(e.nodes[ni].kind) { e.makers.push(nid) }
         e.nodes[ni].kind = base_kind
         if base_tname == "FocusScope" { e.nodes[ni].focus_scope = true }
+        if base_tname == "TextEdit" || base_tname == "TextArea" { e.nodes[ni].many_lines = true }
         if base_tname == "IconImage" && !e.nodes[ni].fill_set { e.nodes[ni].fill_mode = osmund_shell.picture.FIT }
         if is_clipping_type(base_tname) { e.nodes[ni].round_clip = true; e.nodes[ni].clip = true }
         e.shape_no += 1u64
@@ -3100,6 +3141,10 @@ priv fn Engine.focus_within(e: Engine, node: u32) -> u32 {
 pub fn Engine.give_focus(mut e: Engine, wanted: u32) {
     let node = e.focus_within(wanted)
     let old = e.active_focus_node
+    if old != node && old != INVALID_NODE && old.to_u64() < e.nodes.len() && e.nodes[old.to_u64()].alive && e.nodes[old.to_u64()].kind == .TextInput {
+        let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        e.invoke_handler(old, "onEditingFinished", none)
+    }
     if old != node && old != INVALID_NODE && old.to_u64() < e.nodes.len() && e.nodes[old.to_u64()].alive {
         e.set_prop_by_sym(old, osmund_shell.intern.SYM_ACTIVE_FOCUS, .Bool { v: false })
     }
@@ -3316,51 +3361,10 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
     let kargs: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
     kargs.push(.Object { id: ev_oid })
 
-    // Live UTF-32 text editing into focused TextInput / TextEdit / TextField / TextArea
-    if target != INVALID_NODE && target.to_u64() < e.nodes.len() && e.nodes[target.to_u64()].kind == .TextInput {
-        let cur = e.nodes[target.to_u64()].text.clone()
-        let edited = false
-        if qt_key == 0x01000003i64 { // Backspace
-            if cur.len() > 0u64 {
-                let bytes: [u8] = cur
-                let nl = cur.len() - 1u64
-                while nl > 0u64 && (bytes[nl] & 0xC0u8) == 0x80u8 { nl -= 1u64 }
-                e.set_prop_by_sym(target, osmund_shell.intern.SYM_TEXT, .Str { v: cur[0u64..nl].clone() })
-                edited = true
-            }
-        } else if qt_key == 0x01000004i64 || qt_key == 0x01000005i64 {
-            let empty_a: Vec<osmund_shell.value.QmlVal> = Vec.new()
-            e.invoke_handler(target, "onAccepted", empty_a)
-        } else if mods >= 32u32 && mods < 0x110000u32 && mods != 127u32 {
-            // `mods` carries UTF-32 codepoint from xkb_state_key_get_utf32 when printable
-            let tb = std.bytes.Bytes.with_capacity(cur.len() + 4u64)
-            tb.push_str(cur)
-            if mods < 0x80u32 {
-                tb.push_byte(mods.to_u8())
-            } else if mods < 0x800u32 {
-                tb.push_byte((0xC0u32 | (mods >> 6u32)).to_u8())
-                tb.push_byte((0x80u32 | (mods & 0x3Fu32)).to_u8())
-            } else if mods < 0x10000u32 {
-                tb.push_byte((0xE0u32 | (mods >> 12u32)).to_u8())
-                tb.push_byte((0x80u32 | ((mods >> 6u32) & 0x3Fu32)).to_u8())
-                tb.push_byte((0x80u32 | (mods & 0x3Fu32)).to_u8())
-            } else {
-                tb.push_byte((0xF0u32 | (mods >> 18u32)).to_u8())
-                tb.push_byte((0x80u32 | ((mods >> 12u32) & 0x3Fu32)).to_u8())
-                tb.push_byte((0x80u32 | ((mods >> 6u32) & 0x3Fu32)).to_u8())
-                tb.push_byte((0x80u32 | (mods & 0x3Fu32)).to_u8())
-            }
-            if (try tb.to_str()) is .Ok(ns) {
-                e.set_prop_by_sym(target, osmund_shell.intern.SYM_TEXT, .Str { v: move ns })
-                edited = true
-            }
-        }
-        if edited {
-            let empty_a: Vec<osmund_shell.value.QmlVal> = Vec.new()
-            e.invoke_handler(target, "onTextEdited", empty_a)
-            e.damage_dirty = true
-        }
-    }
+    let in_field = target != INVALID_NODE && target.to_u64() < e.nodes.len() && e.nodes[target.to_u64()].kind == .TextInput
+    let ctrl = (e.key_modifiers & 0x04000000i64) != 0i64
+    // Typed into a field, a letter is no shortcut
+    let typed = in_field && !ctrl && mods >= 32u32 && mods != 127u32
 
     if qt_key == 0x01000000i64 {
         // Escape clears any active HyprlandFocusGrab (`PopupDismiss` / `FormOverlay`)
@@ -3390,7 +3394,7 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
             || ((seq == "Return" || seq == "Enter") && (qt_key == 0x01000004i64 || qt_key == 0x01000005i64))
             || (seq == "Tab" && qt_key == 0x01000001i64)
             || (seq.len() == 1u64 && qt_key == seq.upper().byte(0u64).to_i64())
-        if matched {
+        if matched && !(typed && seq.len() == 1u64) {
             let empty_s: Vec<osmund_shell.value.QmlVal> = Vec.new()
             e.invoke_handler(snid, "onActivated", empty_s)
         }
@@ -3403,26 +3407,21 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
     while cur_k != INVALID_NODE && cur_k.to_u64() < e.nodes.len() && steps_k < 32u32 {
         let ci = cur_k.to_u64()
         let handled = false
-        if qt_key == 0x01000000i64 && e.nodes[ci].handlers.contains("Keys.onEscapePressed") {
-            e.invoke_handler(cur_k, "Keys.onEscapePressed", kargs)
-            handled = true
-        } else if qt_key == 0x01000004i64 && e.nodes[ci].handlers.contains("Keys.onReturnPressed") {
-            e.invoke_handler(cur_k, "Keys.onReturnPressed", kargs)
-            handled = true
-        } else if qt_key == 0x01000005i64 && e.nodes[ci].handlers.contains("Keys.onEnterPressed") {
-            e.invoke_handler(cur_k, "Keys.onEnterPressed", kargs)
-            handled = true
-        } else if qt_key == 0x01000001i64 && e.nodes[ci].handlers.contains("Keys.onTabPressed") {
-            e.invoke_handler(cur_k, "Keys.onTabPressed", kargs)
-            handled = true
-        } else if qt_key == 0x01000002i64 && e.nodes[ci].handlers.contains("Keys.onBacktabPressed") {
-            e.invoke_handler(cur_k, "Keys.onBacktabPressed", kargs)
-            handled = true
-        } else if e.nodes[ci].handlers.contains("Keys.onPressed") {
+        let special = key_name(qt_key)
+        if !special.is_empty() && e.nodes[ci].handlers.contains("Keys.on${special}Pressed") {
+            // This one has the key unless it says otherwise
+            e.heap.obj_set(ev_oid, "accepted", .Bool { v: true })
+            e.invoke_handler(cur_k, "Keys.on${special}Pressed", kargs)
+            handled = osmund_shell.value.to_bool(e.heap.obj_get(ev_oid, "accepted"))
+        }
+        if !handled && e.nodes[ci].handlers.contains("Keys.onPressed") {
+            e.heap.obj_set(ev_oid, "accepted", .Bool { v: false })
             e.invoke_handler(cur_k, "Keys.onPressed", kargs)
             // This one has to say it took the key, or the item around it gets its turn
             handled = osmund_shell.value.to_bool(e.heap.obj_get(ev_oid, "accepted"))
         }
+        // The field itself comes after its own `Keys`, and before what is around it
+        if !handled && in_field && cur_k == target && e.nodes[ci].alive { handled = e.edit_key(target, qt_key, mods) }
         if handled { taken = true; break }
         cur_k = e.nodes[ci].parent
         steps_k += 1u32
@@ -3432,6 +3431,365 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
         if next != target { e.give_focus(next) }
     }
     e.flush_bindings()
+}
+
+/// The name of a key that has a handler of its own, as in `Keys.onReturnPressed`.
+priv fn key_name(k: i64) -> str {
+    match k {
+        0x01000000 => "Escape", 0x01000001 => "Tab", 0x01000002 => "Backtab", 0x01000004 => "Return", 0x01000005 => "Enter", 0x01000007 => "Delete"
+        0x01000012 => "Left", 0x01000013 => "Up", 0x01000014 => "Right", 0x01000015 => "Down", 32 => "Space", 0x01000055 => "Menu"
+        0x01000070 => "VolumeDown", 0x01000072 => "VolumeUp"
+        _ => if k >= 48i64 && k <= 57i64 { "Digit${k - 48i64}" } else { "" }
+    }
+}
+
+priv fn utf8_of(c: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    if c < 0x80u32 { b.push_byte(c.to_u8()) }
+    else if c < 0x800u32 { b.push_byte((0xC0u32 | (c >> 6u32)).to_u8()); b.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8()) }
+    else if c < 0x10000u32 { b.push_byte((0xE0u32 | (c >> 12u32)).to_u8()); b.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8()); b.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8()) }
+    else { b.push_byte((0xF0u32 | (c >> 18u32)).to_u8()); b.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8()); b.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8()); b.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8()) }
+    b.to_str() ?? ""
+}
+
+// ---- text fields ----
+
+/// Properties a field works out itself.
+const EDIT_PROPS: str = "cursorPosition selectionStart selectionEnd selectedText cursorRectangle cursorVisible canUndo canRedo lineCount length displayText"
+
+/// The state of a field, as its place in `edits`.
+priv fn Engine.edit_of(mut e: Engine, id: u32) -> u64 {
+    if e.edit_at.get_view(id) is .Some(at) { return at.to_u64() }
+    let n = e.nodes[id.to_u64()]
+    // As in Qt: a line is gone on with at its end, a page at its beginning
+    let fresh = osmund_shell.edit.Edit.new(id, if n.many_lines { 0u64 } else { n.text.len() })
+    for i in 0..e.edits.len() { if e.edits[i].node == INVALID_NODE { e.edits[i] = move fresh; e.edit_at.insert(id, i.to_u32()); return i } }
+    e.edits.push(move fresh)
+    e.edit_at.insert(id, (e.edits.len() - 1u64).to_u32())
+    e.edits.len() - 1u64
+}
+
+priv fn Engine.forget_edit(mut e: Engine, id: u32) {
+    let had: Option<u32> = if e.edit_at.get_view(id) is .Some(at) { .Some(at) } else { .None }
+    if had is .Some(at) { e.edits[at.to_u64()] = osmund_shell.edit.Edit.new(INVALID_NODE, 0u64); let _ = e.edit_at.remove(id) }
+}
+
+priv fn Engine.own_set(mut e: Engine, id: u32, name: str, move v: osmund_shell.value.QmlVal) {
+    let sym = e.intern.intern(name)
+    e.editing = true
+    e.set_prop_by_sym(id, sym, move v)
+    e.editing = false
+}
+
+priv fn Engine.rect_value(mut e: Engine, x: f64, y: f64, w: f64, h: f64) -> osmund_shell.value.QmlVal {
+    let o = e.heap.alloc_object()
+    for (k, v) in [("x", x), ("y", y), ("width", w), ("height", h), ("left", x), ("top", y), ("right", x + w), ("bottom", y + h)] { e.heap.obj_set(o, k, .Num { v: v }) }
+    .Object { id: o }
+}
+
+/// Works out where the cursor and the selection of a field are, and tells its properties.
+pub fn Engine.sync_edit(mut e: Engine, id: u32) {
+    let ni = id.to_u64()
+    if ni >= e.nodes.len() || e.nodes[ni].kind != .TextInput || !e.nodes[ni].alive { return }
+    let k = e.edit_of(id)
+    let len = e.nodes[ni].text.len()
+    if e.edits[k].cursor > len { e.edits[k].cursor = len }
+    if e.edits[k].anchor > len { e.edits[k].anchor = len }
+    let (at, a, b) = (e.edits[k].cursor, e.edits[k].first(), e.edits[k].last())
+    let all = osmund_shell.text.rows(e.nodes[ni], mut e.fonts)
+    let here = osmund_shell.text.to_shown(e.nodes[ni], at)
+    let row = osmund_shell.text.row_of(all, here)
+    // A line longer than its field is moved along, so that the cursor shows
+    if !e.nodes[ni].many_lines && e.nodes[ni].comp_w > 0i32 {
+        let was = e.nodes[ni].content_x
+        let r = all[row]
+        let wide = e.nodes[ni].comp_w.to_f64()
+        let full = r.places[r.places.len() - 1u64].1
+        let s = 0.0
+        if full > wide {
+            let x = osmund_shell.text.along(r, here) - r.x
+            s = std.num.min(was, full + 1.0 - wide)
+            if x - s > wide - 1.0 { s = x + 1.0 - wide }
+            if x < s { s = x }
+            s = std.num.max(std.f64.ceil(s), 0.0)
+        }
+        if s != was { e.nodes[ni].content_x = s; all = osmund_shell.text.rows(e.nodes[ni], mut e.fonts) }
+    }
+    let marks: Vec<osmund_shell.layout.Rect> = Vec.new()
+    marks.push(osmund_shell.layout.Rect { x: std.f64.round(osmund_shell.text.along(all[row], here)).to_i32(), y: all[row].y, w: 1i32, h: all[row].h })
+    for m in osmund_shell.text.behind(all, osmund_shell.text.to_shown(e.nodes[ni], a), osmund_shell.text.to_shown(e.nodes[ni], b)) { marks.push(m) }
+    let same = marks.len() == e.nodes[ni].marks.len() && e.nodes[ni].props.contains(e.sym_cursor)
+    if same { for i in 0..marks.len() { if marks[i] != e.nodes[ni].marks[i] { same = false; break } } }
+    let caret = marks[0u64]
+    if !same {
+        e.nodes[ni].marks = move marks
+        e.repaint(ni)
+        e.damage_dirty = true
+        let r = e.rect_value(caret.x.to_f64(), caret.y.to_f64(), 1.0, caret.h.to_f64())
+        e.own_set(id, "cursorRectangle", move r)
+    }
+    if b > a {
+        for (name, which) in [("selectionColor", 0u64), ("selectedTextColor", 1u64)] {
+            let v = e.get_prop(id, name)
+            if v is .Undefined | .Null { continue }
+            let c = osmund_shell.value.val_to_color(v)
+            if which == 0u64 { e.nodes[ni].mark_color = c } else { e.nodes[ni].mark_text = c }
+        }
+    }
+    let text = e.nodes[ni].text.clone()
+    let (u0, u1, u2) = (osmund_shell.strings.place(text, at).to_i64(), osmund_shell.strings.place(text, a).to_i64(), osmund_shell.strings.place(text, b).to_i64())
+    let (undo, redo) = (e.edits[k].can_undo(), e.edits[k].can_redo())
+    let picked = e.shown_part(id, a, b)
+    let whole = osmund_shell.text.shown(e.nodes[ni])
+    let focus = e.nodes[ni].active_focus
+    // All of them first, so whoever listens to one finds the others right
+    e.own_set(id, "selectionStart", .Int { v: u1 })
+    e.own_set(id, "selectionEnd", .Int { v: u2 })
+    e.own_set(id, "length", .Int { v: osmund_shell.strings.units(text).to_i64() })
+    e.own_set(id, "lineCount", .Int { v: all.len().to_i64() })
+    e.own_set(id, "canUndo", .Bool { v: undo })
+    e.own_set(id, "canRedo", .Bool { v: redo })
+    e.own_set(id, "cursorVisible", .Bool { v: focus })
+    e.own_set(id, "displayText", .Str { v: move whole })
+    e.own_set(id, "selectedText", .Str { v: move picked })
+    e.own_set(id, "cursorPosition", .Int { v: u0 })
+}
+
+/// Part of a field's text as it is shown: of a password only dots.
+priv fn Engine.shown_part(e: Engine, id: u32, a: u64, b: u64) -> str {
+    let n = e.nodes[id.to_u64()]
+    let whole = osmund_shell.text.shown(n)
+    whole[osmund_shell.text.to_shown(n, a)..osmund_shell.text.to_shown(n, b)].clone()
+}
+
+/// A new text from outside.
+priv fn Engine.text_given(mut e: Engine, id: u32) {
+    let ni = id.to_u64()
+    let at = if e.nodes[ni].many_lines { 0u64 } else { e.nodes[ni].text.len() }
+    let k = e.edit_of(id)
+    e.edits[k].restart(at)
+    e.sync_edit(id)
+}
+
+priv fn Engine.move_cursor(mut e: Engine, id: u32, to: u64, select: bool) {
+    let k = e.edit_of(id)
+    e.edits[k].go(e.nodes[id.to_u64()].text, to, select)
+    e.sync_edit(id)
+}
+
+/// Replaces part of a field's text, within its `maximumLength`. The selection goes behind what came in, or where
+/// `at` says: where it began, and the cursor, both counted in the text of before.
+priv fn Engine.change_text(mut e: Engine, id: u32, from: u64, to: u64, with: str, typed: bool, at: Option<(u64, u64)>) {
+    let ni = id.to_u64()
+    let k = e.edit_of(id)
+    let new = with.clone()
+    let limit = e.get_prop(id, "maximumLength")
+    if limit is .Int { .. } | .Num { .. } {
+        let text = e.nodes[ni].text
+        let left = osmund_shell.value.to_i64(limit) - (osmund_shell.strings.units(text) - osmund_shell.strings.units(text[from..to])).to_i64()
+        let fits = osmund_shell.strings.cut(new, std.num.max(left, 0i64).to_u64())
+        new = new[0u64..osmund_shell.edit.edge_before(new, fits)].clone()
+        if new.is_empty() && from == to { return }
+    }
+    let out = e.edits[k].change(e.nodes[ni].text, from, to, new, typed && !new.is_empty())
+    if at is .Some((anchor, cursor)) {
+        let moved: [u64; 2] = [anchor, cursor]
+        for i in 0..2u64 { if moved[i] >= to { moved[i] = moved[i] - to + from + new.len() } else if moved[i] > from { moved[i] = from } }
+        e.edits[k].anchor = moved[0u64]
+        e.edits[k].cursor = moved[1u64]
+    }
+    e.put_text(id, move out)
+}
+
+priv fn Engine.put_text(mut e: Engine, id: u32, move text: str) {
+    e.own_set(id, "text", .Str { v: move text })
+    e.sync_edit(id)
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    e.invoke_handler(id, "onTextEdited", none)
+    e.damage_dirty = true
+}
+
+/// What a field does with a key. False when it has no use for it.
+priv fn Engine.edit_key(mut e: Engine, id: u32, key: i64, letter: u32) -> bool {
+    let ni = id.to_u64()
+    let k = e.edit_of(id)
+    let shift = (e.key_modifiers & 0x02000000i64) != 0i64
+    let ctrl = (e.key_modifiers & 0x04000000i64) != 0i64
+    let alt = (e.key_modifiers & 0x08000000i64) != 0i64
+    let text = e.nodes[ni].text.clone()
+    let fixed = osmund_shell.value.to_bool(e.get_prop(id, "readOnly"))
+    let (at, a, b) = (e.edits[k].cursor, e.edits[k].first(), e.edits[k].last())
+    match key {
+        0x01000003 | 0x01000007 => {
+            if fixed { return false }
+            let (from, to) = if b > a { (a, b) } else if key == 0x01000003i64 { (if ctrl { osmund_shell.edit.word_step(text, at, false) } else { osmund_shell.edit.letter_before(text, at) }, at) }
+                else { (at, if ctrl { osmund_shell.edit.word_step(text, at, true) } else { osmund_shell.edit.next_letter(text, at) }) }
+            if to > from { e.change_text(id, from, to, "", false, .None) }
+            return true
+        }
+        0x01000012 | 0x01000014 => {
+            let forward = key == 0x01000014i64
+            // Without Shift a selection is left at that end of it
+            let to = if b > a && !shift { if forward { b } else { a } }
+                else if ctrl { osmund_shell.edit.word_step(text, at, forward) }
+                else if forward { osmund_shell.edit.next_letter(text, at) } else { osmund_shell.edit.letter_before(text, at) }
+            if to == at && a == b { return false }
+            e.move_cursor(id, to, shift)
+            return true
+        }
+        0x01000010 | 0x01000011 | 0x01000013 | 0x01000015 => {
+            let vertical = key == 0x01000013i64 || key == 0x01000015i64
+            if vertical && !e.nodes[ni].many_lines { return false }
+            let all = osmund_shell.text.rows(e.nodes[ni], mut e.fonts)
+            let r = osmund_shell.text.row_of(all, at)
+            if !vertical {
+                let end = key == 0x01000011i64
+                e.move_cursor(id, if ctrl { if end { text.len() } else { 0u64 } } else if end { osmund_shell.text.from_shown(e.nodes[ni], all[r].to) } else { osmund_shell.text.from_shown(e.nodes[ni], all[r].from) }, shift)
+                return true
+            }
+            if (key == 0x01000013i64 && r == 0u64) || (key == 0x01000015i64 && r + 1u64 >= all.len()) { return false }
+            let x = if e.edits[k].along >= 0i32 { e.edits[k].along.to_f64() } else { osmund_shell.text.along(all[r], at) }
+            let next = all[if key == 0x01000013i64 { r - 1u64 } else { r + 1u64 }]
+            let to = osmund_shell.text.place_at(all, x, next.y.to_f64() + 1.0)
+            e.move_cursor(id, to, shift)
+            e.edits[k].along = x.to_i32()
+            return true
+        }
+        0x01000004 | 0x01000005 => {
+            if e.nodes[ni].many_lines { if fixed { return false }; e.change_text(id, a, b, "\n", true, .None); return true }
+            let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+            e.invoke_handler(id, "onAccepted", none)
+            e.invoke_handler(id, "onEditingFinished", none)
+            // What is around it may want it too
+            return false
+        }
+        _ => {}
+    }
+    if ctrl && !alt {
+        if key == 65i64 { e.select(id, 0u64, text.len()); return true }
+        if key == 90i64 || key == 89i64 { if !fixed { e.step_edit(id, key == 89i64 || shift) }; return true }
+        return false
+    }
+    if letter < 32u32 || letter == 127u32 || letter >= 0x110000u32 || (letter >= 0xD800u32 && letter < 0xE000u32) || fixed { return false }
+    e.change_text(id, a, b, utf8_of(letter), true, .None)
+    true
+}
+
+priv fn Engine.select(mut e: Engine, id: u32, a: u64, b: u64) {
+    let k = e.edit_of(id)
+    e.edits[k].go(e.nodes[id.to_u64()].text, a, false)
+    e.edits[k].go(e.nodes[id.to_u64()].text, b, true)
+    e.sync_edit(id)
+}
+
+priv fn Engine.step_edit(mut e: Engine, id: u32, again: bool) {
+    let k = e.edit_of(id)
+    if e.edits[k].step(e.nodes[id.to_u64()].text, again) is .Some(t) { e.put_text(id, t.clone()) }
+}
+
+/// The place of a text nearest to a point measured from its corner.
+priv fn Engine.place_near(mut e: Engine, id: u32, x: f64, y: f64) -> u64 {
+    let all = osmund_shell.text.rows(e.nodes[id.to_u64()], mut e.fonts)
+    let n = e.nodes[id.to_u64()]
+    osmund_shell.edit.edge_before(n.text, osmund_shell.text.from_shown(n, osmund_shell.text.place_at(all, x, y)))
+}
+
+/// Where a point of the screen is in a field.
+priv fn Engine.in_field(e: Engine, id: u32, px: i32, py: i32) -> (f64, f64) {
+    let n = e.nodes[id.to_u64()]
+    let (x, y) = n.unmap(px, py)
+    ((x - n.abs_x).to_f64(), (y - n.abs_y).to_f64())
+}
+
+priv fn Engine.press_field(mut e: Engine, id: u32, px: i32, py: i32) {
+    let (x, y) = e.in_field(id, px, py)
+    let at = e.place_near(id, x, y)
+    let by_mouse = e.get_prop(id, "selectByMouse")
+    let selects = by_mouse is .Undefined || osmund_shell.value.to_bool(by_mouse)
+    if selects && e.last_click_node == id && e.now_ms >= e.last_click_ms && e.now_ms - e.last_click_ms <= 350u64 {
+        let (a, b) = osmund_shell.edit.word_at(e.nodes[id.to_u64()].text, at)
+        e.select(id, a, b)
+        e.last_click_node = INVALID_NODE
+        e.flush_bindings()
+        return
+    }
+    e.last_click_node = id
+    e.last_click_ms = e.now_ms
+    e.move_cursor(id, at, selects && (e.key_modifiers & 0x02000000i64) != 0i64)
+    if selects { e.pressed_text = id }
+    e.flush_bindings()
+}
+
+priv fn Engine.drag_field(mut e: Engine, px: i32, py: i32) {
+    let id = e.pressed_text
+    let (x, y) = e.in_field(id, px, py)
+    let at = e.place_near(id, x, y)
+    let k = e.edit_of(id)
+    if e.edits[k].cursor == at { return }
+    e.move_cursor(id, at, true)
+    e.flush_bindings()
+}
+
+/// What can be asked of a text, by Qt's names. Places count as JavaScript counts them.
+priv fn Engine.text_method(mut e: Engine, id: u32, method: str, args: [osmund_shell.value.QmlVal]) -> Option<osmund_shell.value.QmlVal> {
+    let ni = id.to_u64()
+    let none: osmund_shell.value.QmlVal = .Undefined
+    let n0 = if args.len() > 0u64 { osmund_shell.value.to_f64(args[0u64]) } else { 0.0 }
+    let n1 = if args.len() > 1u64 { osmund_shell.value.to_f64(args[1u64]) } else { 0.0 }
+    if method == "positionAt" {
+        let at = e.place_near(id, n0, n1)
+        return .Some(.Int { v: osmund_shell.strings.place(e.nodes[ni].text, at).to_i64() })
+    }
+    if method == "positionToRectangle" {
+        let all = osmund_shell.text.rows(e.nodes[ni], mut e.fonts)
+        let at = osmund_shell.text.to_shown(e.nodes[ni], e.byte_of(id, n0))
+        let r = osmund_shell.text.row_of(all, at)
+        let (x, y, h) = (osmund_shell.text.along(all[r], at), all[r].y.to_f64(), all[r].h.to_f64())
+        let width = if e.nodes[ni].kind == .TextInput { 1.0 } else { 0.0 }
+        return .Some(e.rect_value(x, y, width, h))
+    }
+    if e.nodes[ni].kind != .TextInput { return .None }
+    let a = e.byte_of(id, n0)
+    let b = e.byte_of(id, n1)
+    match method {
+        "select" => { if args.len() > 1u64 { e.select(id, a, b) } }
+        "selectAll" => { let end = e.nodes[ni].text.len(); e.select(id, 0u64, end) }
+        "deselect" => { let k = e.edit_of(id); let at = e.edits[k].cursor; e.move_cursor(id, at, false) }
+        "selectWord" => { let k = e.edit_of(id); let (from, to) = osmund_shell.edit.word_at(e.nodes[ni].text, e.edits[k].cursor); e.select(id, from, to) }
+        "moveCursorSelection" => {
+            let k = e.edit_of(id)
+            if n1 == 1.0 {
+                // Whole words, from the one it began in to the one it goes to
+                let from = osmund_shell.edit.word_at(e.nodes[ni].text, e.edits[k].anchor)
+                let to = osmund_shell.edit.word_at(e.nodes[ni].text, a)
+                if a >= e.edits[k].anchor { e.select(id, from.0, to.1) } else { e.select(id, from.1, to.0) }
+            } else { e.move_cursor(id, a, true) }
+        }
+        "insert" | "remove" => {
+            if args.len() > 1u64 {
+                let k = e.edit_of(id)
+                // A letter stays where the cursor was, and what comes in at the cursor is before it
+                let kept: Option<(u64, u64)> = .Some((e.edits[k].anchor, e.edits[k].cursor))
+                let new = if method == "insert" { e.text(args[1u64]) } else { "" }
+                let (from, to) = if method == "insert" { (a, a) } else { (std.num.min(a, b), std.num.max(a, b)) }
+                if to > from || !new.is_empty() { e.change_text(id, from, to, new, false, kept) }
+            }
+        }
+        "getText" => { return .Some(.Str { v: e.shown_part(id, std.num.min(a, b), std.num.max(a, b)) }) }
+        "clear" => { let end = e.nodes[ni].text.len(); if end > 0u64 { e.change_text(id, 0u64, end, "", false, .None) } }
+        "append" => { let end = e.nodes[ni].text.len(); let t = if args.len() > 0u64 { e.text(args[0u64]) } else { "" }; e.change_text(id, end, end, if end > 0u64 { "\n$t" } else { t }, false, .None) }
+        "undo" => { e.step_edit(id, false) }
+        "redo" => { e.step_edit(id, true) }
+        "isRightToLeft" => { return .Some(.Bool { v: osmund_shell.edit.is_right_to_left(e.nodes[ni].text[std.num.min(a, b)..std.num.max(a, b)]) }) }
+        _ => { return .None }
+    }
+    .Some(none)
+}
+
+/// A place a script counted, as a byte at the edge of a letter.
+priv fn Engine.byte_of(e: Engine, id: u32, unit: f64) -> u64 {
+    let text = e.nodes[id.to_u64()].text
+    osmund_shell.edit.edge_before(text, osmund_shell.strings.cut(text, std.num.max(unit, 0.0).to_u64()))
 }
 
 /// Dispatches pointer scroll wheel events to `Flickable` / `ListView` / `GridView` and `MouseArea.onWheel`.
@@ -3932,7 +4290,8 @@ priv fn Engine.drag_scroll(mut e: Engine, py: i32) -> bool {
 /// Updates `MouseArea.containsMouse`, `onEntered`/`onExited`/`onPositionChanged`, and `HoverHandler.hovered`
 /// for pointer motion at screen coords `(px, py)`. Returns desired Wayland `wp_cursor_shape` (`1`=default, `9`=pointer, `5`=text).
 pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
-    if e.drag_scroll(py) { return 1u32 }
+    if e.drag_scroll(py) { e.pressed_text = INVALID_NODE; return 1u32 }
+    if e.pressed_text != INVALID_NODE { e.drag_field(px, py); return 5u32 }
     let changed = false
     let hover_sym = e.intern.intern("hovered")
     let hover_on = e.intern.intern("hoverEnabled")
@@ -4063,6 +4422,7 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         else { 1i64 }                                         // BTN_LEFT -> Qt.LeftButton
 
     // Focus any clicked TextInput / TextEdit
+    let field = INVALID_NODE
     if pressed {
         e.sort_kinds()
         for hit in e.tops(e.kinds.texts, px, py) {
@@ -4077,6 +4437,8 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
     let hit_ma = INVALID_NODE
     e.sort_kinds()
     for nid in e.tops(e.kinds.pointed, px, py) {
+        // A field in front of every area takes the button itself
+        if pressed && qt_btn == 1i64 && e.nodes[nid.to_u64()].kind == .TextInput { field = nid; break }
         if e.nodes[nid.to_u64()].kind != .MouseArea { continue }
         let en_v = e.get_prop_by_sym(nid, en_sym)
         if en_v is .Bool { v } && !v { continue }
@@ -4091,6 +4453,8 @@ pub fn Engine.dispatch_pointer_button(mut e: Engine, px: i32, py: i32, wl_button
         break
     }
 
+    e.pressed_text = INVALID_NODE
+    if field != INVALID_NODE { e.press_field(field, px, py) }
     if pressed { e.begin_drag(px, py, hit_ma) } else {
         e.drag_list = INVALID_NODE
         e.dragging = false
@@ -5132,6 +5496,7 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
             }
         }
     }
+    if e.nodes[ni].kind == .TextInput || e.nodes[ni].kind == .Text { if e.text_method(node_id, method_name, args) is .Some(v) { return move v } }
     if method_name == "forceActiveFocus" {
         e.give_focus(node_id)
         return .Undefined
@@ -5826,6 +6191,7 @@ priv fn Engine.eval_member(mut e: Engine, base: osmund_shell.value.QmlVal, prop:
                 return .Array { id: e.heap.alloc_array(move out) }
             }
             if prop == "contentItem" { return .NodeRef { id: id } }
+            if id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].kind == .TextInput && !e.edit_at.contains(id) && is_among(EDIT_PROPS, prop) { e.sync_edit(id) }
             if prop == "point" && id.to_u64() < e.nodes.len() && e.nodes[id.to_u64()].kind == .HoverHandler {
                 let had = e.get_prop(id, "point")
                 return if had is .Object { .. } { had } else { e.hover_point(0.0, 0.0) }
@@ -6343,6 +6709,10 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "AlignTop" { return .Int { v: 32i64 } }
         if prop == "AlignBottom" { return .Int { v: 64i64 } }
         if prop == "AlignVCenter" { return .Int { v: 128i64 } }
+    }
+    if gname == "TextInput" || gname == "TextEdit" {
+        if prop == "SelectCharacters" || prop == "CursorBetweenCharacters" { return .Int { v: 0i64 } }
+        if prop == "SelectWords" || prop == "CursorOnCharacter" { return .Int { v: 1i64 } }
     }
     if gname == "TextInput" {
         if prop == "Normal" { return .Int { v: 0i64 } }

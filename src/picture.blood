@@ -56,6 +56,33 @@ pub struct Pictures {
 
 pub fn Pictures.new() -> Pictures { Pictures { shared: Map.new(), shared_bytes: 0u64, own: Vec.new() } }
 
+/// Stores a decoded PNG capture for a `ScreencopyView` node (with optional CE+ privacy downscale blur).
+/// Returns `(orig_w, orig_h)` of the captured image, or `(0, 0)` on decode error.
+pub fn Pictures.put_captured(
+    mut p: Pictures,
+    node: u32,
+    png_bytes: [u8],
+    blur_w: i32,
+    blur_h: i32,
+) -> (i32, i32) {
+    let .Some(d) = osmund_shell.png.decode_png(png_bytes) else { return (0i32, 0i32) }
+    let (ow, oh) = (d.width, d.height)
+    if ow <= 0i32 || oh <= 0i32 { return (0i32, 0i32) }
+    let pic = if blur_w > 0i32 && blur_h > 0i32 {
+        let bw = std.num.clamp(blur_w, 1i32, ow)
+        let bh = std.num.clamp(blur_h, 1i32, oh)
+        Picture { width: bw, height: bh, show_w: ow, show_h: oh, solid: true, pixels: shrink(d.pixels, ow, oh, bw, bh) }
+    } else {
+        Picture { width: ow, height: oh, show_w: ow, show_h: oh, solid: true, pixels: move d.pixels }
+    }
+    let src = "frame:sc:$node"
+    let at = 0u64
+    while at < p.own.len() && p.own[at].node != node { at += 1u64 }
+    let entry = Own { node, source: move src, key: 0u64, picture: move pic, seq: 1u64, came_ms: 0u64 }
+    if at < p.own.len() { p.own[at] = move entry } else { p.own.push(move entry) }
+    (ow, oh)
+}
+
 pub fn Pictures.clear(mut p: Pictures) {
     p.shared.clear()
     p.shared_bytes = 0u64

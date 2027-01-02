@@ -154,9 +154,21 @@ def run_mock_greetd(sock_path, launched_box, stop_ev):
         srv.close()
 
 
+def hypr_ipc(env, cmd):
+    p = os.path.join(env["XDG_RUNTIME_DIR"], "hypr", env["HYPRLAND_INSTANCE_SIGNATURE"], ".socket.sock")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5.0)
+        s.connect(p)
+        s.sendall(cmd.encode("utf-8"))
+        out = bytearray()
+        while chunk := s.recv(65536):
+            out.extend(chunk)
+        return out.decode("utf-8", errors="replace")
+
+
 def main():
     prog = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else str(Path(__file__).resolve().parents[2] / "build" / "osmund-shell")
-    missing = [t for t in ("osmund-wm", "hyprctl", "grim") if not shutil.which(t)]
+    missing = [t for t in ("osmund-wm", "grim") if not shutil.which(t)]
     if missing:
         if os.environ.get("OSMUND_REQUIRE_INPUT") == "1":
             sys.exit(f"FAIL: not installed: {', '.join(missing)}")
@@ -195,7 +207,7 @@ def main():
                     time.sleep(0.1)
 
                 # 1. Verify WlrLayer.Background wallpaper surface at level 0 and #123456 pixels
-                layers = json.loads(subprocess.run(["hyprctl", "-j", "layers"], env=env, capture_output=True, text=True).stdout)
+                layers = json.loads(hypr_ipc(env, "j/layers"))
                 bg = layers["HEADLESS-1"]["levels"]["0"]
                 assert any(x.get("namespace") == "osmund-wallpaper" for x in bg), f"wallpaper layer missing: {layers}"
                 shot = os.path.join(tmp, "bg.png")

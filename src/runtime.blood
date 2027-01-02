@@ -103,6 +103,7 @@ pub struct ShellRuntime {
     pub session_locked: bool
     priv greetd_launching: bool
     priv greetd_exit_on_launch: bool
+    priv last_screencopy_ms: u64
     pub enable_processes: bool
     /// The request just answered prints nothing
     pub ipc_silent: bool
@@ -167,6 +168,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         session_locked: false
         greetd_launching: false
         greetd_exit_on_launch: true
+        last_screencopy_ms: 0u64
         enable_processes: false
         ai_mcp_enabled: false
         ipc_silent: false
@@ -1625,6 +1627,83 @@ priv fn ShellRuntime.text_runs(
         }
     }
     (move runs, move bytes)
+}
+
+/// Captures live or requested `ScreencopyView` frames (with CE+ privacy blur when `layer.enabled` is true).
+/// Temporary PNGs are deleted immediately after decoding so no window contents remain on disk.
+pub fn ShellRuntime.poll_screencopy(mut rt: ShellRuntime, now_ms: u64) needs { std.sys.Process, std.sys.Fs } {
+    let todo: Vec<u32> = std.mem.replace(mut rt.eng.screencopy_requests, Vec.new())
+    if now_ms >= rt.last_screencopy_ms + 500u64 {
+        let any_live = false
+        for i in 0..rt.eng.nodes.len() {
+            if !rt.eng.nodes[i].alive || rt.eng.nodes[i].kind != .ScreencopyView { continue }
+            let nid = rt.eng.nodes[i].id
+            if osmund_shell.value.to_bool(rt.eng.get_prop(nid, "live")) {
+                any_live = true
+                let dup = false
+                for t in todo { if t == nid { dup = true; break } }
+                if !dup { todo.push(nid) }
+            }
+        }
+        if any_live { rt.last_screencopy_ms = now_ms }
+    }
+    if todo.len() == 0u64 { return }
+    for nid in todo {
+        let ni = nid.to_u64()
+        if ni >= rt.eng.nodes.len() || !rt.eng.nodes[ni].alive || rt.eng.nodes[ni].kind != .ScreencopyView { continue }
+        let src_v = rt.eng.get_prop(nid, "captureSource")
+        let out_name = ""
+        let geom = ""
+        if src_v is .Object { id: oid } {
+            let at_v = rt.eng.heap.obj_get(oid, "at")
+            let sz_v = rt.eng.heap.obj_get(oid, "size")
+            if at_v is .Array { id: aid } && sz_v is .Array { id: sid } && rt.eng.heap.arr_len(aid) >= 2u64 && rt.eng.heap.arr_len(sid) >= 2u64 {
+                let gx = osmund_shell.value.to_i64(rt.eng.heap.arr_get(aid, 0u64))
+                let gy = osmund_shell.value.to_i64(rt.eng.heap.arr_get(aid, 1u64))
+                let gw = osmund_shell.value.to_i64(rt.eng.heap.arr_get(sid, 0u64))
+                let gh = osmund_shell.value.to_i64(rt.eng.heap.arr_get(sid, 1u64))
+                if gw > 0i64 && gh > 0i64 { geom = "${gx},${gy} ${gw}x${gh}" }
+            } else {
+                let nm = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "name"))
+                if !nm.is_empty() && nm != "undefined" { out_name = nm }
+            }
+        }
+        let blur_en = osmund_shell.value.to_bool(rt.eng.get_prop(nid, "layer.enabled"))
+        let blur_w = 0i32
+        let blur_h = 0i32
+        if blur_en {
+            blur_w = 10i32
+            blur_h = 6i32
+            let ts = rt.eng.get_prop(nid, "layer.textureSize")
+            if ts is .Object { id: tid } {
+                let tw = osmund_shell.value.to_i64(rt.eng.heap.obj_get(tid, "width")).to_i32()
+                let th = osmund_shell.value.to_i64(rt.eng.heap.obj_get(tid, "height")).to_i32()
+                if tw > 0i32 && th > 0i32 { blur_w = tw; blur_h = th }
+            }
+        }
+        let tmp_path = "/tmp/osmund-sc-${nid}-${now_ms}.png"
+        if osmund_shell.services_live.capture_screencopy_region_png(out_name, geom, tmp_path) {
+            let bytes: Option<Vec<u8>> = try std.sys.Fs.read(tmp_path)
+            let _ = try std.sys.Fs.remove(tmp_path)
+            if bytes is .Some(bs) {
+                let (ow, oh) = rt.eng.fonts.pictures.put_captured(nid, bs, blur_w, blur_h)
+                if ow > 0i32 && oh > 0i32 {
+                    rt.eng.set_prop(nid, "source", .Str { v: "frame:sc:$nid" })
+                    rt.eng.set_prop(nid, "hasContent", .Bool { v: true })
+                    let soid = rt.eng.heap.alloc_object()
+                    rt.eng.heap.obj_set(soid, "width", .Int { v: ow.to_i64() })
+                    rt.eng.heap.obj_set(soid, "height", .Int { v: oh.to_i64() })
+                    rt.eng.set_prop(nid, "sourceSize", .Object { id: soid })
+                    rt.eng.set_prop(nid, "implicitWidth", .Int { v: ow.to_i64() })
+                    rt.eng.set_prop(nid, "implicitHeight", .Int { v: oh.to_i64() })
+                    rt.eng.damage_dirty = true
+                }
+            }
+        } else {
+            let _ = try std.sys.Fs.remove(tmp_path)
+        }
+    }
+    rt.eng.flush_bindings()
 }
 
 /// Sends any queued `Greetd` commands over `gconn`.

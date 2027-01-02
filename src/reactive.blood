@@ -763,6 +763,13 @@ pub fn ShellLayoutState.from_preset(preset: str) -> ShellLayoutState {
     }
 }
 
+pub struct PamRequest {
+    pub node_id: u32
+    pub user: str
+    pub config: str
+    pub secret: str
+}
+
 pub struct Engine {
     pub intern: osmund_shell.intern.Interner
     pub heap: osmund_shell.value.ValueHeap
@@ -832,6 +839,7 @@ pub struct Engine {
     pub tray_items: Vec<osmund_shell.services_live.TrayItem>
     pub polkit_flow: osmund_shell.services_live.PolkitFlowState
     pub pam_flow: osmund_shell.services_live.PamFlowState
+    pub pam_requests: Vec<PamRequest>
     pub canvases: Map<u32, osmund_shell.canvas.Canvas2D>
     /// Animations that are playing
     pub plays: Vec<osmund_shell.animation.Play>
@@ -1015,6 +1023,7 @@ pub fn Engine.new() -> Engine {
             config: "login", config_dir: "/etc/pam.d", user: "", active: false,
             response_required: false, message: "", last_result: 0i64
         }
+        pam_requests: Vec.new()
         canvases: Map.new()
         plays: Vec.new()
         behaviors: Map.new()
@@ -2038,10 +2047,26 @@ priv fn Engine.instantiate_object(
         e.nodes[nid.to_u64()].props.insert(act_sym, .Bool { v: false })
         e.nodes[nid.to_u64()].props.insert(flow_sym, .Null)
     }
+    if kind == .PamContext {
+        let s_act = e.intern.intern("active")
+        let s_req = e.intern.intern("responseRequired")
+        let s_vis = e.intern.intern("responseVisible")
+        let s_msg = e.intern.intern("message")
+        let s_err = e.intern.intern("messageIsError")
+        if !e.nodes[nid.to_u64()].props.contains(s_act) { e.nodes[nid.to_u64()].props.insert(s_act, .Bool { v: false }) }
+        if !e.nodes[nid.to_u64()].props.contains(s_req) { e.nodes[nid.to_u64()].props.insert(s_req, .Bool { v: false }) }
+        if !e.nodes[nid.to_u64()].props.contains(s_vis) { e.nodes[nid.to_u64()].props.insert(s_vis, .Bool { v: false }) }
+        if !e.nodes[nid.to_u64()].props.contains(s_msg) { e.nodes[nid.to_u64()].props.insert(s_msg, .Str { v: "" }) }
+        if !e.nodes[nid.to_u64()].props.contains(s_err) { e.nodes[nid.to_u64()].props.insert(s_err, .Bool { v: false }) }
+    }
+    if kind == .WlSessionLock {
+        let sec_sym = e.intern.intern("secure")
+        if !e.nodes[nid.to_u64()].props.contains(sec_sym) { e.nodes[nid.to_u64()].props.insert(sec_sym, .Bool { v: false }) }
+    }
 
-    // 4. Instantiate child objects (skipping Repeater/Variants direct templates handled later)
+    // 4. Instantiate child objects (skipping Repeater/Variants/WlSessionLock direct templates handled later)
     let n_children = e.docs[di].arena.objects[obj_id.to_u64()].children.len()
-    if kind == .Variants || kind == .Repeater {
+    if kind == .Variants || kind == .Repeater || kind == .WlSessionLock {
         if n_children > 0u64 {
             let tmpl = e.docs[di].arena.objects[obj_id.to_u64()].children[0u64]
             let sym = e.intern.intern("__delegate_obj")
@@ -2310,7 +2335,7 @@ pub fn Engine.sort_kinds(mut e: Engine) {
 @inline
 pub fn makes_items(kind: NodeKind) -> bool {
     match kind {
-        .Variants => true, .Repeater => true, .ListView => true, .GridView => true, .Loader => true, .LazyLoader => true
+        .Variants => true, .Repeater => true, .ListView => true, .GridView => true, .Loader => true, .LazyLoader => true, .WlSessionLock => true
         _ => false
     }
 }
@@ -2965,7 +2990,7 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
         let i = e.makers[at].to_u64()
         if !e.nodes[i].alive { continue }
         let kind = e.nodes[i].kind
-        if kind != .Variants && kind != .Repeater && kind != .ListView && kind != .GridView { continue }
+        if kind != .Variants && kind != .Repeater && kind != .ListView && kind != .GridView && kind != .WlSessionLock { continue }
         let tmpl_v = e.nodes[i].props.get_view(del_sym)
         let nid = e.nodes[i].id
         let doc_id = e.nodes[i].doc_id
@@ -2982,7 +3007,9 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
             sroot = scope
         }
         let parent_for_del = if kind == .Repeater && e.nodes[i].parent != INVALID_NODE { e.nodes[i].parent } else { nid }
-        let model_v = e.get_prop_by_sym(nid, osmund_shell.intern.SYM_MODEL)
+        let model_v: osmund_shell.value.QmlVal = if kind == .WlSessionLock {
+            if osmund_shell.value.to_bool(e.get_prop(nid, "locked")) { .Array { id: e.screen_arr_id } } else { .Null }
+        } else { e.get_prop_by_sym(nid, osmund_shell.intern.SYM_MODEL) }
 
         let items: Vec<osmund_shell.value.QmlVal> = Vec.new()
         match model_v {
@@ -3075,6 +3102,14 @@ pub fn Engine.expand_repeaters(mut e: Engine) {
                 made[k] = e.instantiate_object(doc_id, tmpl_obj, parent_for_del, sroot, 1u32)
             }
             let c = made[k]
+            if kind == .WlSessionLock && c != INVALID_NODE {
+                e.set_prop(c, "screen", items[k].clone())
+                if k < e.screens.len() {
+                    e.set_prop(c, "width", .Int { v: e.screens[k].width.to_i64() })
+                    e.set_prop(c, "height", .Int { v: e.screens[k].height.to_i64() })
+                }
+                e.set_prop(c, "visible", .Bool { v: true })
+            }
             if c == INVALID_NODE { continue }
             e.set_prop_by_sym(c, osmund_shell.intern.SYM_INDEX, .Int { v: k.to_i64() })
             e.set_prop_by_sym(c, osmund_shell.intern.SYM_MODEL_DATA, items[k].clone())
@@ -5419,6 +5454,34 @@ pub fn Engine.invoke_method(mut e: Engine, node_id: u32, method_name: str, args:
         e.damage_dirty = true
         return .Undefined
     }
+    if e.nodes[ni].kind == .PamContext {
+        if method_name == "start" {
+            e.set_prop(node_id, "message", .Str { v: "" })
+            e.set_prop(node_id, "messageIsError", .Bool { v: false })
+            e.set_prop(node_id, "responseVisible", .Bool { v: false })
+            e.set_prop(node_id, "active", .Bool { v: true })
+            e.set_prop(node_id, "responseRequired", .Bool { v: true })
+            return .Bool { v: true }
+        }
+        if method_name == "respond" && args.len() >= 1u64 {
+            if !osmund_shell.value.to_bool(e.get_prop(node_id, "active")) { return .Undefined }
+            let secret = osmund_shell.value.to_string(args[0u64])
+            e.set_prop(node_id, "responseRequired", .Bool { v: false })
+            let user = osmund_shell.value.to_string(e.get_prop(node_id, "user"))
+            if user.is_empty() || user == "undefined" {
+                user = if e.env_cache.get_view("USER") is .Some(u) { u.to_owned() } else { "" }
+            }
+            let cfg = osmund_shell.value.to_string(e.get_prop(node_id, "config"))
+            if cfg.is_empty() || cfg == "undefined" { cfg = "login" }
+            e.pam_requests.push(PamRequest { node_id, user, config: cfg, secret })
+            return .Undefined
+        }
+        if method_name == "abort" {
+            e.set_prop(node_id, "responseRequired", .Bool { v: false })
+            e.set_prop(node_id, "active", .Bool { v: false })
+            return .Undefined
+        }
+    }
     if e.nodes[ni].kind == .FileView {
         if method_name == "text" {
             e.record_dep(node_id, osmund_shell.intern.SYM_TEXT)
@@ -7158,6 +7221,11 @@ priv fn Engine.eval_builtin_call(
         }
         if method == "quit" {
             e.exit_requested = true
+            return .Undefined
+        }
+        if method == "exit" {
+            e.exit_requested = true
+            e.exit_code = if args.len() >= 1u64 { osmund_shell.value.to_i64(args[0u64]).to_u8() } else { 0u8 }
             return .Undefined
         }
         if method == "openUrlExternally" && args.len() >= 1u64 {

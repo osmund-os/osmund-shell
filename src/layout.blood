@@ -108,7 +108,7 @@ pub fn Kinds.sort(mut k: Kinds, nodes: [osmund_shell.reactive.SceneNode]) {
             .ListView => { k.sized.push(id); k.pointed.push(id) }
             .GridView => k.pointed.push(id)
             .Row | .Column | .Grid | .Flow | .RowLayout | .ColumnLayout | .GridLayout | .Loader | .LazyLoader => k.sized.push(id)
-            .PanelWindow | .FloatingWindow => k.windows.push(id)
+            .PanelWindow | .FloatingWindow | .WlSessionLockSurface => k.windows.push(id)
             .PopupWindow => { k.windows.push(id); k.popups.push(id) }
             .Canvas => k.canvases.push(id)
             .Image => k.pictures.push(id)
@@ -194,7 +194,7 @@ priv fn node_intrinsic_h(n: osmund_shell.reactive.SceneNode) -> i32 {
 @inline
 priv fn is_visual_kind(k: osmund_shell.reactive.NodeKind) -> bool {
     match k {
-        .PanelWindow | .PopupWindow | .FloatingWindow | .Rectangle | .Text | .Image | .Canvas | .Shape | .TextInput | .ScreencopyView => true
+        .PanelWindow | .PopupWindow | .FloatingWindow | .WlSessionLockSurface | .Rectangle | .Text | .Image | .Canvas | .Shape | .TextInput | .ScreencopyView => true
         _ => false
     }
 }
@@ -205,7 +205,7 @@ pub fn is_non_layout_item(k: osmund_shell.reactive.NodeKind) -> bool {
         .FileView | .Process | .StdioCollector | .SplitParser | .Socket | .Timer
         | .IpcHandler | .Connections | .Binding | .TextMetrics | .Region | .Behavior | .Animation
         | .ListModel | .Shortcut | .WheelHandler | .TapHandler | .HoverHandler
-        | .PolkitAgent | .PamContext | .SystemClock | .WlSessionLock | .Component
+        | .PolkitAgent | .PamContext | .SystemClock | .Component
         | .HyprlandFocusGrab | .Gradient | .GradientStop | .Repeater | .Transform => true
         _ => false
     }
@@ -865,7 +865,7 @@ pub fn LayoutEngine.compute_with(
             let w = node_intrinsic_w(nodes[ni])
             let h = node_intrinsic_h(nodes[ni])
 
-            if kind == .ShellRoot || kind == .Scope || kind == .Variants {
+            if kind == .ShellRoot || kind == .Scope || kind == .Variants || kind == .WlSessionLock {
                 x = entry.parent_x
                 y = entry.parent_y
                 w = entry.parent_w
@@ -910,7 +910,16 @@ pub fn LayoutEngine.compute_with(
                     if h <= 0i32 { h = ph }
                     y = py + (ph - h) / 2i32
                 }
+            } else if kind == .WlSessionLockSurface {
+                x = 0i32
+                y = 0i32
+                if nodes[ni].given_w > 0i32 { w = nodes[ni].given_w }
+                if nodes[ni].given_h > 0i32 { h = nodes[ni].given_h }
+                if w <= 0i32 { w = entry.parent_w }
+                if h <= 0i32 { h = entry.parent_h }
             } else if kind == .FloatingWindow || kind == .PopupWindow {
+                if kind == .FloatingWindow && nodes[ni].given_w > 0i32 { w = nodes[ni].given_w }
+                if kind == .FloatingWindow && nodes[ni].given_h > 0i32 { h = nodes[ni].given_h }
                 if w <= 0i32 { w = if kind == .FloatingWindow { 760i32 } else { 260i32 } }
                 if h <= 0i32 { h = if kind == .FloatingWindow { 520i32 } else { 140i32 } }
                 if w > sv_w { w = sv_w }

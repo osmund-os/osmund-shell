@@ -716,6 +716,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
 
         let procs = osmund_shell.runtime.ProcTable.new()
         defer { procs.close() }
+        let pam = osmund_shell.runtime.PamTable.new()
+        defer { pam.close() }
         let touch = if direct_mode {
             osmund_shell.touch.TouchInput.open(opts.fb_scale, opts.width, opts.height, opts.fb_rotate)
         } else {
@@ -796,6 +798,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_OUTPUT_ADDED || ev.kind == osmund_shell.wl_ffi.EVT_OUTPUT_REMOVED {
                     rt.sync_wayland_outputs(ctx)
                     rt.eng.layout_dirty = true
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_LOCKED {
+                    for ni in 0..rt.eng.nodes.len() {
+                        if rt.eng.nodes[ni].kind == .WlSessionLock && rt.eng.nodes[ni].alive {
+                            rt.eng.set_prop(rt.eng.nodes[ni].id, "secure", .Bool { v: true })
+                        }
+                    }
+                    rt.eng.flush_bindings()
+                } else if ev.kind == osmund_shell.wl_ffi.EVT_LOCK_FINISHED {
+                    rt.session_locked = false
+                    for ni in 0..rt.eng.nodes.len() {
+                        if rt.eng.nodes[ni].kind == .WlSessionLock && rt.eng.nodes[ni].alive {
+                            rt.eng.set_prop(rt.eng.nodes[ni].id, "secure", .Bool { v: false })
+                            rt.eng.set_prop(rt.eng.nodes[ni].id, "locked", .Bool { v: false })
+                        }
+                    }
+                    rt.eng.flush_bindings()
                 } else if ev.kind == osmund_shell.wl_ffi.EVT_KEY {
                     rt.eng.key_modifiers = ev.a.to_i64()
                     rt.eng.dispatch_key_event(ev.u0, ev.u1, ev.b != 0i32)
@@ -820,10 +838,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
                 }
             }
             if rt.eng.exit_requested {
+                rt.sync_session_lock(mut ctx)
                 rt.running = false
             }
 
             let now_ms = (std.perf.now_ns() / 1_000_000u64)
+            rt.poll_pam(mut pam, now_ms)
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)
             rt.write_files()

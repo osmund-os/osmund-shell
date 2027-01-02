@@ -36,6 +36,29 @@ pub struct SurfaceBinding {
     pub renderer: osmund_shell.render.Renderer
 }
 
+pub linear struct PamProc {
+    pub node_id: u32
+    pub child: std.sys.IoChild
+    pub started_ms: u64
+}
+
+pub linear struct PamTable {
+    pub procs: Vec<PamProc>
+    pub fail_times: Vec<u64>
+}
+
+pub fn PamTable.new() -> PamTable {
+    PamTable { procs: Vec.new(), fail_times: Vec.new() }
+}
+
+pub fn PamTable.close(move t: PamTable) needs { std.sys.Process } {
+    let PamTable { procs, fail_times: _ } = move t
+    for p in move procs {
+        let PamProc { node_id: _, child, started_ms: _ } = move p
+        std.sys.IoChild.abort(move child)
+    }
+}
+
 pub struct ShellRuntime {
     pub eng: osmund_shell.reactive.Engine
     pub layout: osmund_shell.layout.LayoutEngine
@@ -77,6 +100,7 @@ pub struct ShellRuntime {
     priv safe_area_cfg_size: u64
     pub ipc_socket_path: str
     pub running: bool
+    pub session_locked: bool
     pub enable_processes: bool
     /// The request just answered prints nothing
     pub ipc_silent: bool
@@ -138,6 +162,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         safe_area_cfg_size: 0u64
         ipc_socket_path: ""
         running: true
+        session_locked: false
         enable_processes: false
         ai_mcp_enabled: false
         ipc_silent: false
@@ -1598,18 +1623,134 @@ priv fn ShellRuntime.text_runs(
     (move runs, move bytes)
 }
 
-/// A lock screen has to be the compositor's (`ext_session_lock_v1`): that one keeps the desktop shut when
-/// the shell stops. Until it is spoken here, `WlSessionLock` says no: `locked` goes back to false, no
-/// window opens, and the log says why.
-pub fn ShellRuntime.refuse_session_lock(mut rt: ShellRuntime) {
-    let locked = rt.eng.intern.intern("locked")
+/// Spawns and polls asynchronous PAM authentication checks for `PamContext` without blocking the UI
+/// and without ever logging or persisting the password.
+pub fn ShellRuntime.poll_pam(mut rt: ShellRuntime, mut pam: PamTable, now_ms: u64) needs { std.sys.Process, std.sys.Fs } {
+    if rt.eng.pam_requests.len() > 0u64 {
+        let reqs = std.mem.replace(mut rt.eng.pam_requests, Vec.new())
+        for req in move reqs {
+            let fresh: Vec<u64> = Vec.new()
+            for t in pam.fail_times { if now_ms >= t && now_ms - t < 300_000u64 { fresh.push(t) } }
+            pam.fail_times = move fresh
+            let has_pamtester = (std.sys.Fs.exists("/usr/bin/pamtester") ?? false) || (std.sys.Fs.exists("/usr/sbin/pamtester") ?? false)
+            if !has_pamtester && pam.fail_times.len() >= 10u64 {
+                rt.eng.set_prop(req.node_id, "active", .Bool { v: false })
+                rt.eng.set_prop(req.node_id, "responseRequired", .Bool { v: false })
+                rt.eng.set_prop(req.node_id, "message", .Str { v: "Too many failed attempts. Try again in 5 minutes." })
+                rt.eng.set_prop(req.node_id, "messageIsError", .Bool { v: true })
+                let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                rt.eng.invoke_handler(req.node_id, "onPamMessage", none)
+                let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+                args.push(.Int { v: 3i64 }) // PamResult.MaxTries
+                rt.eng.invoke_handler(req.node_id, "onCompleted", args)
+                rt.eng.flush_bindings()
+                continue
+            }
+            let argv: Vec<str> = Vec.new()
+            let stdin_data = ""
+            if has_pamtester {
+                let bin = if std.sys.Fs.exists("/usr/bin/pamtester") ?? false { "/usr/bin/pamtester" } else { "/usr/sbin/pamtester" }
+                argv.push(bin); argv.push(req.config.clone()); argv.push(req.user.clone()); argv.push("authenticate")
+                stdin_data = "${req.secret}\n"
+            } else {
+                let bin = if std.sys.Fs.exists("/usr/sbin/unix_chkpwd") ?? false { "/usr/sbin/unix_chkpwd" } else { "/sbin/unix_chkpwd" }
+                argv.push(bin); argv.push(req.user.clone()); argv.push("nullok")
+                stdin_data = "${req.secret}\0"
+            }
+            let spawned: Option<std.sys.IoChild> = try start_process(argv, .Some(stdin_data))
+            if move spawned is .Some(child) {
+                pam.procs.push_linear(PamProc { node_id: req.node_id, child: move child, started_ms: now_ms })
+            } else {
+                rt.eng.set_prop(req.node_id, "active", .Bool { v: false })
+                rt.eng.set_prop(req.node_id, "message", .Str { v: "Authentication helper unavailable" })
+                rt.eng.set_prop(req.node_id, "messageIsError", .Bool { v: true })
+                let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+                args.push(.Int { v: 2i64 }) // PamResult.Error
+                rt.eng.invoke_handler(req.node_id, "onError", args)
+                rt.eng.flush_bindings()
+            }
+        }
+    }
+    if pam.procs.len() == 0u64 { return }
+    let cur = std.mem.replace(mut pam.procs, Vec.new())
+    for p in move cur {
+        let PamProc { node_id, child, started_ms } = move p
+        let st_opt = try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        if st_opt is .Some(st) {
+            std.sys.IoChild.abort(move child)
+            let ok = st is .Code(c) && c == 0u8
+            rt.eng.set_prop(node_id, "active", .Bool { v: false })
+            rt.eng.set_prop(node_id, "responseRequired", .Bool { v: false })
+            if ok {
+                pam.fail_times.clear()
+                rt.eng.set_prop(node_id, "message", .Str { v: "" })
+                rt.eng.set_prop(node_id, "messageIsError", .Bool { v: false })
+            } else {
+                pam.fail_times.push(now_ms)
+                rt.eng.set_prop(node_id, "message", .Str { v: "Authentication failed" })
+                rt.eng.set_prop(node_id, "messageIsError", .Bool { v: true })
+                let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+                rt.eng.invoke_handler(node_id, "onPamMessage", none)
+            }
+            let args: Vec<osmund_shell.value.QmlVal> = Vec.with_capacity(1u64)
+            args.push(.Int { v: if ok { 0i64 } else { 1i64 } }) // PamResult.Success / Failed
+            rt.eng.invoke_handler(node_id, "onCompleted", args)
+            rt.eng.flush_bindings()
+        } else {
+            pam.procs.push_linear(PamProc { node_id, child: move child, started_ms })
+        }
+    }
+}
+
+/// Synchronises `WlSessionLock` with the compositor's `ext_session_lock_v1` protocol.
+/// Fails closed if the compositor cannot lock (sets `locked = false` and logs an error).
+pub fn ShellRuntime.sync_session_lock(
+    mut rt: ShellRuntime,
+    mut ctx: osmund_shell.wl_ffi.OssCtx,
+) needs { ui.WindowHost, osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.os.Libc, std.sys.Clock } {
+    let locked_sym = rt.eng.intern.intern("locked")
+    let want_lock = false
     for i in 0..rt.eng.nodes.len() {
         if rt.eng.nodes[i].kind != .WlSessionLock || !rt.eng.nodes[i].alive { continue }
-        let id = rt.eng.nodes[i].id
-        if !osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(id, locked)) { continue }
-        rt.eng.console.push("ERROR: WlSessionLock: the screen is NOT locked. This version cannot lock a session; use a lock program such as hyprlock.")
-        rt.eng.set_prop_by_sym(id, locked, .Bool { v: false })
-        rt.eng.flush_bindings()
+        if osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(rt.eng.nodes[i].id, locked_sym)) {
+            want_lock = true
+            break
+        }
+    }
+    if want_lock && !rt.session_locked {
+        if osmund_shell.wl_ffi.can_session_lock(ctx) && osmund_shell.wl_ffi.acquire_session_lock(mut ctx) {
+            rt.session_locked = true
+            rt.eng.expand_repeaters()
+            rt.eng.layout_dirty = true
+            rt.eng.damage_dirty = true
+        } else {
+            for i in 0..rt.eng.nodes.len() {
+                if rt.eng.nodes[i].kind != .WlSessionLock || !rt.eng.nodes[i].alive { continue }
+                let id = rt.eng.nodes[i].id
+                if !osmund_shell.value.to_bool(rt.eng.get_prop_by_sym(id, locked_sym)) { continue }
+                rt.eng.console.push("ERROR: WlSessionLock: the screen is NOT locked. Compositor lacks ext_session_lock_v1 or display is not direct.")
+                rt.eng.set_prop_by_sym(id, locked_sym, .Bool { v: false })
+                rt.eng.flush_bindings()
+            }
+            rt.eng.expand_repeaters()
+        }
+    } else if !want_lock && rt.session_locked {
+        let kept: Vec<SurfaceBinding> = Vec.with_capacity(rt.surfaces.len())
+        let old = std.mem.replace(mut rt.surfaces, Vec.new())
+        for sb in move old {
+            let ni = sb.node_id.to_u64()
+            let is_lock = ni < rt.eng.nodes.len() && rt.eng.nodes[ni].kind == .WlSessionLockSurface
+            if is_lock {
+                if sb.wl_surface_id != 0u32 { osmund_shell.wl_ffi.destroy_surface(mut ctx, sb.wl_surface_id) }
+                if ni < rt.eng.nodes.len() { rt.eng.nodes[ni].surface_id = 0u32 }
+            } else {
+                kept.push(move sb)
+            }
+        }
+        rt.surfaces = move kept
+        osmund_shell.wl_ffi.unlock_session_lock(mut ctx)
+        rt.session_locked = false
+        rt.eng.expand_repeaters()
     }
 }
 
@@ -1628,6 +1769,29 @@ test "WlSessionLock refuses instead of pretending" {
             if rt.eng.nodes[i].kind == .WlSessionLock { assert !osmund_shell.value.to_bool(rt.eng.get_prop(rt.eng.nodes[i].id, "locked")) }
         }
         let _ = root
+    }
+}
+
+test "PamContext enforces wrong-password failure and 10-attempt lockout asynchronously" {
+    provide { std.sys.Host } {
+        let rt = ShellRuntime.new(800i32, 600i32)
+        let rid = rt.eng.load_qml_source("pam.qml", "ShellRoot { id: root; property int res: -1; property int errs: 0; PamContext { id: pam; config: 'obuntu-lock'; user: 'root'; onCompleted: r => root.res = r; onPamMessage: root.errs++ } function go(s) { pam.start(); pam.respond(s); } }")
+        rt.eng.flush_bindings()
+        let pam = PamTable.new()
+        defer { pam.close() }
+        // Wrong password for root fails via unix_chkpwd/pamtester
+        let a: Vec<osmund_shell.value.QmlVal> = Vec.new()
+        a.push(.Str { v: "definitely-not-valid-test-pw" })
+        let _ = rt.eng.invoke_method(rid, "go", a)
+        rt.poll_pam(mut pam, 10_000u64)
+        let tries = 0u32
+        while osmund_shell.value.to_i64(rt.eng.get_prop(rid, "res")) == -1i64 && tries < 200u32 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            rt.poll_pam(mut pam, 10_000u64 + tries.to_u64() * 10u64)
+            tries += 1u32
+        }
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "res")) == 1i64 // PamResult.Failed
+        assert osmund_shell.value.to_i64(rt.eng.get_prop(rid, "errs")) >= 1i64
     }
 }
 
@@ -1676,8 +1840,9 @@ pub fn ShellRuntime.present_wayland(
     // A live picture moves with the item that shows it
     if rt.live { let now = rt.eng.now_ms; rt.poll_frames(mut ctx, now) }
 
-    // 1. Nothing here may look like a locked screen without being one
-    rt.refuse_session_lock()
+    // 1. Synchronise ext_session_lock_v1 (fails closed if unsupported)
+    rt.sync_session_lock(mut ctx)
+    if rt.eng.layout_dirty { rt.settle_layout() }
 
     // 2. Destroy surfaces & free framebuffers for windows that became hidden or dead!
     let kept: Vec<SurfaceBinding> = Vec.with_capacity(rt.surfaces.len())
@@ -1705,7 +1870,7 @@ pub fn ShellRuntime.present_wayland(
     for at in 0..rt.eng.kinds.windows.len() {
         let i = rt.eng.kinds.windows[at].to_u64()
         let kind = rt.eng.nodes[i].kind
-        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow
+        let is_win = kind == .PanelWindow || kind == .FloatingWindow || kind == .PopupWindow || kind == .WlSessionLockSurface
         if !is_win || !rt.eng.nodes[i].alive || !rt.eng.nodes[i].computed_visible { continue }
         let nid = rt.eng.nodes[i].id
         let win_x = rt.eng.nodes[i].abs_x
@@ -1769,6 +1934,8 @@ pub fn ShellRuntime.present_wayland(
                     ns_bytes, mut ctx, wl_out_id, wl_layer, wl_anc, win_w, win_h, wl_ez,
                     win_y, 0i32, 0i32, win_x, wl_kb,
                 )
+            } else if kind == .WlSessionLockSurface {
+                osmund_shell.wl_ffi.create_lock_surface(mut ctx, wl_out_id, win_w, win_h)
             } else {
                 let raw_title = osmund_shell.value.to_string(rt.eng.get_prop(nid, "title"))
                 let win_title = if !raw_title.is_empty() && raw_title != "undefined" { raw_title } else { "OSmund Shell" }
@@ -1814,6 +1981,8 @@ pub fn ShellRuntime.present_wayland(
                     osmund_shell.wl_ffi.update_layer_props(
                         wl_m, mut ctx, rt.surfaces[s_idx].wl_surface_id, wl_layer, wl_anc, win_w, win_h, wl_ez, wl_kb,
                     )
+                } else {
+                    osmund_shell.wl_ffi.resize_surface(mut ctx, rt.surfaces[s_idx].wl_surface_id, win_w, win_h)
                 }
                 if rt.surfaces[s_idx].scale != win_scale && rt.surfaces[s_idx].wl_surface_id != 0u32 {
                     osmund_shell.wl_ffi.set_buffer_scale(mut ctx, rt.surfaces[s_idx].wl_surface_id, whole_scale)

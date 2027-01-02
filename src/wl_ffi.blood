@@ -18,6 +18,8 @@ pub const EVT_KEY: u32 = 7u32
 pub const EVT_OUTPUT_ADDED: u32 = 8u32
 pub const EVT_OUTPUT_REMOVED: u32 = 9u32
 pub const EVT_POINTER_AXIS: u32 = 10u32
+pub const EVT_LOCKED: u32 = 11u32
+pub const EVT_LOCK_FINISHED: u32 = 12u32
 
 pub const LAYER_BACKGROUND: u32 = 0u32
 pub const LAYER_BOTTOM: u32 = 1u32
@@ -392,6 +394,49 @@ pub fn create_layer_surface(
     id
 }
 
+pub fn can_session_lock(ctx: OssCtx) -> bool {
+    ctx.direct.len() > 0u64 && ctx.direct[0u64].can_lock()
+}
+
+pub fn acquire_session_lock(mut ctx: OssCtx) -> bool needs { osmund_shell.wl_shm.Kernel, std.sys.Clock } {
+    if ctx.direct.len() == 0u64 { return false }
+    ctx.direct[0u64].acquire_lock()
+}
+
+pub fn unlock_session_lock(mut ctx: OssCtx) needs { osmund_shell.wl_shm.Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].unlock_session() }
+}
+
+pub fn create_lock_surface(
+    mut ctx: OssCtx,
+    output_id: u32,
+    width: i32,
+    height: i32,
+) -> u32 needs { osmund_shell.wl_shm.Kernel, std.sys.Clock } {
+    if ctx.direct.len() == 0u64 { return 0u32 }
+    let id = ctx.next_surface_id
+    ctx.next_surface_id += 1u32
+    let w = std.num.max(width, 1i32)
+    let h = std.num.max(height, 1i32)
+    if !ctx.direct[0u64].open_lock_surface(id, output_id, w, h) { return 0u32 }
+    let scale = (ctx.direct[0u64].window_fraction(id) + 119i32) / 120i32
+    ctx.surfaces.push(HostSurface {
+        id: id
+        host: 0u64
+        width: w
+        height: h
+        scale: scale
+        img_id: id.to_u64()
+        rgba_buf: Vec.new()
+        owed: false
+        owed_runs: Vec.new()
+        owed_bytes: Vec.new()
+        faces: 0u64
+        toplevel: false
+    })
+    id
+}
+
 pub fn create_toplevel_surface(
     title: [u8],
     app_id: [u8],
@@ -441,6 +486,18 @@ pub fn destroy_surface(mut ctx: OssCtx, surface_id: u32) needs { ui.WindowHost, 
                 let _ = ui.WindowHost.close(ctx.surfaces[i].host)
             }
             let _ = try ctx.surfaces.remove(i)
+            return
+        }
+    }
+}
+
+pub fn resize_surface(mut ctx: OssCtx, surface_id: u32, width: i32, height: i32) {
+    let w = std.num.max(width, 1i32)
+    let h = std.num.max(height, 1i32)
+    for i in 0..ctx.surfaces.len() {
+        if ctx.surfaces[i].id == surface_id {
+            ctx.surfaces[i].width = w
+            ctx.surfaces[i].height = h
             return
         }
     }
@@ -803,6 +860,8 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.K
                 else if e.kind == osmund_shell.wl_shm.UP { (EVT_POINTER_BUTTON, 0u32) }
                 else if e.kind == osmund_shell.wl_shm.LEAVE { (EVT_POINTER_LEAVE, 0u32) }
                 else if e.kind == osmund_shell.wl_shm.SIZED { (EVT_CONFIGURE, 0u32) }
+                else if e.kind == osmund_shell.wl_shm.LOCKED { (EVT_LOCKED, 0u32) }
+                else if e.kind == osmund_shell.wl_shm.LOCK_FINISHED { (EVT_LOCK_FINISHED, 0u32) }
                 else { (EVT_CLOSED, 0u32) }
             ctx.events.push(if e.kind == osmund_shell.wl_shm.KEY {
                 OssEvent { kind: EVT_KEY, surface_id: e.window, a: e.mods, b: 1i32, u0: e.what, u1: e.letter, time_ms: 0u64 }

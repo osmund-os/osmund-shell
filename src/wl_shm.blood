@@ -85,6 +85,7 @@ struct Window {
     layer: u32
     xdg_surf: u32
     toplevel: u32
+    lock_surf: u32
     output_id: u32
     /// The size asked for, and the one the compositor gave
     ask_w: i32
@@ -150,6 +151,10 @@ pub const WHEEL: u32 = 6u32
 pub const KEY: u32 = 7u32
 /// The compositor gave a window another size
 pub const SIZED: u32 = 8u32
+/// The compositor confirmed the session is locked (`ext_session_lock_v1.locked`)
+pub const LOCKED: u32 = 9u32
+/// The compositor refused or ended the session lock (`ext_session_lock_v1.finished`)
+pub const LOCK_FINISHED: u32 = 10u32
 
 /// What fits in one reading, and where in the mail page it goes
 const MAIL: u64 = 4096u64
@@ -172,6 +177,10 @@ pub struct Client {
     shm: u32
     shell: u32
     xdg: u32
+    lock_mgr: u32
+    session_lock: u32
+    pub lock_confirmed: bool
+    pub lock_finished: bool
     seat: u32
     pub screens: Vec<Output>
     pub outputs_changed: bool
@@ -278,7 +287,7 @@ fn Client.start(fd: i32, nr: Calls, note_fd: i64, note_at: i64, mail_fd: i64, ma
         fd, nr, note_fd, note_at, mail_fd, mail_at, files: Vec.new()
         keys: 0u32, keyboard: osmund_shell.keyboard.Keyboard.new(), keys_window: 0u32, shapes: 0u32, shapes_from: 0u32, shape: 0u32, entered: 0u32, clicks: 0i32
         out: Vec.with_capacity(1024u64), inbox: Vec.with_capacity(4096u64), next: 3u32
-        compositor: 0u32, shm: 0u32, shell: 0u32, xdg: 0u32, seat: 0u32, screens: Vec.new(), outputs_changed: false, touch: 0u32, pointer: 0u32, caps: 0u32
+        compositor: 0u32, shm: 0u32, shell: 0u32, xdg: 0u32, lock_mgr: 0u32, session_lock: 0u32, lock_confirmed: false, lock_finished: false, seat: 0u32, screens: Vec.new(), outputs_changed: false, touch: 0u32, pointer: 0u32, caps: 0u32
         asked: 0i32, asked_last: false, views: 0u32, parts: 0u32, outputs: 0u32, synced: 0u32
         windows: Vec.new(), subs: 0u32, unders: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, finger_x: 0i32, finger_y: 0i32, finger_moved: false, over: 0u32, x: 0i32, y: 0i32
         broken: note_at < 0i64 || mail_at < 0i64
@@ -485,6 +494,7 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
         else if kind == "wl_shm" { c.shm = c.bind(name, kind, has, 1u32) }
         else if kind == "zwlr_layer_shell_v1" { c.shell = c.bind(name, kind, has, 3u32) }
         else if kind == "xdg_wm_base" && c.xdg == 0u32 { c.xdg = c.bind(name, kind, has, 2u32) }
+        else if kind == "ext_session_lock_manager_v1" && c.lock_mgr == 0u32 { c.lock_mgr = c.bind(name, kind, has, 1u32) }
         else if kind == "wl_subcompositor" { c.subs = c.bind(name, kind, has, 1u32) }
         else if kind == "wp_viewporter" { c.views = c.bind(name, kind, has, 1u32) }
         else if kind == "wp_fractional_scale_manager_v1" { c.parts = c.bind(name, kind, has, 1u32) }
@@ -506,6 +516,18 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
     }
     if object == c.xdg && object != 0u32 {
         if op == 0u32 { c.ask(c.xdg, 3u32, [get_u32(d, 0u64)]) } // ping -> pong
+        return
+    }
+    if object == c.session_lock && object != 0u32 {
+        if op == 0u32 {
+            c.lock_confirmed = true
+            c.input.push(Input { kind: LOCKED, window: 0u32, x: 0i32, y: 0i32, what: 0u32, letter: 0u32, mods: 0i32 })
+        } else if op == 1u32 {
+            c.lock_finished = true
+            c.ask(c.session_lock, 0u32, [])
+            c.session_lock = 0u32
+            c.input.push(Input { kind: LOCK_FINISHED, window: 0u32, x: 0i32, y: 0i32, what: 0u32, letter: 0u32, mods: 0i32 })
+        }
         return
     }
     for si in 0..c.screens.len() {
@@ -586,6 +608,21 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
                 c.windows[i].h = nh
                 if was_w != nw || was_h != nh {
                     c.input.push(Input { kind: SIZED, window: c.windows[i].id, x: nw, y: nh, what: 1u32, letter: 0u32, mods: 0i32 })
+                }
+                c.windows[i].ready = true
+            }
+            return
+        }
+        if c.windows[i].lock_surf == object && object != 0u32 {
+            if op == 0u32 {
+                c.ask(object, 1u32, [get_u32(d, 0u64)]) // ack_configure
+                let w = get_i32(d, 4u64)
+                let h = get_i32(d, 8u64)
+                let (was_w, was_h) = (c.windows[i].w, c.windows[i].h)
+                c.windows[i].w = if w > 0i32 { w } else { c.windows[i].ask_w }
+                c.windows[i].h = if h > 0i32 { h } else { c.windows[i].ask_h }
+                if was_w != c.windows[i].w || was_h != c.windows[i].h {
+                    c.input.push(Input { kind: SIZED, window: c.windows[i].id, x: c.windows[i].w, y: c.windows[i].h, what: 1u32, letter: 0u32, mods: 0i32 })
                 }
                 c.windows[i].ready = true
             }
@@ -802,10 +839,66 @@ pub fn Client.open_window(mut c: Client, id: u32, name: str, layer: u32, output_
     if c.views != 0u32 { view = c.new_id(); c.ask(c.views, 1u32, [view, surface]) }
     if c.views != 0u32 && c.parts != 0u32 { part = c.new_id(); c.ask(c.parts, 1u32, [part, surface]) }
     c.windows.push(Window {
-        id, surface, layer: role, xdg_surf: 0u32, toplevel: 0u32, output_id: wl_out
+        id, surface, layer: role, xdg_surf: 0u32, toplevel: 0u32, lock_surf: 0u32, output_id: wl_out
         ask_w: w, ask_h: h, pending_w: 0i32, pending_h: 0i32, w, h, ready: false, solid: false
         view, part, asked: 0i32, asked_last: false, buffers: Vec.new()
     })
+}
+
+/// Whether the compositor advertises `ext_session_lock_manager_v1`.
+pub fn Client.can_lock(c: Client) -> bool { c.lock_mgr != 0u32 }
+
+/// Acquires an `ext_session_lock_v1` session lock. Returns false if unsupported.
+pub fn Client.acquire_lock(mut c: Client) -> bool needs { Kernel, std.sys.Clock } {
+    if c.lock_mgr == 0u32 { return false }
+    if c.session_lock != 0u32 { return true }
+    c.lock_confirmed = false
+    c.lock_finished = false
+    let lid = c.new_id()
+    c.session_lock = lid
+    c.ask(c.lock_mgr, 1u32, [lid])
+    c.flush()
+    true
+}
+
+/// Opens a lock surface on `output_id` (falling back to screen 0 if 0) for the active `ext_session_lock_v1`.
+/// Per `ext-session-lock-v1`, do NOT commit a null buffer before `configure` + `ack_configure`.
+pub fn Client.open_lock_surface(mut c: Client, id: u32, output_id: u32, w: i32, h: i32) -> bool needs { Kernel, std.sys.Clock } {
+    if c.session_lock == 0u32 || c.screens.len() == 0u64 { return false }
+    let wl_out = 0u32
+    if output_id != 0u32 {
+        for s in c.screens { if s.id == output_id { wl_out = output_id; break } }
+    }
+    if wl_out == 0u32 { wl_out = c.screens[0u64].id }
+    let surface = c.new_id()
+    c.ask(c.compositor, 0u32, [surface])
+    let lock_surf = c.new_id()
+    c.ask(c.session_lock, 1u32, [lock_surf, surface, wl_out])
+    let view = 0u32
+    let part = 0u32
+    if c.views != 0u32 { view = c.new_id(); c.ask(c.views, 1u32, [view, surface]) }
+    if c.views != 0u32 && c.parts != 0u32 { part = c.new_id(); c.ask(c.parts, 1u32, [part, surface]) }
+    c.windows.push(Window {
+        id, surface, layer: 0u32, xdg_surf: 0u32, toplevel: 0u32, lock_surf, output_id: wl_out
+        ask_w: w, ask_h: h, pending_w: 0i32, pending_h: 0i32, w, h, ready: false, solid: true
+        view, part, asked: 0i32, asked_last: false, buffers: Vec.new()
+    })
+    c.flush()
+    true
+}
+
+/// Unlocks and destroys the active `ext_session_lock_v1`, waiting for a Wayland roundtrip so the
+/// compositor processes the unlock before the client exits.
+pub fn Client.unlock_session(mut c: Client) needs { Kernel, std.os.Libc, std.sys.Clock, osmund_shell.keyboard.Xkb } {
+    let lock_ids: Vec<u32> = Vec.new()
+    for w in c.windows { if w.lock_surf != 0u32 { lock_ids.push(w.id) } }
+    for lid in lock_ids { c.close_window(lid) }
+    if c.session_lock != 0u32 {
+        c.ask(c.session_lock, 2u32, []) // unlock_and_destroy
+        c.session_lock = 0u32
+        c.lock_confirmed = false
+        c.round_trip()
+    }
 }
 
 /// Opens an ordinary toplevel window (`FloatingWindow`) via `xdg_wm_base`.
@@ -829,7 +922,7 @@ pub fn Client.open_toplevel(mut c: Client, id: u32, title: str, app_id: str, w: 
     if c.views != 0u32 && c.parts != 0u32 { part = c.new_id(); c.ask(c.parts, 1u32, [part, surface]) }
     c.ask(surface, 6u32, [])
     c.windows.push(Window {
-        id, surface, layer: 0u32, xdg_surf, toplevel, output_id: 0u32
+        id, surface, layer: 0u32, xdg_surf, toplevel, lock_surf: 0u32, output_id: 0u32
         ask_w: w, ask_h: h, pending_w: 0i32, pending_h: 0i32, w, h, ready: false, solid: false
         view, part, asked: 0i32, asked_last: false, buffers: Vec.new()
     })
@@ -986,6 +1079,7 @@ pub fn Client.close_window(mut c: Client, id: u32) needs { Kernel, std.sys.Clock
         if c.windows[i].view != 0u32 { c.ask(c.windows[i].view, 0u32, []) }
         if c.windows[i].toplevel != 0u32 { c.ask(c.windows[i].toplevel, 0u32, []) }
         if c.windows[i].xdg_surf != 0u32 { c.ask(c.windows[i].xdg_surf, 0u32, []) }
+        if c.windows[i].lock_surf != 0u32 { c.ask(c.windows[i].lock_surf, 0u32, []) }
         if c.windows[i].layer != 0u32 { c.ask(c.windows[i].layer, 7u32, []) }
         c.ask(c.windows[i].surface, 0u32, [])
         for b in 0..c.windows[i].buffers.len() { c.drop_buffer(i, b) }
@@ -1204,7 +1298,7 @@ priv fn said_so_far(c: Client) -> str {
 test "a second finger takes over from a resting one, not from one that drags" {
     let c = Client.start(-1i32, calls(.X86_64), -1i64, 0i64, -1i64, 0i64)
     c.windows.push(Window {
-        id: 5u32, surface: 9u32, layer: 0u32, xdg_surf: 0u32, toplevel: 0u32, output_id: 0u32
+        id: 5u32, surface: 9u32, layer: 0u32, xdg_surf: 0u32, toplevel: 0u32, lock_surf: 0u32, output_id: 0u32
         ask_w: 0i32, ask_h: 0i32, pending_w: 0i32, pending_h: 0i32, w: 0i32, h: 0i32, ready: true, solid: false
         view: 0u32, part: 0u32, asked: 0i32, asked_last: false, buffers: Vec.new()
     })

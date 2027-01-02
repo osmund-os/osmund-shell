@@ -854,6 +854,10 @@ pub struct Engine {
     pub greetd_launched: bool
     pub greetd_cmds: Vec<GreetdCmd>
     pub screencopy_requests: Vec<u32>
+    pub clipboard_text: str
+    pub clipboard_write: Option<str>
+    pub clipboard_paste_node: u32
+    pub clipboard_paste_live: bool
     pub canvases: Map<u32, osmund_shell.canvas.Canvas2D>
     /// Animations that are playing
     pub plays: Vec<osmund_shell.animation.Play>
@@ -1044,6 +1048,10 @@ pub fn Engine.new() -> Engine {
         greetd_launched: false
         greetd_cmds: Vec.new()
         screencopy_requests: Vec.new()
+        clipboard_text: ""
+        clipboard_write: .None
+        clipboard_paste_node: INVALID_NODE
+        clipboard_paste_live: false
         canvases: Map.new()
         plays: Vec.new()
         behaviors: Map.new()
@@ -3771,6 +3779,9 @@ priv fn Engine.edit_key(mut e: Engine, id: u32, key: i64, letter: u32) -> bool {
     }
     if ctrl && !alt {
         if key == 65i64 { e.select(id, 0u64, text.len()); return true }
+        if key == 67i64 { e.copy_field(id, false); return true }
+        if key == 88i64 { e.copy_field(id, true); return true }
+        if key == 86i64 { e.request_paste(id); return true }
         if key == 90i64 || key == 89i64 { if !fixed { e.step_edit(id, key == 89i64 || shift) }; return true }
         return false
     }
@@ -3802,6 +3813,42 @@ priv fn Engine.judge(mut e: Engine, id: u32, text: str) -> u32 {
     if n >= least && n <= most { return 2u32 }
     // More digits only make it larger
     if (n >= 0.0 && n > most) || (n < 0.0 && n < least) { 0u32 } else { 1u32 }
+}
+
+/// Copies (and optionally cuts) the selected text of a field. Password fields never leak real characters.
+priv fn Engine.copy_field(mut e: Engine, id: u32, cut: bool) {
+    let ni = id.to_u64()
+    if ni >= e.nodes.len() || osmund_shell.value.to_i64(e.get_prop(id, "echoMode")) != 0i64 { return }
+    let k = e.edit_of(id)
+    let (a, b) = (e.edits[k].first(), e.edits[k].last())
+    if b <= a { return }
+    let sel = e.nodes[ni].text[a..b].clone()
+    e.clipboard_text = sel.clone()
+    e.clipboard_write = .Some(move sel)
+    if cut && !osmund_shell.value.to_bool(e.get_prop(id, "readOnly")) {
+        e.change_text(id, a, b, "", false, .None)
+    }
+}
+
+/// Inserts clipboard text into a field (replacing any selection), stripping newlines for single-line fields.
+pub fn Engine.paste_into(mut e: Engine, id: u32, raw: str) {
+    let ni = id.to_u64()
+    if ni >= e.nodes.len() || !e.nodes[ni].alive || raw.is_empty() || osmund_shell.value.to_bool(e.get_prop(id, "readOnly")) { return }
+    let clean = if e.nodes[ni].many_lines { raw.clone() } else { raw.replace("\r\n", " ").replace("\n", " ").replace("\r", "") }
+    if clean.is_empty() { return }
+    let k = e.edit_of(id)
+    let (a, b) = (e.edits[k].first(), e.edits[k].last())
+    e.change_text(id, a, b, clean, false, .None)
+}
+
+priv fn Engine.request_paste(mut e: Engine, id: u32) {
+    if osmund_shell.value.to_bool(e.get_prop(id, "readOnly")) { return }
+    if e.clipboard_paste_live {
+        e.clipboard_paste_node = id
+    } else if !e.clipboard_text.is_empty() {
+        let txt = e.clipboard_text.clone()
+        e.paste_into(id, txt)
+    }
 }
 
 priv fn Engine.select(mut e: Engine, id: u32, a: u64, b: u64) {
@@ -3883,6 +3930,9 @@ priv fn Engine.text_method(mut e: Engine, id: u32, method: str, args: [osmund_sh
     match method {
         "select" => { if args.len() > 1u64 { e.select(id, a, b) } }
         "selectAll" => { let end = e.nodes[ni].text.len(); e.select(id, 0u64, end) }
+        "copy" => { e.copy_field(id, false) }
+        "cut" => { e.copy_field(id, true) }
+        "paste" => { e.request_paste(id) }
         "deselect" => { let k = e.edit_of(id); let at = e.edits[k].cursor; e.move_cursor(id, at, false) }
         "selectWord" => { let k = e.edit_of(id); let (from, to) = osmund_shell.edit.word_at(e.nodes[ni].text, e.edits[k].cursor); e.select(id, from, to) }
         "moveCursorSelection" => {
@@ -9880,4 +9930,27 @@ test "Qt.platform.os, Qt.alpha, cursor shapes, and Hyprland lastIpcObject / acti
     std.test.assert_eq("active fullscreen", osmund_shell.value.to_bool(eng.get_prop(rid2, "activeFs")), true)
     std.test.assert_eq("toplevel manager active", osmund_shell.value.to_string(eng.get_prop(rid2, "tmTitle")), "Front")
     std.test.assert_eq("ws active", osmund_shell.value.to_bool(eng.get_prop(rid2, "wsActive")), true)
+}
+
+test "TextInput copy, cut, and paste work and password fields never leak real characters" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("clip.qml", "Item { id: root; TextInput { id: a; text: 'Hello World' } TextInput { id: b; text: '' } TextInput { id: pw; echoMode: TextInput.Password; text: 's3cr3t' } }")
+    eng.flush_bindings()
+    let a = eng.nodes[rid.to_u64()].id_map.get_view("a") ?? INVALID_NODE
+    let b = eng.nodes[rid.to_u64()].id_map.get_view("b") ?? INVALID_NODE
+    let pw = eng.nodes[rid.to_u64()].id_map.get_view("pw") ?? INVALID_NODE
+    let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
+    let s05: Vec<osmund_shell.value.QmlVal> = [.Int { v: 0i64 }, .Int { v: 5i64 }]
+    // Copy 'Hello' from a and paste into b
+    let _ = eng.invoke_method(a, "select", s05)
+    let _ = eng.invoke_method(a, "copy", none)
+    let _ = eng.invoke_method(b, "paste", none)
+    std.test.assert_eq("pasted into b", osmund_shell.value.to_string(eng.get_prop(b, "text")), "Hello")
+    // Cut 'Hello' from a
+    let _ = eng.invoke_method(a, "cut", none)
+    std.test.assert_eq("cut from a", osmund_shell.value.to_string(eng.get_prop(a, "text")), " World")
+    // Password field copy/cut must never overwrite clipboard with secret
+    let _ = eng.invoke_method(pw, "selectAll", none)
+    let _ = eng.invoke_method(pw, "copy", none)
+    std.test.assert_eq("password not copied", eng.clipboard_text, "Hello")
 }

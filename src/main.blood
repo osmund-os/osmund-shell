@@ -848,6 +848,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.F
             let now_ms = (std.perf.now_ns() / 1_000_000u64)
             rt.poll_pam(mut pam, now_ms)
             rt.poll_greetd(mut greetd)
+            rt.poll_clipboard(opts.headless)
             if !opts.headless { rt.poll_screencopy(now_ms) }
             let _ = rt.eng.tick_animations(now_ms)
             let _ = rt.poll_timers(now_ms)

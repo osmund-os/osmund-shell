@@ -35,6 +35,9 @@ pub struct Face {
     letters: Index
     shared: Index
     own: Index
+    // Colour bitmap emoji (`CBLC` + `CBDT`)
+    cblc: u64
+    cbdt: u64
     // Kerning (`kern` format 0 and `GPOS` PairPos)
     kern: u64
     gpos_kern: Vec<u64>
@@ -101,6 +104,7 @@ pub fn Face.open(move data: Vec<u8>) -> Option<Face> {
     let n = u16_at(d, 4u64).to_u64()
     let head = 0u64; let hhea = 0u64; let hmtx = 0u64; let maxp = 0u64; let cmap = 0u64
     let glyf = 0u64; let loca = 0u64; let cff = 0u64; let kern = 0u64; let gpos = 0u64
+    let cblc = 0u64; let cbdt = 0u64
     for i in 0..n {
         let r = 12u64 + i * 16u64
         let tag = u32_at(d, r)
@@ -115,8 +119,12 @@ pub fn Face.open(move data: Vec<u8>) -> Option<Face> {
         else if tag == 0x43464620u32 { cff = at }
         else if tag == 0x6B65726Eu32 { kern = at }
         else if tag == 0x47504F53u32 { gpos = at }
+        else if tag == 0x43424C43u32 { cblc = at }
+        else if tag == 0x43424454u32 { cbdt = at }
     }
-    if head == 0u64 || hhea == 0u64 || hmtx == 0u64 || cmap == 0u64 || (cff == 0u64 && (glyf == 0u64 || loca == 0u64)) { return .None }
+    let has_outlines = cff != 0u64 || (glyf != 0u64 && loca != 0u64)
+    let has_color = cblc != 0u64 && cbdt != 0u64
+    if head == 0u64 || hhea == 0u64 || hmtx == 0u64 || cmap == 0u64 || (!has_outlines && !has_color) { return .None }
 
     // The letter table: prefer the one that covers all of Unicode
     let table = 0u64
@@ -159,6 +167,7 @@ pub fn Face.open(move data: Vec<u8>) -> Option<Face> {
         units, ascent, descent, glyphs, cmap: table, cmap12: full, hmtx, advances
         glyf, loca, long_loca
         cff: cff != 0u64, letters, shared, own
+        cblc, cbdt
         kern, gpos_kern: move gpos_kern
     })
 }
@@ -634,10 +643,104 @@ pub struct Drawn {
     pub left: i32
     pub top: i32
     pub cover: Vec<u8>
+    pub color: Vec<u32>
+}
+
+priv fn shrink_color(src: [u32], sw: i32, sh: i32, dw: i32, dh: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(dw.to_u64() * dh.to_u64())
+    for y in 0..dh {
+        let y0 = (y.to_i64() * sh.to_i64() / dh.to_i64()).to_i32()
+        let y1 = std.num.max(y0 + 1i32, ((y + 1i32).to_i64() * sh.to_i64() / dh.to_i64()).to_i32())
+        for x in 0..dw {
+            let x0 = (x.to_i64() * sw.to_i64() / dw.to_i64()).to_i32()
+            let x1 = std.num.max(x0 + 1i32, ((x + 1i32).to_i64() * sw.to_i64() / dw.to_i64()).to_i32())
+            let a = 0u64; let r = 0u64; let g = 0u64; let b = 0u64
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let v = src[(yy * sw + xx).to_u64()].to_u64()
+                    let va = v >> 24u64
+                    a += va
+                    r += ((v >> 16u64) & 255u64) * va
+                    g += ((v >> 8u64) & 255u64) * va
+                    b += (v & 255u64) * va
+                }
+            }
+            if a == 0u64 { out.push(0u32); continue }
+            let n = ((y1 - y0) * (x1 - x0)).to_u64()
+            out.push((((a / n) << 24u64) | ((r / a) << 16u64) | ((g / a) << 8u64) | (b / a)).to_u32())
+        }
+    }
+    out
+}
+
+/// Decodes a CBDT/CBLC colour PNG glyph (formats 17, 18, 19) and scales it to `px`.
+priv fn Face.draw_cbdt(f: Face, g: u32, px: f64) -> Drawn {
+    let empty = Drawn { w: 0i32, h: 0i32, left: 0i32, top: 0i32, cover: Vec.new(), color: Vec.new() }
+    if f.cblc == 0u64 || f.cbdt == 0u64 || g == 0u32 || px < 1.0 { return empty }
+    let d: [u8] = f.data
+    let n_sizes = std.num.min(u32_at(d, f.cblc + 4u64).to_u64(), 32u64)
+    if n_sizes == 0u64 { return empty }
+    let best_i = 0u64
+    let best_ppem = 0u32
+    let want = (px + 0.5).to_u32()
+    for i in 0..n_sizes {
+        let rec = f.cblc + 8u64 + i * 48u64
+        let ppem = u8_at(d, rec + 45u64)
+        if best_ppem == 0u32 || (ppem >= want && (best_ppem < want || ppem < best_ppem)) || (best_ppem < want && ppem > best_ppem) {
+            best_i = i
+            best_ppem = ppem
+        }
+    }
+    if best_ppem == 0u32 { return empty }
+    let rec = f.cblc + 8u64 + best_i * 48u64
+    let arr_off = u32_at(d, rec).to_u64()
+    let n_subs = std.num.min(u32_at(d, rec + 8u64).to_u64(), 4096u64)
+    for j in 0..n_subs {
+        let ent = f.cblc + arr_off + j * 8u64
+        let first = u16_at(d, ent)
+        let last = u16_at(d, ent + 2u64)
+        if g < first || g > last { continue }
+        let sub = f.cblc + arr_off + u32_at(d, ent + 4u64).to_u64()
+        let idx_fmt = u16_at(d, sub)
+        let img_fmt = u16_at(d, sub + 2u64)
+        let img_base = u32_at(d, sub + 4u64).to_u64()
+        if img_fmt != 17u32 && img_fmt != 18u32 && img_fmt != 19u32 { return empty }
+        let k = (g - first).to_u64()
+        let rel = 0u64
+        let rel_end = 0u64
+        if idx_fmt == 1u32 {
+            rel = u32_at(d, sub + 8u64 + k * 4u64).to_u64()
+            rel_end = u32_at(d, sub + 8u64 + (k + 1u64) * 4u64).to_u64()
+        } else if idx_fmt == 2u32 {
+            let isz = u32_at(d, sub + 8u64).to_u64()
+            rel = k * isz
+            rel_end = rel + isz
+        } else if idx_fmt == 3u32 {
+            rel = u16_at(d, sub + 8u64 + k * 2u64).to_u64()
+            rel_end = u16_at(d, sub + 8u64 + (k + 1u64) * 2u64).to_u64()
+        } else { continue }
+        if rel_end <= rel { return empty }
+        let at = f.cbdt + img_base + rel
+        let png_hdr = if img_fmt == 17u32 { 5u64 } else if img_fmt == 18u32 { 8u64 } else { 0u64 }
+        if at + png_hdr + 4u64 > d.len() { return empty }
+        let plen = u32_at(d, at + png_hdr).to_u64()
+        let pstart = at + png_hdr + 4u64
+        if plen == 0u64 || pstart + plen > d.len() { return empty }
+        let .Some(dec) = osmund_shell.png.decode_png(d[pstart..(pstart + plen)]) else { return empty }
+        if dec.width <= 0i32 || dec.height <= 0i32 { return empty }
+        let scale = px / best_ppem.to_f64()
+        let dw = std.num.max((dec.width.to_f64() * scale + 0.5).to_i32(), 1i32)
+        let dh = std.num.max((dec.height.to_f64() * scale + 0.5).to_i32(), 1i32)
+        let pixels = if dw == dec.width && dh == dec.height { move dec.pixels } else { shrink_color(dec.pixels, dec.width, dec.height, dw, dh) }
+        let top = -((dh.to_f64() * 0.85 + 0.5).to_i32())
+        return Drawn { w: dw, h: dh, left: 0i32, top, cover: Vec.new(), color: move pixels }
+    }
+    empty
 }
 
 /// Draws glyph `g` at `px` pixels per em.
 pub fn Face.draw(f: Face, g: u32, px: f64) -> Drawn {
+    if f.cblc != 0u64 && f.cbdt != 0u64 { return f.draw_cbdt(g, px) }
     let k = px / f.units
     let pad = (px / 3.0).to_i32() + 2i32
     let w = (f.advance(g) * k).to_i32() + pad * 2i32
@@ -660,14 +763,14 @@ pub fn Face.draw(f: Face, g: u32, px: f64) -> Drawn {
             y0 = std.num.min(y0, y); y1 = std.num.max(y1, y)
         }
     }
-    if x1 < x0 { return Drawn { w: 0i32, h: 0i32, left: 0i32, top: 0i32, cover: Vec.new() } }
+    if x1 < x0 { return Drawn { w: 0i32, h: 0i32, left: 0i32, top: 0i32, cover: Vec.new(), color: Vec.new() } }
     let dw = x1 - x0 + 1i32
     let dh = y1 - y0 + 1i32
     let cover: Vec<u8> = Vec.with_capacity((dw * dh).to_u64())
     for y in y0..(y1 + 1i32) {
         for x in x0..(x1 + 1i32) { cover.push((c.pixels[(y * c.width + x).to_u64()] >> 24u32).to_u8()) }
     }
-    Drawn { w: dw, h: dh, left: x0 - pad, top: y0 - up, cover: move cover }
+    Drawn { w: dw, h: dh, left: x0 - pad, top: y0 - up, cover: move cover, color: Vec.new() }
 }
 
 test "a file that is not a font is refused, and a cut one is safe to read" {
@@ -697,6 +800,23 @@ test "Inter and JetBrains Mono letters are drawn where they belong" {
             // Inter kerns classic pairs like AV and To negatively; JetBrains Mono is monospace (0)
             let av = f.kern_advance(f.glyph(65u32), f.glyph(86u32))
             if path.contains("Inter") { assert av < 0.0 }
+        }
+        // Colour emoji (CBDT/CBLC) renders real ARGB colour pixels when NotoColorEmoji.ttf is installed
+        let ebytes: Option<Vec<u8>> = try std.sys.Fs.read("/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf")
+        if move ebytes is .Some(edata) {
+            let .Some(ef) = Face.open(move edata) else { assert false; return }
+            let g = ef.glyph(0x1F600u32) // 😀
+            assert g != 0u32
+            let pic = ef.draw(g, 32.0)
+            assert pic.w > 16i32 && pic.h > 16i32 && pic.color.len() == (pic.w * pic.h).to_u64()
+            let colored = 0u32
+            for p in pic.color {
+                let a = (p >> 24u32) & 0xFFu32
+                let r = (p >> 16u32) & 0xFFu32
+                let b = p & 0xFFu32
+                if a > 128u32 && r > b + 40u32 { colored += 1u32 }
+            }
+            assert colored > 20u32
         }
     }
 }

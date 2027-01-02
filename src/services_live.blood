@@ -119,7 +119,7 @@ pub struct PowerDevice {
     pub time_to_full: i64
 }
 
-priv fn run_cmd_capture(argv: [str], timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
+pub fn run_cmd_capture(argv: [str], timeout_ms: u64) -> Option<str> needs { std.sys.Process } {
     let owned: Vec<str> = Vec.with_capacity(argv.len())
     for a in argv { owned.push(a.clone()) }
     let cmd = std.sys.argv_command(owned)

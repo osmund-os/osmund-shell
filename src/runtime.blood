@@ -2328,6 +2328,7 @@ pub fn ShellRuntime.poll_hyprland(mut rt: ShellRuntime) needs { std.sys.Env, std
         seen.push(txt)
         let v = osmund_shell.value.parse_json_val(mut rt.eng.heap, txt)
         if v is .Array { id } {
+            for k in 0..rt.eng.heap.arr_len(id) { if rt.eng.heap.arr_get(id, k) is .Object { id: m } { rt.eng.heap.obj_set(m, "lastIpcObject", .Object { id: m }) } }
             rt.eng.hypr_monitors_arr = id
         }
     }
@@ -2369,6 +2370,8 @@ pub fn enrich_hypr_clients(mut heap: osmund_shell.value.ValueHeap, arr_id: u32) 
             let fh = osmund_shell.value.to_i64(heap.obj_get(oid, "focusHistoryID"))
             heap.obj_set(oid, "activated", .Bool { v: fh == 0i64 })
             heap.obj_set(oid, "wayland", .Object { id: oid })
+            // What the compositor said, by its own names
+            heap.obj_set(oid, "lastIpcObject", .Object { id: oid })
             mapped.push(item)
         }
     }
@@ -2911,7 +2914,7 @@ test "runtime full input parity: MouseArea right-click, cursorShape, HoverHandle
     rt.layout.compute(mut rt.eng.nodes, rid, 400i32, 200i32)
 
     let cur = rt.eng.dispatch_pointer_motion(30i32, 25i32)
-    assert cur == 9u32 // wp_cursor_shape pointer!
+    assert cur == 4u32 // wp_cursor_shape pointer!
     assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "hovered")) == true
     assert osmund_shell.value.to_bool(rt.eng.get_prop(rid, "hhHovered")) == true
 

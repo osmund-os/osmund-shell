@@ -784,7 +784,8 @@ pub fn handle_ai_ipc_command(mut rt: osmund_shell.runtime.ShellRuntime, op: str,
         rt.eng.layout_dirty = true
         rt.eng.damage_dirty = true
         let active_p = rt.eng.shell_layout.preset.clone()
-        return Option.Some("{\"ok\":true,\"action\":\"set_layout\",\"layout_id\":\"${json_esc(active_p)}\"}")
+        let active_flea = rt.eng.shell_layout.flea_layout.clone()
+        return Option.Some("{\"ok\":true,\"action\":\"set_layout\",\"layout_id\":\"${json_esc(active_p)}\",\"flea_layout\":\"${json_esc(active_flea)}\"}")
     }
     Option.None
 }
@@ -1014,8 +1015,8 @@ pub fn mcp_handle_jsonrpc_inproc(mut rt: osmund_shell.runtime.ShellRuntime, line
     Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_json,\"error\":{\"code\":-32601,\"message\":\"Method not found: ${json_esc(method)}\"}}")
 }
 
-/// Runs the native zero-dependency JSON-RPC 2.0 `osmund-ui` MCP stdio server over the live Unix IPC socket.
-pub fn run_mcp_stdio_server(sock_path: str) -> u8 needs { std.sys.Stdio, std.sys.Unix, std.sys.Net } {
+/// Runs the native zero-dependency JSON-RPC 2.0 `osmund-ui` MCP stdio server over the live IPC socket.
+pub fn run_mcp_stdio_server(sock_path: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Unix, std.sys.Net } {
     let heap = osmund_shell.value.ValueHeap.new()
     let in_buf = std.bytes.Bytes.with_capacity(4096u64)
     let pending = ""

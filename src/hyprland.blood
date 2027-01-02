@@ -45,9 +45,48 @@ pub fn HyprClient.raw_evt_fd(hc: HyprClient) -> i32 {
     }
 }
 
-/// Stateless command/query dispatch over Hyprland's `.socket.sock` (no retained linear FD).
+/// Parses `"tcp://127.0.0.1:<port>"`, `"tcp://localhost:<port>"`, or `"tcp://<port>"`.
+pub fn parse_tcp_port(endpoint: str) -> Option<u16> {
+    if !endpoint.starts_with("tcp://") { return .None }
+    let rest = endpoint[6u64..endpoint.len()].trim()
+    let port_str = if rest.contains(":") {
+        let parts = rest.split(":")
+        parts[parts.len() - 1u64].trim().clone()
+    } else {
+        rest.clone()
+    }
+    let p: Option<u64> = try std.num.parse_u64(port_str)
+    if p is .Some(v) && v > 0u64 && v <= 65535u64 {
+        return .Some(v.to_u16())
+    }
+    .None
+}
+
+/// Stateless command/query dispatch over loopback TCP (used on Windows with `osmund-wm-win`).
+pub fn hypr_request_tcp(port: u16, payload: str) -> Option<str> needs { std.sys.Net } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let bytes: [u8] = payload
+        std.sys.Net.send(fd, bytes)?
+        let _ = try std.sys.Net.shutdown_write(fd)
+        let buf = std.bytes.Bytes.with_capacity(2048u64)
+        while buf.len() < 262144u64 {
+            let got = std.sys.Net.recv_upto(fd, mut buf, std.num.min(65536u64, 262144u64 - buf.len()))?
+            if got == 0u64 { break }
+        }
+        Option.Some(buf.to_str()?)
+    } catch {
+        _ => Option.None
+    }
+}
+
+/// Stateless command/query dispatch over Hyprland's `.socket.sock` or Windows loopback TCP (`tcp://127.0.0.1:<port>`).
 pub fn hypr_request_sock(sock_cmd: str, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
     if sock_cmd.is_empty() { return .None }
+    if parse_tcp_port(sock_cmd) is .Some(port) {
+        return hypr_request_tcp(port, payload)
+    }
     try {
         let fd = std.sys.Unix.connect(sock_cmd)?
         defer std.sys.Net.close_quiet(move fd)
@@ -71,17 +110,34 @@ pub fn hypr_dispatch_sock(sock_cmd: str, cmd: str) -> bool needs { std.sys.Unix,
     hypr_request_sock(sock_cmd, wire) is .Some(_)
 }
 
-/// Discovers Bloodlang `osmund-wm` or Hyprland IPC sockets (`$OSMUND_WM_IPC_SOCK` or `$HYPRLAND_INSTANCE_SIGNATURE`).
+/// Discovers Bloodlang `osmund-wm` / `osmund-wm-win` or Hyprland IPC endpoints.
 pub fn HyprClient.init(mut hc: HyprClient) needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(ws) && !ws.is_empty() && (std.sys.Fs.exists(ws) ?? false) {
-        hc.sock_cmd = ws.clone()
-        let ev_env = std.sys.Env.var("OSMUND_WM_EVENT_SOCK") ?? ""
-        if !ev_env.is_empty() && (std.sys.Fs.exists(ev_env) ?? false) {
-            hc.sock_evt = move ev_env
-        } else if ws.ends_with(".socket.sock") {
-            let prefix = ws[0u64..(ws.len() - 12u64)].clone()
-            hc.sock_evt = "${prefix}.socket2.sock"
+    if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(ws) && !ws.is_empty() {
+        if ws.starts_with("tcp://") {
+            hc.sock_cmd = move ws
+            hc.available = true
+            return
         }
+        if std.sys.Fs.exists(ws) ?? false {
+            hc.sock_cmd = ws.clone()
+            let ev_env = std.sys.Env.var("OSMUND_WM_EVENT_SOCK") ?? ""
+            if !ev_env.is_empty() && (std.sys.Fs.exists(ev_env) ?? false) {
+                hc.sock_evt = move ev_env
+            } else if ws.ends_with(".socket.sock") {
+                let prefix = ws[0u64..(ws.len() - 12u64)].clone()
+                hc.sock_evt = "${prefix}.socket2.sock"
+            }
+            hc.available = true
+            return
+        }
+    }
+    if std.sys.Env.var("OSMUND_WM_TCP_PORT") is .Some(tp) && !tp.trim().is_empty() {
+        hc.sock_cmd = "tcp://127.0.0.1:${tp.trim()}"
+        hc.available = true
+        return
+    }
+    if std.os.windows() {
+        hc.sock_cmd = "tcp://127.0.0.1:49200"
         hc.available = true
         return
     }
@@ -121,20 +177,10 @@ pub fn HyprClient.connect_events(mut hc: HyprClient) needs { std.sys.Unix, std.s
     }
 }
 
-/// Sends a raw query or command (e.g., `"j/workspaces"`, `"dispatch workspace 2"`) to `.socket.sock`.
+/// Sends a raw query or command (e.g., `"j/workspaces"`, `"dispatch workspace 2"`) to `.socket.sock` or TCP.
 pub fn HyprClient.request(hc: HyprClient, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
     if !hc.available || hc.sock_cmd.is_empty() { return .None }
-    try {
-        let fd = std.sys.Unix.connect(hc.sock_cmd)?
-        defer std.sys.Net.close_quiet(move fd)
-        let bytes: [u8] = payload
-        std.sys.Net.send(fd, bytes)?
-        let buf = std.bytes.Bytes.with_capacity(2048u64)
-        let _ = std.sys.Net.recv_upto(fd, mut buf, 262144u64)?
-        Option.Some(buf.to_str()?)
-    } catch {
-        _ => Option.None
-    }
+    hypr_request_sock(hc.sock_cmd, payload)
 }
 
 /// Dispatches a Hyprland command (`Hyprland.dispatch(cmd)` -> `"dispatch <cmd>"`).
@@ -202,4 +248,12 @@ test "Hyprland event line parser decodes real socket2.sock events cleanly" {
         assert ev.name == "focusedmon"
         assert ev.data == "DP-1,2"
     }
+}
+
+test "TCP endpoint parser handles Windows osmund-wm-win loopback addresses" {
+    assert parse_tcp_port("tcp://127.0.0.1:49200") is .Some(p) && p == 49200u16
+    assert parse_tcp_port("tcp://localhost:49201") is .Some(p) && p == 49201u16
+    assert parse_tcp_port("tcp://49202") is .Some(p) && p == 49202u16
+    assert parse_tcp_port("/run/user/1000/hypr/sig/.socket.sock") is .None
+    assert parse_tcp_port("tcp://127.0.0.1:0") is .None
 }

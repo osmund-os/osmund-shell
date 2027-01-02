@@ -514,6 +514,12 @@ pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bo
     let t0 = std.perf.now_ns()
     if std.os.windows() {
         rt.win_bridge_exe = resolve_windows_bridge_exe()
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+            let base = local.trim()
+            if !base.is_empty() {
+                rt.eng.fonts.user_fonts_dir = std.path.join(std.path.join(std.path.join(base, "Microsoft"), "Windows"), "Fonts")
+            }
+        }
     }
     rt.eng.loads_files = true
     let entry = rt.eng.load_entry_file(entry_path)

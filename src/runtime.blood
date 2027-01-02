@@ -123,6 +123,7 @@ pub struct ShellRuntime {
     pub render_us: u64
     pub hot_reload_count: u64
     pub last_reload_us: u64
+    pub win_bridge_exe: str
 }
 
 pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
@@ -183,6 +184,7 @@ pub fn ShellRuntime.new(vp_w: i32, vp_h: i32) -> ShellRuntime {
         render_us: 0u64
         hot_reload_count: 0u64
         last_reload_us: 0u64
+        win_bridge_exe: "osmund-win.exe"
     }
 }
 
@@ -510,6 +512,9 @@ pub fn ShellRuntime.poll_lazy_loaders(mut rt: ShellRuntime) -> u64 needs { std.s
 /// and computes first layout + frame.
 pub fn ShellRuntime.boot(mut rt: ShellRuntime, entry_path: str, hydrate_lazy: bool) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let t0 = std.perf.now_ns()
+    if std.os.windows() {
+        rt.win_bridge_exe = resolve_windows_bridge_exe()
+    }
     rt.eng.loads_files = true
     let entry = rt.eng.load_entry_file(entry_path)
     if entry != osmund_shell.reactive.INVALID_NODE { let _ = rt.open_doc(entry_path) }
@@ -1170,6 +1175,82 @@ priv fn exit_code_of(x: std.sys.Exit) -> i64 {
     }
 }
 
+/// Locates the native Windows `osmund-win.exe` QML bridge executable.
+priv fn resolve_windows_bridge_exe() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        let base = local.trim()
+        if !base.is_empty() {
+            let p = std.path.join(std.path.join(std.path.join(base, "OSmund"), "bin"), "osmund-win.exe")
+            if std.sys.Fs.exists(p) ?? false { return p }
+        }
+    }
+    let pf = "C:\\Program Files\\OSmund\\bin\\osmund-win.exe"
+    if std.sys.Fs.exists(pf) ?? false { return pf.clone() }
+    "osmund-win.exe"
+}
+
+/// Returns true when a program name is a Linux-style `obuntu-*` / `osmund-*` shell command
+/// that should be routed through `osmund-win.exe` on Windows (excluding native Windows binaries).
+priv fn is_windows_bridge_cmd(name_lower: str) -> bool {
+    if !(name_lower.starts_with("obuntu-") || name_lower.starts_with("osmund-")) {
+        return false
+    }
+    if name_lower == "osmund-win" || name_lower == "osmund-win.exe"
+        || name_lower == "obuntu-win" || name_lower == "obuntu-win.exe"
+        || name_lower == "osmund-wm-win" || name_lower == "osmund-wm-win.exe"
+        || name_lower == "osmund-shell" || name_lower == "osmund-shell.exe"
+        || name_lower == "osmund-win-shell" || name_lower == "osmund-win-shell.exe"
+        || name_lower == "obuntu-win-shell" || name_lower == "obuntu-win-shell.exe"
+        || name_lower == "osmund-win-wm" || name_lower == "osmund-win-wm.exe"
+        || name_lower == "obuntu-win-wm" || name_lower == "obuntu-win-wm.exe"
+        || name_lower == "osmund-win-files" || name_lower == "osmund-win-files.exe"
+        || name_lower == "obuntu-win-files" || name_lower == "obuntu-win-files.exe"
+    {
+        return false
+    }
+    true
+}
+
+/// Rewrites Linux-style `obuntu-*` / `osmund-*` and `sh -c` commands for Windows execution
+/// via `osmund-win.exe` (preserving exact argv on Linux/macOS).
+pub fn rewrite_windows_argv(argv: Vec<str>, is_windows: bool, bridge_exe: str) -> Vec<str> {
+    if !is_windows || argv.len() == 0u64 { return argv.clone() }
+    let leaf = osmund_shell.instance.leaf(argv[0u64]).lower()
+    if is_windows_bridge_cmd(leaf) {
+        let out: Vec<str> = Vec.with_capacity(argv.len() + 1u64)
+        out.push(bridge_exe.clone())
+        for i in 0..argv.len() { out.push(argv[i].clone()) }
+        return out
+    }
+    if (leaf == "sh" || leaf == "bash") && argv.len() >= 3u64 && argv[1u64] == "-c" {
+        let body = argv[2u64].trim()
+        let has_meta = body.contains("|") || body.contains("&") || body.contains(";")
+            || body.contains(">") || body.contains("<") || body.contains("$")
+            || body.contains("'") || body.contains("\"")
+        if !has_meta {
+            let parts = body.split(" ")
+            let words: Vec<str> = Vec.new()
+            for i in 0..parts.len() {
+                let w = parts[i].trim()
+                if !w.is_empty() { words.push(w.clone()) }
+            }
+            if words.len() > 0u64 && is_windows_bridge_cmd(osmund_shell.instance.leaf(words[0u64]).lower()) {
+                let out: Vec<str> = Vec.with_capacity(words.len() + 1u64)
+                out.push(bridge_exe.clone())
+                for i in 0..words.len() { out.push(words[i].clone()) }
+                return out
+            }
+        }
+        let out: Vec<str> = Vec.with_capacity(4u64)
+        out.push("cmd.exe")
+        out.push("/S")
+        out.push("/C")
+        out.push(body.clone())
+        return out
+    }
+    argv.clone()
+}
+
 /// Starts a `Process` node's command. `stdinText` is written to it and stdin closed:
 /// passwords go this way because every program can read another's command line.
 priv fn start_process(argv: Vec<str>, input: Option<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
@@ -1243,6 +1324,7 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
         let input: Option<str> = .None
         if rt.eng.get_prop(nid, "stdinText") is .Str { v: sv } { input = .Some(sv.clone()) }
         rt.eng.processes[i].started = true
+        let argv = rewrite_windows_argv(argv, std.os.windows(), rt.win_bridge_exe)
         let begun: Option<std.sys.IoChild> = try { .Some(start_process(argv, input)?) } catch { _ => .None }
         if move begun is .Some(ch) {
             if rt.idle_ms > 250u64 { rt.wants.pids.push(ch.pid()) }
@@ -1296,7 +1378,8 @@ pub fn ShellRuntime.poll_processes(mut rt: ShellRuntime, mut table: ProcTable) -
         let cmds = std.mem.take(mut rt.eng.detached_cmds)
         for argv in move cmds {
             if argv.len() == 0u64 { continue }
-            let cmd = std.sys.argv_command(argv)
+            let eff_argv = rewrite_windows_argv(argv, std.os.windows(), rt.win_bridge_exe)
+            let cmd = std.sys.argv_command(eff_argv)
             try {
                 let opts = std.sys.SpawnOptions {
                     stdin: .Null
@@ -3993,4 +4076,32 @@ test "reading the shell again ends the programs it had started, with what they s
         std.sys.Fs.remove_tree(d)?
         assert count == 1u64 && after != before && !left
     }
+}
+
+test "Windows shell command rewriter routes obuntu-* and osmund-* commands through osmund-win.exe" {
+    let bridge = "C:\\Users\\Jordan\\AppData\\Local\\OSmund\\bin\\osmund-win.exe"
+
+    // 1. Direct obuntu-bar command on Windows -> [osmund-win.exe, "obuntu-bar", "status"]
+    let a1: Vec<str> = Vec.new()
+    a1.push("obuntu-bar"); a1.push("status")
+    let r1 = rewrite_windows_argv(a1, true, bridge)
+    assert r1.len() == 3u64 && r1[0u64] == bridge && r1[1u64] == "obuntu-bar" && r1[2u64] == "status"
+
+    // 2. sh -c "osmund-dock set style spacedock" -> [osmund-win.exe, "osmund-dock", "set", "style", "spacedock"]
+    let a2: Vec<str> = Vec.new()
+    a2.push("sh"); a2.push("-c"); a2.push("osmund-dock set style spacedock")
+    let r2 = rewrite_windows_argv(a2, true, bridge)
+    assert r2.len() == 5u64 && r2[0u64] == bridge && r2[1u64] == "osmund-dock" && r2[4u64] == "spacedock"
+
+    // 3. Native Windows binaries are NOT double-wrapped
+    let a3: Vec<str> = Vec.new()
+    a3.push("osmund-win.exe"); a3.push("status")
+    let r3 = rewrite_windows_argv(a3, true, bridge)
+    assert r3.len() == 2u64 && r3[0u64] == "osmund-win.exe"
+
+    // 4. Linux leaves argv untouched
+    let a4: Vec<str> = Vec.new()
+    a4.push("obuntu-bar"); a4.push("status")
+    let r4 = rewrite_windows_argv(a4, false, bridge)
+    assert r4.len() == 2u64 && r4[0u64] == "obuntu-bar"
 }

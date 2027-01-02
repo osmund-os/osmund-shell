@@ -16,6 +16,7 @@ pub struct HyprEvent {
 pub struct HyprClient {
     pub sock_cmd: str
     pub sock_evt: str
+    pub ipc_token: str
     pub available: bool
     priv evt_fd: Option<std.os.Fd>
     priv evt_buf: str
@@ -25,6 +26,7 @@ pub fn HyprClient.new() -> HyprClient {
     HyprClient {
         sock_cmd: ""
         sock_evt: ""
+        ipc_token: ""
         available: false
         evt_fd: Option.None
         evt_buf: ""
@@ -60,6 +62,33 @@ pub fn parse_tcp_port(endpoint: str) -> Option<u16> {
         return .Some(v.to_u16())
     }
     .None
+}
+
+/// Prefixes a per-user `token:<secret> ` header when a Windows WM IPC token is configured.
+pub fn format_tcp_payload(token: str, payload: str) -> str {
+    let t = token.trim()
+    if t.is_empty() { return payload.clone() }
+    "token:${t} ${payload}"
+}
+
+/// Reads the per-user Windows `osmund-wm-win` loopback TCP token (`wm-ipc.token`), if present.
+priv fn read_windows_ipc_token() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OSMUND_WM_IPC_TOKEN") is .Some(env_tok) {
+        let t = env_tok.trim()
+        if !t.is_empty() { return t.clone() }
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(local) {
+        let base = local.trim()
+        if !base.is_empty() {
+            let path = std.path.join(std.path.join(std.path.join(base, "OSmund"), "current"), "wm-ipc.token")
+            let raw: Option<str> = try std.sys.Fs.read_text(path)
+            if raw is .Some(txt) {
+                let t = txt.trim()
+                if !t.is_empty() { return t.clone() }
+            }
+        }
+    }
+    ""
 }
 
 /// Stateless command/query dispatch over loopback TCP (used on Windows with `osmund-wm-win`).
@@ -115,6 +144,7 @@ pub fn HyprClient.init(mut hc: HyprClient) needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("OSMUND_WM_IPC_SOCK") is .Some(ws) && !ws.is_empty() {
         if ws.starts_with("tcp://") {
             hc.sock_cmd = move ws
+            hc.ipc_token = read_windows_ipc_token()
             hc.available = true
             return
         }
@@ -133,11 +163,13 @@ pub fn HyprClient.init(mut hc: HyprClient) needs { std.sys.Env, std.sys.Fs } {
     }
     if std.sys.Env.var("OSMUND_WM_TCP_PORT") is .Some(tp) && !tp.trim().is_empty() {
         hc.sock_cmd = "tcp://127.0.0.1:${tp.trim()}"
+        hc.ipc_token = read_windows_ipc_token()
         hc.available = true
         return
     }
     if std.os.windows() {
         hc.sock_cmd = "tcp://127.0.0.1:49200"
+        hc.ipc_token = read_windows_ipc_token()
         hc.available = true
         return
     }
@@ -180,6 +212,9 @@ pub fn HyprClient.connect_events(mut hc: HyprClient) needs { std.sys.Unix, std.s
 /// Sends a raw query or command (e.g., `"j/workspaces"`, `"dispatch workspace 2"`) to `.socket.sock` or TCP.
 pub fn HyprClient.request(hc: HyprClient, payload: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
     if !hc.available || hc.sock_cmd.is_empty() { return .None }
+    if parse_tcp_port(hc.sock_cmd) is .Some(port) {
+        return hypr_request_tcp(port, format_tcp_payload(hc.ipc_token, payload))
+    }
     hypr_request_sock(hc.sock_cmd, payload)
 }
 
@@ -256,4 +291,11 @@ test "TCP endpoint parser handles Windows osmund-wm-win loopback addresses" {
     assert parse_tcp_port("tcp://49202") is .Some(p) && p == 49202u16
     assert parse_tcp_port("/run/user/1000/hypr/sig/.socket.sock") is .None
     assert parse_tcp_port("tcp://127.0.0.1:0") is .None
+}
+
+test "TCP payload formatter prefixes per-user WM IPC token cleanly" {
+    assert format_tcp_payload("", "j/clients") == "j/clients"
+    assert format_tcp_payload("   ", "j/clients") == "j/clients"
+    assert format_tcp_payload("deadbeef", "j/clients") == "token:deadbeef j/clients"
+    assert format_tcp_payload(" deadbeef\n", "dispatch workspace 2") == "token:deadbeef dispatch workspace 2"
 }

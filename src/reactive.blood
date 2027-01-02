@@ -1144,6 +1144,7 @@ pub fn Engine.rebuild_screens_value(mut e: Engine) {
         let sc_w = e.screens[i].width.to_i64()
         let sc_h = e.screens[i].height.to_i64()
         let sc_scale = e.screens[i].scale.to_i64()
+        e.heap.obj_set(oid, "id", .Int { v: e.screens[i].id.to_i64() })
         e.heap.obj_set(oid, "name", .Str { v: move sc_name })
         e.heap.obj_set(oid, "x", .Int { v: sc_x })
         e.heap.obj_set(oid, "y", .Int { v: sc_y })
@@ -1153,6 +1154,8 @@ pub fn Engine.rebuild_screens_value(mut e: Engine) {
         arr.push(.Object { id: oid })
     }
     e.screen_arr_id = e.heap.alloc_array(move arr)
+    let ssym = e.intern.intern("__quickshell_screens")
+    e.mark_dependents_dirty(0u32, ssym)
 }
 
 @inline
@@ -6369,7 +6372,11 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
     if gname == "Math" || gname == "Number" { if js_constant(gname, prop) is .Some(v) { return .Num { v: v } } }
     if is_named_type(gname) && type_constant(gname, prop) is .Some(v) { return .Int { v: v } }
     if gname == "Quickshell" {
-        if prop == "screens" { return .Array { id: e.screen_arr_id } }
+        if prop == "screens" {
+            let ssym = e.intern.intern("__quickshell_screens")
+            e.record_dep(0u32, ssym)
+            return .Array { id: e.screen_arr_id }
+        }
         if prop == "layout" {
             let lsym = e.intern.intern("__osmund_layout")
             e.record_dep(0u32, lsym)

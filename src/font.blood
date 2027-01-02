@@ -259,12 +259,21 @@ priv fn FontEngine.real_width(mut fe: FontEngine, family: str, px: i32, weight: 
     let bytes: [u8] = text
     let pos: u64 = 0u64
     let sum = 0.0
+    let prev_f = 0u64
+    let prev_g = 0u32
+    let has_prev = false
     while pos < bytes.len() {
         let (cp, next) = decode_utf8_at(bytes, pos)
         pos = next
         if cp < 32u32 { continue }
         let (f, g) = fe.find_letter(want, cp)
-        if fe.faces[f] is .Some(face) { sum += face.advance(g) * px.to_f64() / face.units }
+        if fe.faces[f] is .Some(face) {
+            if has_prev && prev_f == f { sum += face.kern_advance(prev_g, g) * px.to_f64() / face.units }
+            sum += face.advance(g) * px.to_f64() / face.units
+        }
+        prev_f = f
+        prev_g = g
+        has_prev = true
     }
     sum
 }
@@ -427,12 +436,37 @@ pub fn FontEngine.places(mut fe: FontEngine, family: str, px: i32, weight: i32, 
     let out: Vec<(u64, f64)> = Vec.with_capacity(line.len() + 1u64)
     let at: u64 = 0u64
     let x: f64 = 0.0
-    let own = fe.real && fe.faces[fe.face_for(family, weight)] is .Some(_)
+    let want = if fe.real { fe.face_for(family, weight) } else { 0u64 }
+    let own = fe.real && fe.faces[want] is .Some(_)
+    let prev_f = 0u64
+    let prev_g = 0u32
+    let has_prev = false
     while at < line.len() {
-        out.push((at, x))
         let next = std.num.max(osmund_shell.edit.next_letter(line, at), at + 1u64)
         let letter = line[at..next].clone()
-        x += if own { fe.real_width(family, px, weight, letter) } else { fe.measure_text(family, px, weight, letter).0.to_f64() }
+        if own {
+            let bs: [u8] = letter
+            let p = 0u64
+            let pushed = false
+            while p < bs.len() {
+                let (cp, np) = decode_utf8_at(bs, p)
+                p = np
+                if cp < 32u32 { continue }
+                let (f, g) = fe.find_letter(want, cp)
+                if fe.faces[f] is .Some(face) {
+                    if has_prev && prev_f == f { x += face.kern_advance(prev_g, g) * px.to_f64() / face.units }
+                    if !pushed { out.push((at, x)); pushed = true }
+                    x += face.advance(g) * px.to_f64() / face.units
+                } else if !pushed { out.push((at, x)); pushed = true }
+                prev_f = f
+                prev_g = g
+                has_prev = true
+            }
+            if !pushed { out.push((at, x)) }
+        } else {
+            out.push((at, x))
+            x += fe.measure_text(family, px, weight, letter).0.to_f64()
+        }
         at = next
     }
     out.push((line.len(), x))
@@ -496,6 +530,9 @@ pub fn FontEngine.draw_text_aa(
     let bytes: [u8] = text
     let pos: u64 = 0u64
     let painted: u64 = 1u64
+    let prev_f = 0u64
+    let prev_g = 0u32
+    let has_prev = false
     while pos < bytes.len() {
         let (cp, next) = decode_utf8_at(bytes, pos)
         pos = next
@@ -506,6 +543,7 @@ pub fn FontEngine.draw_text_aa(
         let key = (f << 56u64) | ((size * 16.0 + 0.5).to_u64() << 32u64) | g.to_u64()
         let step = 0.0
         if fe.faces[f] is .Some(face) {
+            if has_prev && prev_f == f { pen += face.kern_advance(prev_g, g) * size / face.units }
             step = face.advance(g) * size / face.units
             if !fe.letters.contains(key) {
                 // Many sizes over a long day: start again rather than grow for ever
@@ -513,6 +551,9 @@ pub fn FontEngine.draw_text_aa(
                 fe.letters.insert(key, face.draw(g, size))
             }
         }
+        prev_f = f
+        prev_g = g
+        has_prev = true
         if fe.letters.get_view(key) is .Some(l) {
             let gx = (pen + 0.5).to_i32() + l.left
             let gy = base + l.top

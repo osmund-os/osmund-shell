@@ -1304,6 +1304,10 @@ pub fn ShellRuntime.sync_wayland_outputs(
         rt.vp_height = rt.eng.screens[0u64].height
         rt.eng.hypr_focused_monitor = rt.eng.screens[0u64].name.clone()
         rt.eng.rebuild_screens_value()
+        rt.eng.flush_bindings()
+        rt.eng.expand_repeaters()
+        rt.eng.layout_dirty = true
+        rt.eng.damage_dirty = true
     }
 }
 
@@ -1725,8 +1729,16 @@ pub fn ShellRuntime.present_wayland(
         let wl_kb = if kind == .PopupWindow { osmund_shell.wl_ffi.KB_ON_DEMAND } else { rt.eng.nodes[i].wlr_kb_focus }
 
         let (wl_out_id, whole_scale, win_mon) = rt.resolve_window_screen(nid)
-        // In 120ths. Only the direct display draws at fractions; elsewhere the host stretches
-        let fine = osmund_shell.wl_ffi.fine_scale(ctx)
+        let s_idx: u64 = rt.surfaces.len()
+        for si in 0..rt.surfaces.len() {
+            if rt.surfaces[si].node_id == nid { s_idx = si; break }
+        }
+        // In 120ths. Only the direct display draws at fractions (per-window on multi-DPI); elsewhere the host stretches
+        let fine = if s_idx < rt.surfaces.len() {
+            osmund_shell.wl_ffi.surface_fine_scale(ctx, rt.surfaces[s_idx].wl_surface_id)
+        } else {
+            osmund_shell.wl_ffi.output_fine_scale(ctx, wl_out_id)
+        }
         let win_scale = if fine > 0i32 { fine } else { whole_scale * osmund_shell.layout.WHOLE }
         let pix_w = osmund_shell.layout.at_scale(win_w, win_scale)
         let pix_h = osmund_shell.layout.at_scale(win_h, win_scale)
@@ -1734,11 +1746,6 @@ pub fn ShellRuntime.present_wayland(
         let wl_m: [i32; 4] = if kind == .PopupWindow { [win_y, 0i32, 0i32, win_x] } else {
             [rt.eng.nodes[i].anchor_top_m.to_i32() + sa.top, rt.eng.nodes[i].anchor_right_m.to_i32() + sa.right,
              rt.eng.nodes[i].anchor_bottom_m.to_i32() + sa.bottom, rt.eng.nodes[i].anchor_left_m.to_i32() + sa.left]
-        }
-
-        let s_idx: u64 = rt.surfaces.len()
-        for si in 0..rt.surfaces.len() {
-            if rt.surfaces[si].node_id == nid { s_idx = si; break }
         }
         if s_idx < rt.surfaces.len() && rt.surfaces[s_idx].output_id != wl_out_id {
             if rt.surfaces[s_idx].wl_surface_id != 0u32 {
@@ -1763,7 +1770,9 @@ pub fn ShellRuntime.present_wayland(
                     win_y, 0i32, 0i32, win_x, wl_kb,
                 )
             } else {
-                let t_bytes: [u8] = rt.eng.nodes[i].type_name
+                let raw_title = osmund_shell.value.to_string(rt.eng.get_prop(nid, "title"))
+                let win_title = if !raw_title.is_empty() && raw_title != "undefined" { raw_title } else { "OSmund Shell" }
+                let t_bytes: [u8] = win_title
                 let app_bytes: [u8] = if rt.eng.docs.len() > 0u64 && !rt.eng.docs[0u64].app_id.is_empty() {
                     rt.eng.docs[0u64].app_id
                 } else { "osmund-shell" }

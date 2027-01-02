@@ -199,15 +199,47 @@ pub fn create(headless: u32, default_w: i32, default_h: i32) -> Option<OssCtx> {
     })
 }
 
+/// Syncs `ctx.outputs` and `ctx.output_names` from the direct Wayland client's bound `wl_output`s.
+priv fn sync_direct_outputs(mut ctx: OssCtx) -> bool {
+    if ctx.direct.len() == 0u64 { return false }
+    let has_views = ctx.direct[0u64].views != 0u32
+    let n = ctx.direct[0u64].screens.len()
+    if n == 0u64 { return false }
+    let changed = ctx.direct[0u64].outputs_changed || ctx.outputs.len() != n
+    ctx.direct[0u64].outputs_changed = false
+    if !changed {
+        for i in 0..n {
+            let s = ctx.direct[0u64].screens[i]
+            let sw = if i == 0u64 { ctx.direct[0u64].points_w() } else { s.points_w() }
+            let sh = if i == 0u64 { ctx.direct[0u64].points_h() } else { s.points_h() }
+            let sc = (if i == 0u64 { ctx.direct[0u64].fraction() } else { s.fraction(has_views) } + 119i32) / 120i32
+            if ctx.outputs[i].id != s.id || ctx.outputs[i].x != s.x || ctx.outputs[i].y != s.y || ctx.outputs[i].width != sw || ctx.outputs[i].height != sh || ctx.outputs[i].scale != sc {
+                changed = true
+                break
+            }
+        }
+    }
+    if !changed { return false }
+    ctx.outputs.clear()
+    ctx.output_names.clear()
+    for i in 0..n {
+        let s = ctx.direct[0u64].screens[i]
+        let sw = if i == 0u64 { ctx.direct[0u64].points_w() } else { s.points_w() }
+        let sh = if i == 0u64 { ctx.direct[0u64].points_h() } else { s.points_h() }
+        let sc = (if i == 0u64 { ctx.direct[0u64].fraction() } else { s.fraction(has_views) } + 119i32) / 120i32
+        let nm = if s.name.is_empty() { "WL-${i + 1u64}" } else { s.name.clone() }
+        ctx.outputs.push(OssOutputInfo { id: s.id, x: s.x, y: s.y, width: sw, height: sh, scale: sc, name_len: nm.len().to_u32() })
+        ctx.output_names.push(move nm)
+    }
+    true
+}
+
 /// Shows windows through `wl_shm` on the compositor at `path`, without a graphics library.
 pub fn open_direct(mut ctx: OssCtx, path: str) -> bool needs { osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } {
     let got = osmund_shell.wl_shm.Client.open(path)
     let .Some(c) = got else { return false }
-    ctx.outputs[0u64].width = c.points_w()
-    ctx.outputs[0u64].height = c.points_h()
-    ctx.outputs[0u64].scale = (c.fraction() + 119i32) / 120i32
-    if !c.name.is_empty() { ctx.output_names[0u64] = c.name.clone() }
     ctx.direct.push(c)
+    let _ = sync_direct_outputs(mut ctx)
     true
 }
 
@@ -220,6 +252,16 @@ pub fn why_ended(ctx: OssCtx) -> str {
 /// Whether the shell has to draw its own text: there is no graphics library to do it.
 /// How the direct display draws, in 120ths of a pixel to a point; 0 for the other ways to show windows.
 pub fn fine_scale(ctx: OssCtx) -> i32 { if ctx.direct.len() > 0u64 { ctx.direct[0u64].fraction() } else { 0i32 } }
+
+/// How the direct display draws one window, in 120ths of a pixel to a point; 0 for the other ways.
+pub fn surface_fine_scale(ctx: OssCtx, surface_id: u32) -> i32 {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].window_fraction(surface_id) } else { 0i32 }
+}
+
+/// How the direct display draws one output, in 120ths of a pixel to a point; 0 for the other ways.
+pub fn output_fine_scale(ctx: OssCtx, output_id: u32) -> i32 {
+    if ctx.direct.len() > 0u64 { ctx.direct[0u64].output_fraction(output_id) } else { 0i32 }
+}
 
 pub fn draws_text(ctx: OssCtx) -> bool { ctx.headless || ctx.direct.len() > 0u64 }
 
@@ -273,8 +315,8 @@ pub fn create_layer_surface(
     let host_h: u64 = 0u64
     let scale: i32 = 1i32
     if ctx.direct.len() > 0u64 {
-        scale = (ctx.direct[0u64].fraction() + 119i32) / 120i32
-        ctx.direct[0u64].open_window(id, std.text.from_utf8_slice(ns) ?? "osmund-shell", layer, w, h)
+        ctx.direct[0u64].open_window(id, std.text.from_utf8_slice(ns) ?? "osmund-shell", layer, output_id, w, h)
+        scale = (ctx.direct[0u64].window_fraction(id) + 119i32) / 120i32
         ctx.direct[0u64].place(id, layer, anchors, w, h, exclusive_zone, [m_top, m_right, m_bottom, m_left], kb_interactivity)
     } else if !ctx.headless {
         let title = std.text.from_utf8_slice(ns) ?? "osmund-shell"
@@ -352,7 +394,7 @@ pub fn create_layer_surface(
 
 pub fn create_toplevel_surface(
     title: [u8],
-    _app_id: [u8],
+    app_id: [u8],
     mut ctx: OssCtx,
     width: i32,
     height: i32,
@@ -362,7 +404,13 @@ pub fn create_toplevel_surface(
     let w = std.num.max(width, 1i32)
     let h = std.num.max(height, 1i32)
     let host_h: u64 = 0u64
-    if !ctx.headless && ctx.direct.len() == 0u64 {
+    let scale: i32 = 1i32
+    if ctx.direct.len() > 0u64 {
+        let t = std.text.from_utf8_slice(title) ?? "OSmund Shell"
+        let aid = std.text.from_utf8_slice(app_id) ?? "osmund-shell"
+        let _ = ctx.direct[0u64].open_toplevel(id, t, aid, w, h)
+        scale = (ctx.direct[0u64].window_fraction(id) + 119i32) / 120i32
+    } else if !ctx.headless {
         let t = std.text.from_utf8_slice(title) ?? "OSmund Shell"
         let win = ui.Window.open(w.to_f32(), h.to_f32(), t, .Dark, ui.SurfaceMode.Standard { start_hidden: false, unified_toolbar: false, tabbed: false, min_w_pt: 0.0, min_h_pt: 0.0 })
         host_h = win.detach()
@@ -372,7 +420,7 @@ pub fn create_toplevel_surface(
         host: host_h
         width: w
         height: h
-        scale: 1i32
+        scale: scale
         img_id: id.to_u64()
         rgba_buf: Vec.new()
         owed: false
@@ -493,7 +541,7 @@ pub fn commit_frame(
         for i in 0..ctx.surfaces.len() {
             if ctx.surfaces[i].id != surface_id { continue }
             // Drawn before the screen changed its scale: the next picture fits again
-            let fine = ctx.direct[0u64].fraction()
+            let fine = ctx.direct[0u64].window_fraction(surface_id)
             if width != osmund_shell.layout.at_scale(ctx.surfaces[i].width, fine) { return -1i32 }
             return if ctx.direct[0u64].show(surface_id, pixels, width, height, fine, changed) { 0i32 } else { -1i32 }
         }
@@ -744,13 +792,9 @@ pub fn read(mut ctx: OssCtx) -> i32 needs { ui.WindowHost, osmund_shell.wl_shm.K
     if ctx.headless { return 0i32 }
     if ctx.direct.len() > 0u64 {
         ctx.direct[0u64].read()
-        // A screen can settle on its size and scale after the shell connected
-        let (sw, sh, sc) = (ctx.direct[0u64].points_w(), ctx.direct[0u64].points_h(), (ctx.direct[0u64].fraction() + 119i32) / 120i32)
-        if ctx.outputs[0u64].scale != sc || ctx.outputs[0u64].width != sw || ctx.outputs[0u64].height != sh {
-            ctx.outputs[0u64].width = sw
-            ctx.outputs[0u64].height = sh
-            ctx.outputs[0u64].scale = sc
-            ctx.events.push(OssEvent { kind: EVT_OUTPUT_ADDED, surface_id: 0u32, a: sw, b: sh, u0: 0u32, u1: 0u32, time_ms: 0u64 })
+        // Outputs can settle on size/scale or be plugged/unplugged while the shell is running
+        if sync_direct_outputs(mut ctx) && ctx.outputs.len() > 0u64 {
+            ctx.events.push(OssEvent { kind: EVT_OUTPUT_ADDED, surface_id: 0u32, a: ctx.outputs[0u64].width, b: ctx.outputs[0u64].height, u0: 0u32, u1: 0u32, time_ms: 0u64 })
         }
         let heard = std.mem.replace(mut ctx.direct[0u64].input, Vec.new())
         for e in heard {

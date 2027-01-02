@@ -45,13 +45,52 @@ struct Buffer {
     owed: osmund_shell.layout.Region
 }
 
+pub struct Output {
+    pub global_name: u32
+    pub id: u32
+    pub about: u32
+    pub version: u32
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub scale: i32
+    pub logical_w: i32
+    pub logical_h: i32
+    pub has_logical_pos: bool
+    pub name: str
+}
+
+pub fn Output.sizes_say(o: Output) -> i32 {
+    if o.logical_w <= 0i32 || o.logical_h <= 0i32 { return 0i32 }
+    let (long, short) = (std.num.max(o.width, o.height), std.num.max(o.logical_w, o.logical_h))
+    (long * 120i32 + short / 2i32) / short
+}
+pub fn Output.fraction(o: Output, has_views: bool) -> i32 {
+    if !has_views { return std.num.clamp(o.scale, 1i32, 4i32) * 120i32 }
+    let sizes = o.sizes_say()
+    let n = if sizes > 0i32 { sizes } else { o.scale * 120i32 }
+    std.num.clamp(n, 120i32, 480i32)
+}
+pub fn Output.points_w(o: Output) -> i32 {
+    if o.logical_w > 0i32 { o.logical_w } else { o.width / std.num.max(o.scale, 1i32) }
+}
+pub fn Output.points_h(o: Output) -> i32 {
+    if o.logical_h > 0i32 { o.logical_h } else { o.height / std.num.max(o.scale, 1i32) }
+}
+
 struct Window {
     id: u32
     surface: u32
     layer: u32
+    xdg_surf: u32
+    toplevel: u32
+    output_id: u32
     /// The size asked for, and the one the compositor gave
     ask_w: i32
     ask_h: i32
+    pending_w: i32
+    pending_h: i32
     w: i32
     h: i32
     ready: bool
@@ -59,6 +98,8 @@ struct Window {
     /// wp_viewport and wp_fractional_scale of this window
     view: u32
     part: u32
+    asked: i32
+    asked_last: bool
     buffers: Vec<Buffer>
 }
 
@@ -130,8 +171,10 @@ pub struct Client {
     compositor: u32
     shm: u32
     shell: u32
+    xdg: u32
     seat: u32
-    output: u32
+    pub screens: Vec<Output>
+    pub outputs_changed: bool
     touch: u32
     pointer: u32
     caps: u32
@@ -144,20 +187,12 @@ pub struct Client {
     shape: u32
     entered: u32
     clicks: i32
-    pub width: i32
-    pub height: i32
-    pub scale: i32
-    /// What the compositor says the screen measures in points, and its scale in 120ths
-    logical_w: i32
-    logical_h: i32
     asked: i32
     /// The scale came after the size: where they disagree, the later word counts
     asked_last: bool
-    pub name: str
-    views: u32
+    pub views: u32
     parts: u32
     outputs: u32
-    about: u32
     synced: u32
     windows: Vec<Window>
     subs: u32
@@ -243,8 +278,8 @@ fn Client.start(fd: i32, nr: Calls, note_fd: i64, note_at: i64, mail_fd: i64, ma
         fd, nr, note_fd, note_at, mail_fd, mail_at, files: Vec.new()
         keys: 0u32, keyboard: osmund_shell.keyboard.Keyboard.new(), keys_window: 0u32, shapes: 0u32, shapes_from: 0u32, shape: 0u32, entered: 0u32, clicks: 0i32
         out: Vec.with_capacity(1024u64), inbox: Vec.with_capacity(4096u64), next: 3u32
-        compositor: 0u32, shm: 0u32, shell: 0u32, seat: 0u32, output: 0u32, touch: 0u32, pointer: 0u32, caps: 0u32
-        width: 0i32, height: 0i32, scale: 1i32, logical_w: 0i32, logical_h: 0i32, asked: 0i32, asked_last: false, name: "", views: 0u32, parts: 0u32, outputs: 0u32, about: 0u32, synced: 0u32
+        compositor: 0u32, shm: 0u32, shell: 0u32, xdg: 0u32, seat: 0u32, screens: Vec.new(), outputs_changed: false, touch: 0u32, pointer: 0u32, caps: 0u32
+        asked: 0i32, asked_last: false, views: 0u32, parts: 0u32, outputs: 0u32, synced: 0u32
         windows: Vec.new(), subs: 0u32, unders: Vec.new(), input: Vec.new(), finger: -1i32, finger_window: 0u32, finger_x: 0i32, finger_y: 0i32, finger_moved: false, over: 0u32, x: 0i32, y: 0i32
         broken: note_at < 0i64 || mail_at < 0i64
         refused: ""
@@ -269,7 +304,7 @@ pub fn Client.open(path: str) -> Option<Client> needs { Kernel, std.sys.Unix, st
     c.round_trip()
     // Again, for what the things just bound have to say
     c.round_trip()
-    if c.broken || c.compositor == 0u32 || c.shm == 0u32 || c.shell == 0u32 || c.width <= 0i32 {
+    if c.broken || c.compositor == 0u32 || c.shm == 0u32 || c.shell == 0u32 || c.screens.len() == 0u64 || c.screens[0u64].width <= 0i32 {
         c.close()
         return .None
     }
@@ -427,6 +462,19 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
         return
     }
     if object == REGISTRY {
+        if op == 1u32 {
+            let name = get_u32(d, 0u64)
+            let i = c.screens.len()
+            while i > 0u64 {
+                i -= 1u64
+                if c.screens[i].global_name != name { continue }
+                if c.screens[i].about != 0u32 { c.ask(c.screens[i].about, 0u32, []) }
+                if c.screens[i].version >= 3u32 { c.ask(c.screens[i].id, 0u32, []) }
+                let _ = try c.screens.remove(i)
+                c.outputs_changed = true
+            }
+            return
+        }
         if op != 0u32 { return }
         let len = get_u32(d, 4u64).to_u64()
         if len == 0u64 || 8u64 + len > d.len() { return }
@@ -436,27 +484,63 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
         if kind == "wl_compositor" { c.compositor = c.bind(name, kind, has, 4u32) }
         else if kind == "wl_shm" { c.shm = c.bind(name, kind, has, 1u32) }
         else if kind == "zwlr_layer_shell_v1" { c.shell = c.bind(name, kind, has, 3u32) }
+        else if kind == "xdg_wm_base" && c.xdg == 0u32 { c.xdg = c.bind(name, kind, has, 2u32) }
         else if kind == "wl_subcompositor" { c.subs = c.bind(name, kind, has, 1u32) }
         else if kind == "wp_viewporter" { c.views = c.bind(name, kind, has, 1u32) }
         else if kind == "wp_fractional_scale_manager_v1" { c.parts = c.bind(name, kind, has, 1u32) }
-        else if kind == "zxdg_output_manager_v1" { c.outputs = c.bind(name, kind, has, 3u32); c.ask_about() }
+        else if kind == "zxdg_output_manager_v1" { c.outputs = c.bind(name, kind, has, 3u32); c.ask_about_all() }
         else if kind == "wp_cursor_shape_manager_v1" { c.shapes_from = c.bind(name, kind, has, 1u32) }
         else if kind == "wl_seat" && c.seat == 0u32 { c.seat = c.bind(name, kind, has, 5u32) }
-        else if kind == "wl_output" && c.output == 0u32 { c.output = c.bind(name, kind, has, 2u32); c.ask_about() }
-        return
-    }
-    if object == c.output {
-        if op == 1u32 && (get_u32(d, 0u64) & 1u32) != 0u32 { c.width = get_i32(d, 4u64); c.height = get_i32(d, 8u64) }
-        else if op == 3u32 { c.scale = std.num.clamp(get_i32(d, 0u64), 1i32, 4i32) }
-        return
-    }
-    if object == c.about && object != 0u32 {
-        if op == 1u32 { c.logical_w = get_i32(d, 0u64); c.logical_h = get_i32(d, 4u64); c.asked_last = false }
-        else if op == 3u32 {
-            let len = get_u32(d, 0u64).to_u64()
-            if len > 1u64 && 4u64 + len <= d.len() { c.name = std.text.from_utf8_slice(d[4u64..(4u64 + len - 1u64)]) ?? "" }
+        else if kind == "wl_output" {
+            let ver = std.num.min(has, 4u32)
+            let oid = c.bind(name, kind, has, ver)
+            c.screens.push(Output {
+                global_name: name, id: oid, about: 0u32, version: ver
+                x: 0i32, y: 0i32, width: 0i32, height: 0i32, scale: 1i32
+                logical_w: 0i32, logical_h: 0i32, has_logical_pos: false, name: ""
+            })
+            c.ask_about_one(c.screens.len() - 1u64)
+            c.outputs_changed = true
         }
         return
+    }
+    if object == c.xdg && object != 0u32 {
+        if op == 0u32 { c.ask(c.xdg, 3u32, [get_u32(d, 0u64)]) } // ping -> pong
+        return
+    }
+    for si in 0..c.screens.len() {
+        if object == c.screens[si].id {
+            if op == 0u32 && !c.screens[si].has_logical_pos {
+                c.screens[si].x = get_i32(d, 0u64); c.screens[si].y = get_i32(d, 4u64); c.outputs_changed = true
+            } else if op == 1u32 && (get_u32(d, 0u64) & 1u32) != 0u32 {
+                c.screens[si].width = get_i32(d, 4u64); c.screens[si].height = get_i32(d, 8u64); c.outputs_changed = true
+            } else if op == 3u32 {
+                c.screens[si].scale = std.num.clamp(get_i32(d, 0u64), 1i32, 4i32); c.outputs_changed = true
+            } else if op == 4u32 && c.screens[si].name.is_empty() {
+                let len = get_u32(d, 0u64).to_u64()
+                if len > 1u64 && 4u64 + len <= d.len() {
+                    c.screens[si].name = std.text.from_utf8_slice(d[4u64..(4u64 + len - 1u64)]) ?? ""
+                    c.outputs_changed = true
+                }
+            }
+            return
+        }
+        if object == c.screens[si].about && object != 0u32 {
+            if op == 0u32 {
+                c.screens[si].x = get_i32(d, 0u64); c.screens[si].y = get_i32(d, 4u64); c.screens[si].has_logical_pos = true; c.outputs_changed = true
+            } else if op == 1u32 {
+                c.screens[si].logical_w = get_i32(d, 0u64); c.screens[si].logical_h = get_i32(d, 4u64)
+                if si == 0u64 { c.asked_last = false }
+                c.outputs_changed = true
+            } else if op == 3u32 {
+                let len = get_u32(d, 0u64).to_u64()
+                if len > 1u64 && 4u64 + len <= d.len() {
+                    c.screens[si].name = std.text.from_utf8_slice(d[4u64..(4u64 + len - 1u64)]) ?? ""
+                    c.outputs_changed = true
+                }
+            }
+            return
+        }
     }
     if object == c.seat {
         if op != 0u32 { return }
@@ -471,10 +555,43 @@ fn Client.hear(mut c: Client, object: u32, op: u32, d: [u8], now: u64) needs { K
     if object == c.keys && object != 0u32 { c.hear_keyboard(op, d, now); return }
     for i in 0..c.windows.len() {
         if c.windows[i].part == object && object != 0u32 {
-            if op == 0u32 && get_i32(d, 0u64) > 0i32 { c.asked = get_i32(d, 0u64); c.asked_last = true }
+            if op == 0u32 && get_i32(d, 0u64) > 0i32 {
+                let sc = get_i32(d, 0u64)
+                c.windows[i].asked = sc
+                c.windows[i].asked_last = true
+                if c.windows[i].output_id == 0u32 || (c.screens.len() > 0u64 && c.windows[i].output_id == c.screens[0u64].id) {
+                    c.asked = sc
+                    c.asked_last = true
+                }
+            }
             return
         }
-        if c.windows[i].layer == object {
+        if c.windows[i].toplevel == object && object != 0u32 {
+            if op == 0u32 {
+                c.windows[i].pending_w = get_i32(d, 0u64)
+                c.windows[i].pending_h = get_i32(d, 4u64)
+            } else if op == 1u32 {
+                let id = c.windows[i].id
+                c.say(CLOSED, id)
+            }
+            return
+        }
+        if c.windows[i].xdg_surf == object && object != 0u32 {
+            if op == 0u32 {
+                c.ask(object, 4u32, [get_u32(d, 0u64)])
+                let (was_w, was_h) = (c.windows[i].w, c.windows[i].h)
+                let nw = if c.windows[i].pending_w > 0i32 { c.windows[i].pending_w } else { c.windows[i].ask_w }
+                let nh = if c.windows[i].pending_h > 0i32 { c.windows[i].pending_h } else { c.windows[i].ask_h }
+                c.windows[i].w = nw
+                c.windows[i].h = nh
+                if was_w != nw || was_h != nh {
+                    c.input.push(Input { kind: SIZED, window: c.windows[i].id, x: nw, y: nh, what: 1u32, letter: 0u32, mods: 0i32 })
+                }
+                c.windows[i].ready = true
+            }
+            return
+        }
+        if c.windows[i].layer == object && object != 0u32 {
             if op == 1u32 { let id = c.windows[i].id; c.say(CLOSED, id); return }
             c.ask(object, 6u32, [get_u32(d, 0u64)])
             let w = get_i32(d, 4u64)
@@ -599,68 +716,134 @@ fn Client.hear_pointer(mut c: Client, op: u32, d: [u8]) {
     }
 }
 
-fn Client.ask_about(mut c: Client) {
-    if c.outputs == 0u32 || c.output == 0u32 || c.about != 0u32 { return }
+fn Client.ask_about_one(mut c: Client, idx: u64) {
+    if c.outputs == 0u32 || idx >= c.screens.len() || c.screens[idx].about != 0u32 { return }
     let id = c.new_id()
-    c.about = id
-    c.ask(c.outputs, 1u32, [id, c.output])
+    c.screens[idx].about = id
+    c.ask(c.outputs, 1u32, [id, c.screens[idx].id])
 }
 
-/// The scale the screen's two sizes make, in 120ths and to the nearest point. They may be turned.
-fn Client.sizes_say(c: Client) -> i32 {
-    if c.logical_w <= 0i32 || c.logical_h <= 0i32 { return 0i32 }
-    let (long, short) = (std.num.max(c.width, c.height), std.num.max(c.logical_w, c.logical_h))
-    (long * 120i32 + short / 2i32) / short
+fn Client.ask_about_all(mut c: Client) {
+    for i in 0..c.screens.len() { c.ask_about_one(i) }
 }
 
-/// Whether what a window was told goes against the screen's sizes: one of them is out of date.
-fn Client.disagrees(c: Client) -> bool {
-    let sizes = c.sizes_say()
-    c.asked > 0i32 && sizes > 0i32 && std.num.max(c.asked - sizes, sizes - c.asked) > 2i32
-}
-
-/// Real pixels to a point, in 120ths. Parts of a whole need the compositor to fit the picture to the
-/// window (`wp_viewporter`); without that it's the whole scale above.
+/// Real pixels to a point, in 120ths, for the primary screen.
 pub fn Client.fraction(c: Client) -> i32 {
-    if c.views == 0u32 { return std.num.clamp(c.scale, 1i32, 4i32) * 120i32 }
-    let sizes = c.sizes_say()
-    let n = if c.asked > 0i32 && (c.asked_last || !c.disagrees()) { c.asked } else if sizes > 0i32 { sizes } else { c.scale * 120i32 }
+    if c.screens.len() == 0u64 { return 120i32 }
+    let s = c.screens[0u64]
+    if c.views == 0u32 { return std.num.clamp(s.scale, 1i32, 4i32) * 120i32 }
+    let sizes = s.sizes_say()
+    let disagrees = c.asked > 0i32 && sizes > 0i32 && std.num.max(c.asked - sizes, sizes - c.asked) > 2i32
+    let n = if c.asked > 0i32 && (c.asked_last || !disagrees) { c.asked } else if sizes > 0i32 { sizes } else { s.scale * 120i32 }
     std.num.clamp(n, 120i32, 480i32)
 }
 
-/// The screen's size in points.
-pub fn Client.points_w(c: Client) -> i32 { c.in_points(c.logical_w, c.width) }
-pub fn Client.points_h(c: Client) -> i32 { c.in_points(c.logical_h, c.height) }
-fn Client.in_points(c: Client, said: i32, pixels: i32) -> i32 {
-    if said <= 0i32 { return pixels / std.num.max(c.scale, 1i32) }
-    if !c.asked_last || !c.disagrees() { return said }
-    // The old size, by how much the scale has changed since: that also holds on a turned screen
-    (said * c.sizes_say() + c.asked / 2i32) / c.asked
+/// Real pixels to a point, in 120ths, for one output (falling back to the primary screen).
+pub fn Client.output_fraction(c: Client, output_id: u32) -> i32 {
+    if output_id != 0u32 {
+        for s in c.screens {
+            if s.id == output_id { return s.fraction(c.views != 0u32) }
+        }
+    }
+    c.fraction()
 }
 
-/// Opens a window on one of the compositor's layers.
-pub fn Client.open_window(mut c: Client, id: u32, name: str, layer: u32, w: i32, h: i32) {
+/// Real pixels to a point, in 120ths, for one window (falling back to its output or the primary screen).
+pub fn Client.window_fraction(c: Client, id: u32) -> i32 {
+    for i in 0..c.windows.len() {
+        if c.windows[i].id != id { continue }
+        if c.views != 0u32 && c.windows[i].asked > 0i32 {
+            return std.num.clamp(c.windows[i].asked, 120i32, 480i32)
+        }
+        let oid = c.windows[i].output_id
+        if oid != 0u32 {
+            for s in c.screens {
+                if s.id == oid { return s.fraction(c.views != 0u32) }
+            }
+        }
+        return c.fraction()
+    }
+    c.fraction()
+}
+
+/// Primary screen's size in points.
+pub fn Client.points_w(c: Client) -> i32 {
+    if c.screens.len() == 0u64 { return 0i32 }
+    c.in_points(c.screens[0u64], c.screens[0u64].logical_w, c.screens[0u64].width)
+}
+pub fn Client.points_h(c: Client) -> i32 {
+    if c.screens.len() == 0u64 { return 0i32 }
+    c.in_points(c.screens[0u64], c.screens[0u64].logical_h, c.screens[0u64].height)
+}
+fn Client.in_points(c: Client, s: Output, said: i32, pixels: i32) -> i32 {
+    if said <= 0i32 { return pixels / std.num.max(s.scale, 1i32) }
+    let sizes = s.sizes_say()
+    let disagrees = c.asked > 0i32 && sizes > 0i32 && std.num.max(c.asked - sizes, sizes - c.asked) > 2i32
+    if !c.asked_last || !disagrees { return said }
+    // The old size, by how much the scale has changed since: that also holds on a turned screen
+    (said * sizes + c.asked / 2i32) / c.asked
+}
+
+/// Opens a window on one of the compositor's layers, optionally pinned to a `wl_output` id.
+pub fn Client.open_window(mut c: Client, id: u32, name: str, layer: u32, output_id: u32, w: i32, h: i32) {
+    let wl_out = 0u32
+    if output_id != 0u32 {
+        for s in c.screens { if s.id == output_id { wl_out = output_id; break } }
+    }
     let surface = c.new_id()
     c.ask(c.compositor, 0u32, [surface])
     let role = c.new_id()
     let body: Vec<u8> = Vec.with_capacity(64u64)
-    put_u32(mut body, role); put_u32(mut body, surface); put_u32(mut body, 0u32); put_u32(mut body, layer)
+    put_u32(mut body, role); put_u32(mut body, surface); put_u32(mut body, wl_out); put_u32(mut body, layer)
     put_text(mut body, name)
     c.send(c.shell, 0u32, body)
     let view = 0u32
     let part = 0u32
     if c.views != 0u32 { view = c.new_id(); c.ask(c.views, 1u32, [view, surface]) }
     if c.views != 0u32 && c.parts != 0u32 { part = c.new_id(); c.ask(c.parts, 1u32, [part, surface]) }
-    c.windows.push(Window { id, surface, layer: role, ask_w: w, ask_h: h, w, h, ready: false, solid: false, view, part, buffers: Vec.new() })
+    c.windows.push(Window {
+        id, surface, layer: role, xdg_surf: 0u32, toplevel: 0u32, output_id: wl_out
+        ask_w: w, ask_h: h, pending_w: 0i32, pending_h: 0i32, w, h, ready: false, solid: false
+        view, part, asked: 0i32, asked_last: false, buffers: Vec.new()
+    })
+}
+
+/// Opens an ordinary toplevel window (`FloatingWindow`) via `xdg_wm_base`.
+pub fn Client.open_toplevel(mut c: Client, id: u32, title: str, app_id: str, w: i32, h: i32) -> bool {
+    if c.xdg == 0u32 { return false }
+    let surface = c.new_id()
+    c.ask(c.compositor, 0u32, [surface])
+    let xdg_surf = c.new_id()
+    c.ask(c.xdg, 2u32, [xdg_surf, surface])
+    let toplevel = c.new_id()
+    c.ask(xdg_surf, 1u32, [toplevel])
+    let tb: Vec<u8> = Vec.with_capacity(64u64)
+    put_text(mut tb, title)
+    c.send(toplevel, 2u32, tb)
+    let ab: Vec<u8> = Vec.with_capacity(64u64)
+    put_text(mut ab, app_id)
+    c.send(toplevel, 3u32, ab)
+    let view = 0u32
+    let part = 0u32
+    if c.views != 0u32 { view = c.new_id(); c.ask(c.views, 1u32, [view, surface]) }
+    if c.views != 0u32 && c.parts != 0u32 { part = c.new_id(); c.ask(c.parts, 1u32, [part, surface]) }
+    c.ask(surface, 6u32, [])
+    c.windows.push(Window {
+        id, surface, layer: 0u32, xdg_surf, toplevel, output_id: 0u32
+        ask_w: w, ask_h: h, pending_w: 0i32, pending_h: 0i32, w, h, ready: false, solid: false
+        view, part, asked: 0i32, asked_last: false, buffers: Vec.new()
+    })
+    true
 }
 
 /// Places a window. A side stretched between two edges takes whatever room is left there.
 pub fn Client.place(mut c: Client, id: u32, layer: u32, anchors: u32, w: i32, h: i32, zone: i32, margins: [i32], keys: u32) {
     for i in 0..c.windows.len() {
         if c.windows[i].id != id { continue }
-        let role = c.windows[i].layer
         c.windows[i].ask_w = w
         c.windows[i].ask_h = h
+        if c.windows[i].layer == 0u32 { return }
+        let role = c.windows[i].layer
         let wide = (anchors & 12u32) == 12u32
         let tall = (anchors & 3u32) == 3u32
         c.ask(role, 0u32, [if wide { 0u32 } else { w.to_u32() }, if tall { 0u32 } else { h.to_u32() }])
@@ -801,7 +984,9 @@ pub fn Client.close_window(mut c: Client, id: u32) needs { Kernel, std.sys.Clock
         if c.windows[i].id != id { continue }
         if c.windows[i].part != 0u32 { c.ask(c.windows[i].part, 0u32, []) }
         if c.windows[i].view != 0u32 { c.ask(c.windows[i].view, 0u32, []) }
-        c.ask(c.windows[i].layer, 7u32, [])
+        if c.windows[i].toplevel != 0u32 { c.ask(c.windows[i].toplevel, 0u32, []) }
+        if c.windows[i].xdg_surf != 0u32 { c.ask(c.windows[i].xdg_surf, 0u32, []) }
+        if c.windows[i].layer != 0u32 { c.ask(c.windows[i].layer, 7u32, []) }
         c.ask(c.windows[i].surface, 0u32, [])
         for b in 0..c.windows[i].buffers.len() { c.drop_buffer(i, b) }
         if c.finger_window == id { c.finger = -1i32; c.finger_window = 0u32 }
@@ -969,32 +1154,34 @@ fn Client.free_buffer(mut c: Client, i: u64, w: i32, h: i32) -> Option<u64> need
 test "the screen's scale follows whatever was said last" {
     let c = Client.start(-1i32, calls(.X86_64), -1i64, 0i64, -1i64, 0i64)
     c.views = 5u32
-    c.width = 1920i32
-    c.height = 1080i32
+    c.screens.push(Output {
+        global_name: 1u32, id: 10u32, about: 0u32, version: 4u32
+        x: 0i32, y: 0i32, width: 1920i32, height: 1080i32, scale: 2i32
+        logical_w: 0i32, logical_h: 0i32, has_logical_pos: false, name: "eDP-1"
+    })
     // Before anything else is known, the whole scale
-    c.scale = 2i32
     assert c.fraction() == 240i32 && c.points_w() == 960i32
     // The size in points says it better, and a window better still: 1.6 is 192, the sizes make 192 too
-    c.logical_w = 1536i32
-    c.logical_h = 864i32
+    c.screens[0u64].logical_w = 1536i32
+    c.screens[0u64].logical_h = 864i32
     assert c.fraction() == 150i32 && c.points_w() == 1536i32
     // Told again for a window, with the size not yet, or never, corrected
     c.asked = 240i32
     c.asked_last = true
     assert c.fraction() == 240i32 && c.points_w() == 960i32 && c.points_h() == 540i32
     // Then the size comes, and later changes alone
-    c.logical_w = 960i32
-    c.logical_h = 540i32
+    c.screens[0u64].logical_w = 960i32
+    c.screens[0u64].logical_h = 540i32
     c.asked_last = false
     assert c.fraction() == 240i32 && c.points_w() == 960i32
-    c.logical_w = 640i32
-    c.logical_h = 360i32
+    c.screens[0u64].logical_w = 640i32
+    c.screens[0u64].logical_h = 360i32
     assert c.fraction() == 360i32 && c.points_h() == 360i32
     // A phone on its side: the pixels are given upright
-    c.width = 1440i32
-    c.height = 3120i32
-    c.logical_w = 1040i32
-    c.logical_h = 480i32
+    c.screens[0u64].width = 1440i32
+    c.screens[0u64].height = 3120i32
+    c.screens[0u64].logical_w = 1040i32
+    c.screens[0u64].logical_h = 480i32
     c.asked = 360i32
     assert c.fraction() == 360i32 && c.points_w() == 1040i32
 }
@@ -1016,7 +1203,11 @@ priv fn said_so_far(c: Client) -> str {
 
 test "a second finger takes over from a resting one, not from one that drags" {
     let c = Client.start(-1i32, calls(.X86_64), -1i64, 0i64, -1i64, 0i64)
-    c.windows.push(Window { id: 5u32, surface: 9u32, layer: 0u32, ask_w: 0i32, ask_h: 0i32, w: 0i32, h: 0i32, ready: true, solid: false, view: 0u32, part: 0u32, buffers: Vec.new() })
+    c.windows.push(Window {
+        id: 5u32, surface: 9u32, layer: 0u32, xdg_surf: 0u32, toplevel: 0u32, output_id: 0u32
+        ask_w: 0i32, ask_h: 0i32, pending_w: 0i32, pending_h: 0i32, w: 0i32, h: 0i32, ready: true, solid: false
+        view: 0u32, part: 0u32, asked: 0i32, asked_last: false, buffers: Vec.new()
+    })
     c.hear_touch(0u32, touch_words([0u32, 0u32, 9u32, 1u32], 10u32))
     c.hear_touch(0u32, touch_words([0u32, 0u32, 9u32, 2u32], 90u32))
     // The first is let go where it was, before the second goes down
@@ -1025,4 +1216,45 @@ test "a second finger takes over from a resting one, not from one that drags" {
     c.hear_touch(2u32, touch_words([0u32, 2u32], 150u32))
     c.hear_touch(0u32, touch_words([0u32, 0u32, 9u32, 3u32], 20u32))
     assert said_so_far(c) == "$MOVE@150 "
+}
+
+test "multiple outputs track per-window scale and xdg_toplevel configures and closes cleanly" {
+    let c = Client.start(-1i32, calls(.X86_64), -1i64, 0i64, -1i64, 0i64)
+    c.compositor = 3u32; c.shell = 4u32; c.xdg = 5u32; c.views = 6u32; c.parts = 7u32
+    c.screens.push(Output {
+        global_name: 100u32, id: 20u32, about: 0u32, version: 4u32
+        x: 0i32, y: 0i32, width: 1920i32, height: 1080i32, scale: 2i32
+        logical_w: 1536i32, logical_h: 864i32, has_logical_pos: true, name: "eDP-1"
+    })
+    c.screens.push(Output {
+        global_name: 101u32, id: 21u32, about: 0u32, version: 4u32
+        x: 1536i32, y: 0i32, width: 3200i32, height: 2400i32, scale: 2i32
+        logical_w: 1600i32, logical_h: 1200i32, has_logical_pos: true, name: "DP-1"
+    })
+    c.open_window(1u32, "bar-1", 2u32, 20u32, 1536i32, 28i32)
+    c.open_window(2u32, "bar-2", 2u32, 21u32, 1600i32, 28i32)
+    std.test.assert_eq("screen 1 scale 1.25x", c.window_fraction(1u32), 150i32)
+    std.test.assert_eq("screen 2 scale 2.0x", c.window_fraction(2u32), 240i32)
+    // FloatingWindow via xdg_wm_base
+    assert c.open_toplevel(3u32, "Settings", "osmund-settings", 600i32, 400i32)
+    let w_idx = c.windows.len() - 1u64
+    let tl = c.windows[w_idx].toplevel
+    let xs = c.windows[w_idx].xdg_surf
+    assert tl != 0u32 && xs != 0u32 && !c.windows[w_idx].ready
+    let cfg: Vec<u8> = Vec.new()
+    put_u32(mut cfg, 720u32); put_u32(mut cfg, 480u32); put_u32(mut cfg, 0u32)
+    let ack: Vec<u8> = Vec.new()
+    put_u32(mut ack, 99u32)
+    provide { osmund_shell.wl_shm.Kernel, osmund_shell.keyboard.Xkb } {
+        c.hear(tl, 0u32, cfg, 0u64)
+        c.hear(xs, 0u32, ack, 0u64)
+        assert c.windows[w_idx].ready && c.windows[w_idx].w == 720i32 && c.windows[w_idx].h == 480i32
+        c.hear(tl, 1u32, [], 0u64)
+        assert c.input.len() >= 2u64 && c.input[c.input.len() - 1u64].kind == CLOSED && c.input[c.input.len() - 1u64].window == 3u32
+        // Unplugging DP-1 via wl_registry.global_remove removes it from screens
+        let rem: Vec<u8> = Vec.new()
+        put_u32(mut rem, 101u32)
+        c.hear(REGISTRY, 1u32, rem, 0u64)
+        assert c.screens.len() == 1u64 && c.screens[0u64].name == "eDP-1"
+    }
 }

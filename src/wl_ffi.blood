@@ -851,15 +851,10 @@ pub fn set_cursor_shape(mut ctx: OssCtx, wp_shape: u32) needs { ui.WindowHost } 
     ctx.cursor_shape = wp_shape
     if ctx.headless { return }
     if ctx.direct.len() > 0u64 {
-        // 9 and 10 are this shell's own numbers for the hand and the bar
-        ctx.direct[0u64].set_shape(match wp_shape { 9u32 => 4u32, 10u32 => 9u32, _ => 1u32 })
+        ctx.direct[0u64].set_shape(wp_shape)
         return
     }
-    let kind: u32 = match wp_shape {
-        9u32 => 1u32  // pointer / hand
-        10u32 => 2u32 // text / ibeam
-        _ => 0u32
-    }
+    let kind: u32 = match wp_shape { 4u32 => 1u32, 9u32 => 2u32, _ => 0u32 }
     for i in 0..ctx.surfaces.len() {
         if ctx.surfaces[i].host != 0u64 {
             let _ = ui.WindowHost.set_cursor(ctx.surfaces[i].host, kind)

@@ -625,6 +625,8 @@ priv struct Walk {
     pub back: Vec<Back>
     pub steps: u64
     pub gave_up: bool
+    /// A letter was wanted behind the last one: with more text it might have gone on
+    pub ran_out: bool
 }
 
 fn Walk.set(mut w: Walk, slot: u32, v: u32) {
@@ -655,13 +657,14 @@ fn Program.follow(p: Program, mut w: Walk, text: [u32], from_pc: u32, from: u32)
         match s.op {
             .Char | .Any | .Set => {
                 if s.back { ok = pos > 0u32 && p.is_one(s, text[pos.to_u64() - 1u64]); if ok { pos -= 1u32 } }
-                else { ok = pos < len && p.is_one(s, text[pos.to_u64()]); if ok { pos += 1u32 } }
+                else { ok = pos < len && p.is_one(s, text[pos.to_u64()]); if ok { pos += 1u32 } else if pos >= len { w.ran_out = true } }
                 pc += 1u32
             }
             .Run => {
                 let one = p.code[pc.to_u64() + 1u64]
                 let end = pos
                 while end < len && end - pos < s.b && p.is_one(one, text[end.to_u64()]) { end += 1u32 }
+                if end >= len && end - pos < s.a { w.ran_out = true }
                 w.steps += ((end - pos) / 8u32).to_u64()
                 ok = end - pos >= s.a
                 pc += 2u32
@@ -746,7 +749,7 @@ pub fn Program.find(p: Program, text: str, from: u64, most: u64) -> Found {
     let plain = places.len() == 0u64
     let pos = from
     if !plain { pos = 0u64; while pos < all.len() && places[pos].to_u64() < from { pos += 1u64 } }
-    let w = Walk { slots: Vec.filled(p.slots.to_u64(), UNSET), back: Vec.new(), steps: 0u64, gave_up: false }
+    let w = Walk { slots: Vec.filled(p.slots.to_u64(), UNSET), back: Vec.new(), steps: 0u64, gave_up: false, ran_out: false }
     let first = p.code[0u64]
     while pos <= all.len() {
         if first.op == .Char && !p.any_case && !p.sticky {
@@ -776,6 +779,14 @@ pub fn Program.find(p: Program, text: str, from: u64, most: u64) -> Found {
         pos = if to.to_u64() > pos { to.to_u64() } else { pos + 1u64 }
     }
     out
+}
+
+/// Whether all of a text fits: 0 it doesn't and more of it can't help, 1 it may become one that fits, 2 it does.
+/// For a pattern from `^` to `$`.
+pub fn Program.fits(p: Program, text: str) -> u32 {
+    let (all, _places) = letters(text)
+    let w = Walk { slots: Vec.filled(p.slots.to_u64(), UNSET), back: Vec.new(), steps: 0u64, gave_up: false, ran_out: false }
+    if p.follow(mut w, all, 0u32, 0u32) is .Some(_) { 2u32 } else if w.ran_out || w.gave_up { 1u32 } else { 0u32 }
 }
 
 priv fn byte_of(places: [u32], at: u32) -> u64 { if places.len() == 0u64 { at.to_u64() } else { places[at.to_u64()].to_u64() } }
@@ -881,4 +892,9 @@ test "no pattern and no text stops the shell" {
         for _k in 0..9 { seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64); pattern.push(bits[(seed >> 33u64) % bits.len()]) }
         for flags in ["", "giu"] { let _ = all_of(pattern, flags, "aé😀-é ñ\u{301}a\n€") }
     }
+}
+
+test "a text that may still become a fitting one is told from one that can't" {
+    let p = compile("^(?:-?[0-9]{1,3}\\.[0-9]+)$", "")
+    for (text, want) in [("", 1u32), ("-", 1u32), ("12", 1u32), ("12.", 1u32), ("12.5", 2u32), ("a", 0u32), ("1234", 0u32), ("1.x", 0u32)] { std.test.assert_eq("'$text'", p.fits(text), want) }
 }

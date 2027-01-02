@@ -3433,6 +3433,11 @@ pub fn Engine.dispatch_key_event(mut e: Engine, keysym: u32, mods: u32, pressed:
     e.flush_bindings()
 }
 
+/// A Qt cursor in the numbers of `wp_cursor_shape`. 0 hides it.
+priv fn cursor_number(qt: i64) -> u32 {
+    match qt { 2 => 8u32, 3 => 6u32, 4 => 9u32, 5 => 27u32, 6 => 26u32, 7 => 28u32, 8 => 29u32, 9 => 32u32, 11 => 31u32, 12 => 30u32, 13 => 4u32, 14 => 15u32, 15 => 3u32, 16 => 5u32, 17 => 16u32, 18 => 17u32, _ => 1u32 }
+}
+
 /// The name of a key that has a handler of its own, as in `Keys.onReturnPressed`.
 priv fn key_name(k: i64) -> str {
     match k {
@@ -3455,7 +3460,7 @@ priv fn utf8_of(c: u32) -> str {
 // ---- text fields ----
 
 /// Properties a field works out itself.
-const EDIT_PROPS: str = "cursorPosition selectionStart selectionEnd selectedText cursorRectangle cursorVisible canUndo canRedo lineCount length displayText"
+const EDIT_PROPS: str = "cursorPosition selectionStart selectionEnd selectedText cursorRectangle cursorVisible canUndo canRedo lineCount length displayText acceptableInput"
 
 /// The state of a field, as its place in `edits`.
 priv fn Engine.edit_of(mut e: Engine, id: u32) -> u64 {
@@ -3548,6 +3553,8 @@ pub fn Engine.sync_edit(mut e: Engine, id: u32) {
     e.own_set(id, "length", .Int { v: osmund_shell.strings.units(text).to_i64() })
     e.own_set(id, "lineCount", .Int { v: all.len().to_i64() })
     e.own_set(id, "canUndo", .Bool { v: undo })
+    let fine = e.judge(id, text) == 2u32
+    e.own_set(id, "acceptableInput", .Bool { v: fine })
     e.own_set(id, "canRedo", .Bool { v: redo })
     e.own_set(id, "cursorVisible", .Bool { v: focus })
     e.own_set(id, "displayText", .Str { v: move whole })
@@ -3580,6 +3587,7 @@ priv fn Engine.move_cursor(mut e: Engine, id: u32, to: u64, select: bool) {
 /// Replaces part of a field's text, within its `maximumLength`. The selection goes behind what came in, or where
 /// `at` says: where it began, and the cursor, both counted in the text of before.
 priv fn Engine.change_text(mut e: Engine, id: u32, from: u64, to: u64, with: str, typed: bool, at: Option<(u64, u64)>) {
+    let by_hand = at is .None
     let ni = id.to_u64()
     let k = e.edit_of(id)
     let new = with.clone()
@@ -3590,6 +3598,12 @@ priv fn Engine.change_text(mut e: Engine, id: u32, from: u64, to: u64, with: str
         let fits = osmund_shell.strings.cut(new, std.num.max(left, 0i64).to_u64())
         new = new[0u64..osmund_shell.edit.edge_before(new, fits)].clone()
         if new.is_empty() && from == to { return }
+    }
+    // What a validator would never accept isn't taken from the keyboard
+    if by_hand && !new.is_empty() {
+        let text = e.nodes[ni].text
+        let would = "${text[0u64..from]}${new}${text[to..text.len()]}"
+        if e.judge(id, would) == 0u32 { return }
     }
     let out = e.edits[k].change(e.nodes[ni].text, from, to, new, typed && !new.is_empty())
     if at is .Some((anchor, cursor)) {
@@ -3657,6 +3671,7 @@ priv fn Engine.edit_key(mut e: Engine, id: u32, key: i64, letter: u32) -> bool {
         }
         0x01000004 | 0x01000005 => {
             if e.nodes[ni].many_lines { if fixed { return false }; e.change_text(id, a, b, "\n", true, .None); return true }
+            if e.judge(id, text) != 2u32 { return false }
             let none: Vec<osmund_shell.value.QmlVal> = Vec.new()
             e.invoke_handler(id, "onAccepted", none)
             e.invoke_handler(id, "onEditingFinished", none)
@@ -3673,6 +3688,31 @@ priv fn Engine.edit_key(mut e: Engine, id: u32, key: i64, letter: u32) -> bool {
     if letter < 32u32 || letter == 127u32 || letter >= 0x110000u32 || (letter >= 0xD800u32 && letter < 0xE000u32) || fixed { return false }
     e.change_text(id, a, b, utf8_of(letter), true, .None)
     true
+}
+
+/// What a field's `validator` says to a text: 0 never, 1 not yet, 2 yes.
+priv fn Engine.judge(mut e: Engine, id: u32, text: str) -> u32 {
+    let .NodeRef { id: by } = e.get_prop(id, "validator") else { return 2u32 }
+    if by.to_u64() >= e.nodes.len() || !e.nodes[by.to_u64()].alive { return 2u32 }
+    let kind = e.nodes[by.to_u64()].type_name.clone()
+    if kind == "RegularExpressionValidator" {
+        let .RegExp { r } = e.get_prop(by, "regularExpression") else { return 2u32 }
+        let .Some(at) = e.program("^(?:${r.view().pattern})$", r.view().flags) else { return 2u32 }
+        return e.programs[at].fits(text)
+    }
+    if kind != "IntValidator" && kind != "DoubleValidator" { return 2u32 }
+    let (low, high) = (e.get_prop(by, "bottom"), e.get_prop(by, "top"))
+    let least = if low is .Undefined { if kind == "IntValidator" { -2147483648.0 } else { -1.0 / 0.0 } } else { osmund_shell.value.to_f64(low) }
+    let most = if high is .Undefined { if kind == "IntValidator" { 2147483647.0 } else { 1.0 / 0.0 } } else { osmund_shell.value.to_f64(high) }
+    let shape = if kind == "IntValidator" { "^[+-]?\\d+$" } else { "^[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?$" }
+    let .Some(at) = e.program(shape, "") else { return 2u32 }
+    let fits = e.programs[at].fits(text)
+    if fits == 0u32 || (text.starts_with("-") && least >= 0.0) { return 0u32 }
+    if fits == 1u32 { return 1u32 }
+    let n = osmund_shell.value.js_num(.Str { v: text.clone() })
+    if n >= least && n <= most { return 2u32 }
+    // More digits only make it larger
+    if (n >= 0.0 && n > most) || (n < 0.0 && n < least) { 0u32 } else { 1u32 }
 }
 
 priv fn Engine.select(mut e: Engine, id: u32, a: u64, b: u64) {
@@ -4291,7 +4331,7 @@ priv fn Engine.drag_scroll(mut e: Engine, py: i32) -> bool {
 /// for pointer motion at screen coords `(px, py)`. Returns desired Wayland `wp_cursor_shape` (`1`=default, `9`=pointer, `5`=text).
 pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
     if e.drag_scroll(py) { e.pressed_text = INVALID_NODE; return 1u32 }
-    if e.pressed_text != INVALID_NODE { e.drag_field(px, py); return 5u32 }
+    if e.pressed_text != INVALID_NODE { e.drag_field(px, py); return cursor_number(4i64) }
     let changed = false
     let hover_sym = e.intern.intern("hovered")
     let hover_on = e.intern.intern("hoverEnabled")
@@ -4313,9 +4353,7 @@ pub fn Engine.dispatch_pointer_motion(mut e: Engine, px: i32, py: i32) -> u32 {
                 let cs = osmund_shell.value.to_i64(e.get_prop_by_sym(nid, cursor_sym))
                 // The arrow is that of the item in front that asks for one
                 if e.nodes[i].rank < front { cs = 0i64 } else if cs != 0i64 { front = e.nodes[i].rank }
-                if cs == 13i64 { desired_cursor = 9u32 }       // Qt.PointingHandCursor -> pointer
-                else if cs == 4i64 { desired_cursor = 5u32 }   // Qt.IBeamCursor -> text
-                else if cs == 2i64 { desired_cursor = 7u32 }   // Qt.CrossCursor -> crosshair
+                if cs != 0i64 { desired_cursor = cursor_number(cs) }
             }
             // An area follows the pointer while it is pressed, also outside its edges; before that only if it asked
             // for it with `hoverEnabled`, and never while another one is pressed
@@ -6309,6 +6347,23 @@ pub fn Engine.service_used(e: Engine, gname: str) -> bool {
     sym != osmund_shell.intern.SYM_INVALID && e.dep_edges.contains(dep_key(0u32, sym))
 }
 
+/// The window that has the keyboard.
+priv fn Engine.active_toplevel(e: Engine) -> Option<u32> {
+    if e.hypr_toplevels_arr == osmund_shell.value.INVALID_REF { return .None }
+    for k in 0..e.heap.arr_len(e.hypr_toplevels_arr) {
+        if e.heap.arr_get(e.hypr_toplevels_arr, k) is .Object { id } && osmund_shell.value.to_bool(e.heap.obj_get(id, "activated")) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn Engine.named_monitor(e: Engine, name: str) -> Option<u32> {
+    if e.hypr_monitors_arr == osmund_shell.value.INVALID_REF { return .None }
+    for k in 0..e.heap.arr_len(e.hypr_monitors_arr) {
+        if e.heap.arr_get(e.hypr_monitors_arr, k) is .Object { id } && osmund_shell.value.to_string(e.heap.obj_get(id, "name")) == name { return .Some(id) }
+    }
+    .None
+}
+
 priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_shell.value.QmlVal {
     e.record_service(gname)
     if gname == "Math" || gname == "Number" { if js_constant(gname, prop) is .Some(v) { return .Num { v: v } } }
@@ -6348,6 +6403,7 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
     }
     if gname == "Hyprland" || gname == "I3" {
         if prop == "focusedMonitor" {
+            if e.named_monitor(e.hypr_focused_monitor) is .Some(id) { return .Object { id: id } }
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "name", .Str { v: e.hypr_focused_monitor.clone() })
             return .Object { id: oid }
@@ -6370,9 +6426,19 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             let toid = e.heap.alloc_object()
             e.heap.obj_set(toid, "values", .Array { id: e.heap.alloc_array(move tops) })
             e.heap.obj_set(oid, "toplevels", .Object { id: toid })
+            let name = "${e.hypr_focused_ws}"
+            if e.hypr_workspaces_arr != osmund_shell.value.INVALID_REF {
+                for k in 0..e.heap.arr_len(e.hypr_workspaces_arr) {
+                    if e.heap.arr_get(e.hypr_workspaces_arr, k) is .Object { id: w } && osmund_shell.value.to_i64(e.heap.obj_get(w, "id")) == e.hypr_focused_ws { name = osmund_shell.value.to_string(e.heap.obj_get(w, "name")) }
+                }
+            }
+            e.heap.obj_set(oid, "name", .Str { v: name })
+            e.heap.obj_set(oid, "active", .Bool { v: true })
+            e.heap.obj_set(oid, "focused", .Bool { v: true })
             return .Object { id: oid }
         }
         if prop == "activeToplevel" {
+            if e.active_toplevel() is .Some(id) { return .Object { id: id } }
             if e.hypr_active_title.is_empty() { return .Null }
             let oid = e.heap.alloc_object()
             e.heap.obj_set(oid, "title", .Str { v: e.hypr_active_title.clone() })
@@ -6630,10 +6696,7 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
             return .Object { id: oid }
         }
         if prop == "activeToplevel" {
-            if e.hypr_toplevels_arr != osmund_shell.value.INVALID_REF && e.heap.arr_len(e.hypr_toplevels_arr) > 0u64 {
-                return e.heap.arr_get(e.hypr_toplevels_arr, 0u64)
-            }
-            return .Null
+            return if e.active_toplevel() is .Some(id) { .Object { id: id } } else { .Null }
         }
     }
     if gname == "WindowManager" {
@@ -6843,6 +6906,16 @@ priv fn Engine.eval_global_prop(mut e: Engine, gname: str, prop: str) -> osmund_
         if prop == "BlankCursor" { return .Int { v: 10i64 } }
         if prop == "PointingHandCursor" { return .Int { v: 13i64 } }
         if prop == "ClosedHandCursor" { return .Int { v: 18i64 } }
+        for (name, n) in [("UpArrowCursor", 1i64), ("WaitCursor", 3i64), ("SizeVerCursor", 5i64), ("SizeHorCursor", 6i64), ("SizeBDiagCursor", 7i64), ("SizeFDiagCursor", 8i64), ("SizeAllCursor", 9i64), ("SplitVCursor", 11i64), ("SplitHCursor", 12i64), ("ForbiddenCursor", 14i64), ("WhatsThisCursor", 15i64), ("BusyCursor", 16i64), ("OpenHandCursor", 17i64), ("LeftToRight", 0i64), ("RightToLeft", 1i64)] {
+            if prop == name { return .Int { v: n } }
+        }
+        if prop == "platform" {
+            let o = e.heap.alloc_object()
+            let os = match std.os.target() { .Linux => "linux", .Windows => "windows", .MacOs => "osx", .Wasm => "wasm" }
+            e.heap.obj_set(o, "os", .Str { v: os })
+            e.heap.obj_set(o, "pluginName", .Str { v: "osmund-shell" })
+            return .Object { id: o }
+        }
         if prop == "Horizontal" { return .Int { v: 1i64 } }
         if prop == "Vertical" { return .Int { v: 2i64 } }
         if prop == "ImhNone" { return .Int { v: 0i64 } }
@@ -7014,6 +7087,10 @@ priv fn Engine.eval_builtin_call(
                 osmund_shell.value.to_f64(args[3u64]),
             )
             return .Color { argb: c }
+        }
+        if method == "alpha" && args.len() >= 2u64 {
+            let a = (std.num.clamp(osmund_shell.value.to_f64(args[1u64]), 0.0, 1.0) * 255.0 + 0.5).to_i64().to_u32()
+            return .Color { argb: (a << 24u32) | (osmund_shell.value.val_to_color(args[0u64]) & 0x00FFFFFFu32) }
         }
         if method == "lighter" && args.len() >= 1u64 {
             let f = if args.len() >= 2u64 { osmund_shell.value.to_f64(args[1u64]) } else { 1.5 }
@@ -9567,4 +9644,72 @@ test "a Binding element holds a property while it applies, and puts back what wa
         std.test.assert_eq("on $on, b $b", osmund_shell.value.to_string(eng.invoke_method(rid, "set", args)), want)
     }
     eng.collect()
+}
+
+test "validators block unacceptable typing, gate Enter, and keep acceptableInput in sync" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("val.qml", "Item { id: root; property int accepted: 0; RegularExpressionValidator { id: reVal; regularExpression: /-?[0-9]+\\.[0-9]+/ } IntValidator { id: intVal; bottom: 0; top: 99 } TextInput { id: reIn; focus: true; validator: reVal; onAccepted: root.accepted++ } TextInput { id: intIn; validator: intVal } }")
+    eng.flush_bindings()
+    let re_id = eng.nodes[rid.to_u64()].id_map.get_view("reIn") ?? INVALID_NODE
+    let int_id = eng.nodes[rid.to_u64()].id_map.get_view("intIn") ?? INVALID_NODE
+    assert re_id != INVALID_NODE && int_id != INVALID_NODE
+    // Empty text doesn't match /-?[0-9]+\.[0-9]+/ yet
+    std.test.assert_eq("empty acceptable", osmund_shell.value.to_bool(eng.get_prop(re_id, "acceptableInput")), false)
+    // Letter 'a' is rejected; '-' and '12.' are intermediate; '5' makes it acceptable
+    eng.dispatch_key_event(0x61u32, 0x61u32, true)
+    std.test.assert_eq("reject a", osmund_shell.value.to_string(eng.get_prop(re_id, "text")), "")
+    for ch in [0x2du32, 0x31u32, 0x32u32, 0x2eu32] { eng.dispatch_key_event(ch, ch, true) }
+    std.test.assert_eq("intermediate text", osmund_shell.value.to_string(eng.get_prop(re_id, "text")), "-12.")
+    std.test.assert_eq("intermediate acceptable", osmund_shell.value.to_bool(eng.get_prop(re_id, "acceptableInput")), false)
+    // Enter while intermediate does not fire onAccepted
+    eng.dispatch_key_event(0xff0du32, 0u32, true)
+    std.test.assert_eq("blocked enter", osmund_shell.value.to_i64(eng.get_prop(rid, "accepted")), 0i64)
+    // Finish with '5' -> acceptable, then Enter fires onAccepted
+    eng.dispatch_key_event(0x35u32, 0x35u32, true)
+    std.test.assert_eq("valid text", osmund_shell.value.to_string(eng.get_prop(re_id, "text")), "-12.5")
+    std.test.assert_eq("valid acceptable", osmund_shell.value.to_bool(eng.get_prop(re_id, "acceptableInput")), true)
+    eng.dispatch_key_event(0xff0du32, 0u32, true)
+    std.test.assert_eq("accepted enter", osmund_shell.value.to_i64(eng.get_prop(rid, "accepted")), 1i64)
+    // IntValidator rejects '-' when bottom >= 0 and rejects > top
+    eng.set_prop(re_id, "focus", .Bool { v: false })
+    eng.set_prop(int_id, "focus", .Bool { v: true })
+    eng.dispatch_key_event(0x2du32, 0x2du32, true)
+    std.test.assert_eq("int reject minus", osmund_shell.value.to_string(eng.get_prop(int_id, "text")), "")
+    for ch in [0x34u32, 0x32u32, 0x30u32] { eng.dispatch_key_event(ch, ch, true) }
+    std.test.assert_eq("int cap at top", osmund_shell.value.to_string(eng.get_prop(int_id, "text")), "42")
+    std.test.assert_eq("int acceptable", osmund_shell.value.to_bool(eng.get_prop(int_id, "acceptableInput")), true)
+}
+
+test "Qt.platform.os, Qt.alpha, cursor shapes, and Hyprland lastIpcObject / activeToplevel work" {
+    let eng = Engine.new()
+    let rid = eng.load_qml_source("gaps.qml", "PanelWindow { id: root; width: 300; height: 100; property string osName: Qt.platform.os; property color halfRed: Qt.alpha('#c8102e', 0.5); MouseArea { x: 0; y: 0; width: 50; height: 50; hoverEnabled: true; cursorShape: Qt.PointingHandCursor } MouseArea { x: 60; y: 0; width: 50; height: 50; hoverEnabled: true; cursorShape: Qt.IBeamCursor } MouseArea { x: 120; y: 0; width: 50; height: 50; hoverEnabled: true; cursorShape: Qt.ClosedHandCursor } }")
+    eng.flush_bindings()
+    let le = osmund_shell.layout.LayoutEngine.new()
+    le.compute(mut eng.nodes, rid, 300i32, 100i32)
+    let want_os = match std.os.target() { .Linux => "linux", .Windows => "windows", .MacOs => "osx", .Wasm => "wasm" }
+    std.test.assert_eq("platform.os", osmund_shell.value.to_string(eng.get_prop(rid, "osName")), want_os)
+    std.test.assert_eq("Qt.alpha", osmund_shell.value.val_to_color(eng.get_prop(rid, "halfRed")), 0x80C8102Eu32)
+    std.test.assert_eq("hand cursor", eng.dispatch_pointer_motion(10i32, 10i32), 4u32)
+    std.test.assert_eq("ibeam cursor", eng.dispatch_pointer_motion(70i32, 10i32), 9u32)
+    std.test.assert_eq("closed hand cursor", eng.dispatch_pointer_motion(130i32, 10i32), 17u32)
+
+    // Hyprland monitors and toplevels expose lastIpcObject and pick the activated toplevel
+    let mons = osmund_shell.value.parse_json_val(mut eng.heap, "[{\"name\":\"DP-1\",\"width\":1920,\"goodPart\":[0,0,1920,1080]}]")
+    if mons is .Array { id } {
+        for k in 0..eng.heap.arr_len(id) { if eng.heap.arr_get(id, k) is .Object { id: m } { eng.heap.obj_set(m, "lastIpcObject", .Object { id: m }) } }
+        eng.hypr_monitors_arr = id
+    }
+    eng.hypr_focused_monitor = "DP-1"
+    let clients = osmund_shell.value.parse_json_val(mut eng.heap, "[{\"address\":\"0x1\",\"class\":\"foot\",\"title\":\"Bg\",\"focusHistoryID\":1,\"workspace\":{\"id\":1,\"name\":\"1\"}},{\"address\":\"0x2\",\"class\":\"brave\",\"title\":\"Front\",\"focusHistoryID\":0,\"fullscreen\":1,\"workspace\":{\"id\":1,\"name\":\"1\"}}]")
+    if clients is .Array { id } {
+        eng.hypr_toplevels_arr = osmund_shell.runtime.enrich_hypr_clients(mut eng.heap, id)
+    }
+    eng.hypr_focused_ws = 1i64
+    let rid2 = eng.load_qml_source("hypr_ipc.qml", "Item { id: r; property string monName: Hyprland.focusedMonitor.lastIpcObject.name; property string activeClass: Hyprland.activeToplevel.lastIpcObject['class']; property bool activeFs: !!Hyprland.activeToplevel.lastIpcObject.fullscreen; property string tmTitle: ToplevelManager.activeToplevel.title; property bool wsActive: Hyprland.focusedWorkspace.active }")
+    eng.flush_bindings()
+    std.test.assert_eq("mon lastIpcObject", osmund_shell.value.to_string(eng.get_prop(rid2, "monName")), "DP-1")
+    std.test.assert_eq("active class", osmund_shell.value.to_string(eng.get_prop(rid2, "activeClass")), "brave")
+    std.test.assert_eq("active fullscreen", osmund_shell.value.to_bool(eng.get_prop(rid2, "activeFs")), true)
+    std.test.assert_eq("toplevel manager active", osmund_shell.value.to_string(eng.get_prop(rid2, "tmTitle")), "Front")
+    std.test.assert_eq("ws active", osmund_shell.value.to_bool(eng.get_prop(rid2, "wsActive")), true)
 }

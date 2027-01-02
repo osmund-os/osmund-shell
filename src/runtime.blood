@@ -2459,6 +2459,31 @@ pub fn ShellRuntime.handle_ipc_line(mut rt: ShellRuntime, line: str) -> str {
         return rt.handle_qs_line(bare)
     }
     let trimmed = line.trim()
+    if trimmed.starts_with("{") {
+        // Windows `obuntu-qs-ipc` JSON envelope: {"target":"...","fn":"...","args":[...]}
+        let jv = osmund_shell.value.parse_json_val(mut rt.eng.heap, trimmed)
+        if jv is .Object { id: oid } {
+            let tgt = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "target"))
+            let meth = osmund_shell.value.to_string(rt.eng.heap.obj_get(oid, "fn"))
+            if !tgt.is_empty() && tgt != "undefined" && !meth.is_empty() && meth != "undefined" {
+                let call_args: Vec<str> = Vec.new()
+                let av = rt.eng.heap.obj_get(oid, "args")
+                if av is .Array { id: aid } {
+                    let len = rt.eng.heap.arr_len(aid)
+                    for k in 0..len {
+                        call_args.push(osmund_shell.value.to_string(rt.eng.heap.arr_get(aid, k)))
+                    }
+                }
+                if rt.eng.call_ipc(tgt, meth, call_args) is .Some(res) {
+                    rt.eng.damage_dirty = true
+                    let esc = res.replace("\\", "\\\\").replace("\"", "\\\"")
+                    return "{\"ok\":true,\"result\":\"$esc\"}"
+                }
+                return "{\"ok\":false,\"error\":\"unknown target: $tgt\"}"
+            }
+        }
+        return "{\"ok\":false,\"error\":\"invalid json ipc\"}"
+    }
     let parts = trimmed.split("\t")
     if parts.len() == 0u64 { return "ERR empty" }
     let op = parts[0u64]
@@ -4104,4 +4129,19 @@ test "Windows shell command rewriter routes obuntu-* and osmund-* commands throu
     a4.push("obuntu-bar"); a4.push("status")
     let r4 = rewrite_windows_argv(a4, false, bridge)
     assert r4.len() == 2u64 && r4[0u64] == "obuntu-bar"
+}
+
+test "JSON IPC envelope dispatches Windows obuntu-qs-ipc commands cleanly" {
+    let rt = ShellRuntime.new(800i32, 600i32)
+    let _ = rt.eng.load_qml_source(
+        "ipc-json.qml",
+        "import Quickshell\nimport Quickshell.Io\nShellRoot { id: root; property string last: ''; IpcHandler { target: 'menu'; function toggle(tab) { root.last = 'open:' + tab; return root.last } } }",
+    )
+    rt.eng.flush_bindings()
+    let ok = rt.handle_ipc_line("{\"target\":\"menu\",\"fn\":\"toggle\",\"args\":[\"apps\"]}\n")
+    assert ok.contains("\"ok\":true") && ok.contains("open:apps")
+    let miss = rt.handle_ipc_line("{\"target\":\"nope\",\"fn\":\"run\",\"args\":[]}\n")
+    assert miss.contains("\"ok\":false")
+    let bad = rt.handle_ipc_line("{\"broken\":1}\n")
+    assert bad.contains("\"ok\":false")
 }
